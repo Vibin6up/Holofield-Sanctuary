@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><meta charset="UTF-8"><title>Sanctuary • Character study</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#121e20;color:#f5eee1;font:16px/1.5 system-ui;width:min(1220px,93%);padding:4vw 0}
+header,footer{letter-spacing:.13em;text-transform:uppercase;font-size:12px;color:#ddd3af}
+h1,h2{font:normal clamp(29px,4vw,54px)/1.1 Georgia;margin:.5em 0}h2{font-size:31px;margin-top:1.4em}
+a{color:#efcd8a}img{display:block;border-radius:10px;width:100%}section{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+figure{margin:0}figcaption{text-align:center;margin:7px}nav{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}
+button{border-radius:22px;border:1px solid #70908a;padding:9px 16px;color:inherit;font:inherit;background:transparent;cursor:pointer}
+button[aria-pressed=true]{background:#f3d291;color:#192b28}aside img{display:inline-block;width:128px;image-rendering:pixelated}
+aside{text-align:center}p{max-width:82ch;color:#c3d2cb}footer{margin-top:32px}
+@media(max-width:600px){section{gap:6px}aside img{width:64px}button{font-size:13px}}
+</style>
+<header>Holofield Sanctuary &nbsp; / &nbsp; Character study &nbsp; / &nbsp; 28 December 2026</header>
+<h1>The common marmoset troop</h1>
+<a href="../assets/generated/preview_troop_posed.png"><img src="../assets/generated/preview_troop_posed.png" alt="Four common marmosets crouching with their tails curled"></a>
+<section><figcaption>Momo · Pip</figcaption><figcaption>Kiki · Luna</figcaption></section>
+<details><summary>See all four in their rest pose</summary><a href="../assets/generated/preview_troop.png"><img src="../assets/generated/preview_troop.png" alt="troop"></a></details>
+<h2>Read the expressions</h2>
+<p>Choose a face to compare Momo with the caregiver. Each image opens at its original size.</p>
+<nav><button aria-pressed="false" data-state="neutral">Neutral</button>
+<button aria-pressed="false" data-state="happy">Happy</button>
+<button aria-pressed="false" data-state="sad">Sad</button>
+<button aria-pressed="false" data-state="scared">Scared</button>
+<button aria-pressed="false" data-state="mad">Mad</button>
+<button aria-pressed="true" data-state="loving">Loving</button></nav>
+<section id="expressions"><a href="../assets/generated/preview_troop_loving.png"><img src="../assets/generated/preview_troop_loving.png" alt="Momo loving"></a><a href="../assets/generated/preview_caregiver_loving.png"><img src="../assets/generated/preview_caregiver_loving.png" alt="Caregiver loving"></a></section>
+<h2>The caregiver</h2>
+<section><a href="../assets/generated/preview_caregiver_welcome.png"><img src="../assets/generated/preview_caregiver_welcome.png" alt="Caregiver in a welcoming pose"></a><div><p>The tied-back hairstyle leaves both eyes visible. The welcome pose combines a head tilt with 80% of the loving expression.</p>
+<p>The head and eyes carry first-person visibility flags. The thumb and index finger have individual joints for pointing.</p>
+<p>Rendered in Blender 4.2.23 with Cycles on CPU. Isaac RTX playback and first-person camera filtering remain untested.</p></div></section>
+<section><a href="../assets/generated/preview_caregiver.png"><img src="../assets/generated/preview_caregiver.png" alt="Standing"></a><a href="../assets/generated/preview_caregiver_posed.png"><img src="../assets/generated/preview_caregiver_posed.png" alt="Pointing"></a></section>
+<h2>What fits into 64 pixels?</h2><p>Left and right close-up samples from two perspective cameras spaced 36 mm apart. Displayed at up to 2×. The simulation’s foveation and lighting can change what is visible.</p>
+<section><aside><a href="../assets/generated/preview_troop_64_L.png"><img src="../assets/generated/preview_troop_64_L.png" alt="troop_64_L"></a><a href="../assets/generated/preview_troop_64_R.png"><img src="../assets/generated/preview_troop_64_R.png" alt="troop_64_R"></a></aside>
+<aside><a href="../assets/generated/preview_caregiver_64_L.png"><img src="../assets/generated/preview_caregiver_64_L.png" alt="caregiver_64_L"></a><a href="../assets/generated/preview_caregiver_64_R.png"><img src="../assets/generated/preview_caregiver_64_R.png" alt="caregiver_64_R"></a></aside></section>
+<footer>40 joints per marmoset · 36 caregiver joints · 5 facial targets per character</footer>
+<script>
+for(const b of document.querySelectorAll('button')) b.onclick=()=>{
+  for(const other of document.querySelectorAll('button')) other.setAttribute('aria-pressed',String(other===b))
+  document.querySelectorAll('#expressions a').forEach((a,i)=>{
+    const name=i?'caregiver':'troop'
+    const file='../assets/generated/preview_'+name+'_'+b.dataset.state+'.png'
+    a.href=file
+    a.firstChild.src=file
+    a.firstChild.alt=name+' '+b.dataset.state
+  })
+}
+</script></html>
