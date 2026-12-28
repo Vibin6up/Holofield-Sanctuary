@@ -130,8 +130,14 @@ def _add_box_mesh(
     *,
     collide: bool = True,
     uv_per_meter: float = 0.5,
+    uv_offset: tuple[float, float] = (0.0, 0.0),
+    uv_rotate_90: bool = False,
+    uv_flip_u: bool = False,
+    uv_flip_v: bool = False,
+    jitter_seed: int | None = None,
 ) -> UsdGeom.Mesh:
-    """Create a UV-mapped box Mesh (so PreviewSurface textures tile properly in RTX)."""
+    """Create a UV-mapped box Mesh with optional deterministic per-face UV variation."""
+    import hashlib
     cx, cy, cz = center
     hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
     corners = [
@@ -156,18 +162,35 @@ def _add_box_mesh(
     counts: list[int] = []
     indices: list[int] = []
     uvs: list[Gf.Vec2f] = []
-    for a, b, c, d, su, sv in faces:
+    for f_idx, (a, b, c, d, su, sv) in enumerate(faces):
         base = len(pts)
         for v_idx in (a, b, c, d):
             pts.append(Gf.Vec3f(*corners[v_idx]))
         counts.append(4)
         indices.extend([base, base + 1, base + 2, base + 3])
-        uvs.extend([
-            Gf.Vec2f(0.0, 0.0),
-            Gf.Vec2f(su * uv_per_meter, 0.0),
-            Gf.Vec2f(su * uv_per_meter, sv * uv_per_meter),
-            Gf.Vec2f(0.0, sv * uv_per_meter),
-        ])
+
+        du, dv = uv_offset
+        fu, fv = uv_flip_u, uv_flip_v
+        scale_j = 1.0
+        if jitter_seed is not None:
+            digest = hashlib.blake2b(f"{path}:{jitter_seed}:{f_idx}".encode(), digest_size=8).digest()
+            du += digest[0] / 255.0
+            dv += digest[1] / 255.0
+            fu = fu ^ bool(digest[2] & 1)
+            fv = fv ^ bool(digest[3] & 1)
+            scale_j = 0.88 + 0.24 * (digest[4] / 255.0)
+
+        u_span = su * uv_per_meter * scale_j
+        v_span = sv * uv_per_meter * scale_j
+        quad = [(0.0, 0.0), (u_span, 0.0), (u_span, v_span), (0.0, v_span)]
+        for u, v in quad:
+            if fu:
+                u = u_span - u
+            if fv:
+                v = v_span - v
+            if uv_rotate_90:
+                u, v = v, u
+            uvs.append(Gf.Vec2f(u + du, v + dv))
 
     mesh = UsdGeom.Mesh.Define(stage, path)
     mesh.CreatePointsAttr(pts)
@@ -322,39 +345,80 @@ def _build_stream(stage: Usd.Stage, bed_mat: UsdShade.Material, water_mat: UsdSh
 
 def _build_cabin(
     stage: Usd.Stage,
-    wood_mat: UsdShade.Material,
-    wood_out_mat: UsdShade.Material,
+    wood_floor_mat: UsdShade.Material,
+    wood_siding_mat: UsdShade.Material,
+    wood_trim_mat: UsdShade.Material,
     stone_mat: UsdShade.Material,
     glass_mat: UsdShade.Material,
     fire_mat: UsdShade.Material,
     roof_mat: UsdShade.Material,
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Cabin")
-    # Floor & front porch
-    _add_box_mesh(stage, "/World/Cabin/Floor", (-3.5, 0.0, 0.02), (4.2, 5.2, 0.04), wood_mat, uv_per_meter=0.75)
-    _add_box_mesh(stage, "/World/Cabin/Porch", (-0.95, 0.0, 0.015), (1.1, 2.4, 0.03), wood_out_mat, uv_per_meter=0.75)
+    # Staggered cabin interior floor bands (organic knot spread under firelight)
+    n_floor = 4
+    fx_w = 4.2 / n_floor
+    for i in range(n_floor):
+        cx = -5.6 + (i + 0.5) * fx_w
+        _add_box_mesh(
+            stage, f"/World/Cabin/Floor_{i}", (cx, 0.0, 0.02), (fx_w, 5.2, 0.04),
+            wood_floor_mat, uv_per_meter=0.38, jitter_seed=10 + i,
+        )
+    # Staggered planked porch (dark weathered timber)
+    n_porch = 6
+    py_w = 2.4 / n_porch
+    for i in range(n_porch):
+        cy = -1.2 + (i + 0.5) * py_w
+        _add_box_mesh(
+            stage, f"/World/Cabin/Porch_{i}", (-0.95, cy, 0.015), (1.12, py_w - 0.008, 0.03),
+            wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=(i % 2 == 0), jitter_seed=40 + i,
+        )
 
     t = 0.18
     wh = 2.60
-    # Solid west, south, north walls
-    _add_box_mesh(stage, "/World/Cabin/WallWest", (-5.5, 0.0, wh * 0.5), (t, 5.0, wh), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallSouth", (-3.5, -2.5, wh * 0.5), (4.0, t, wh), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallNorth", (-3.5, 2.5, wh * 0.5), (4.0, t, wh), wood_out_mat)
+    # Solid west, south, north walls split into courses with varied UV offsets/flips (horizontal siding!)
+    _add_box_mesh(stage, "/World/Cabin/WallWest", (-5.5, 0.0, wh * 0.5), (t, 5.0, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=101)
+    for k, cx in enumerate((-4.5, -2.5)):
+        _add_box_mesh(stage, f"/World/Cabin/WallSouth_{k}", (cx, -2.5, wh * 0.5), (2.0, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=110 + k)
+        _add_box_mesh(stage, f"/World/Cabin/WallNorth_{k}", (cx, 2.5, wh * 0.5), (2.0, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=120 + k)
 
     # East wall (x = -1.5) framed cleanly around Pet Door (y in [-0.30, 0.30], z in [0.04, 0.66])
-    # and Glass Window (y in [0.85, 1.95], z in [0.78, 1.82])
-    _add_box_mesh(stage, "/World/Cabin/WallEast_South", (-1.5, -1.40, wh * 0.5), (t, 2.20, wh), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_DoorHeader", (-1.5, 0.0, 1.63), (t, 0.60, 1.94), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_Mid", (-1.5, 0.575, wh * 0.5), (t, 0.55, wh), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_WinSill", (-1.5, 1.40, 0.39), (t, 1.10, 0.78), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_WinHeader", (-1.5, 1.40, 2.21), (t, 1.10, 0.78), wood_out_mat)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_North", (-1.5, 2.225, wh * 0.5), (t, 0.55, wh), wood_out_mat)
+    # and Glass Window (y in [0.85, 1.95], z in [0.78, 1.82]) with varied horizontal siding courses
+    _add_box_mesh(stage, "/World/Cabin/WallEast_South", (-1.5, -1.40, wh * 0.5), (t, 2.20, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=201)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_DoorHeader", (-1.5, 0.0, 1.63), (t, 0.60, 1.94), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=202)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_Mid", (-1.5, 0.575, wh * 0.5), (t, 0.55, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=203)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_WinSill", (-1.5, 1.40, 0.39), (t, 1.10, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=204)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_WinHeader", (-1.5, 1.40, 2.21), (t, 1.10, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=205)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_North", (-1.5, 2.225, wh * 0.5), (t, 0.55, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=206)
+
+    # Dark timber corner posts, top/bottom fascia beams, window frame + mullions & pet-door frame
+    for i, (px, py) in enumerate(((-5.5, -2.5), (-5.5, 2.5), (-1.5, -2.5), (-1.5, 2.5))):
+        _add_box_mesh(stage, f"/World/Cabin/CornerPost_{i}", (px, py, wh * 0.5), (0.24, 0.24, wh + 0.04), wood_trim_mat, uv_per_meter=0.5, jitter_seed=300 + i)
+    for i, zbeam in enumerate((0.08, 2.54)):
+        _add_box_mesh(stage, f"/World/Cabin/BeamEast_{i}", (-1.42, 0.0, zbeam), (0.08, 5.16, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=310 + i)
+        _add_box_mesh(stage, f"/World/Cabin/BeamSouth_{i}", (-3.5, -2.58, zbeam), (4.16, 0.08, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=320 + i)
+    # Window outer frame + cross mullions
+    for wname, wc, ws in (
+        ("WinTrim_B", (-1.40, 1.40, 0.77), (0.09, 1.22, 0.08)),
+        ("WinTrim_T", (-1.40, 1.40, 1.83), (0.09, 1.22, 0.08)),
+        ("WinTrim_S", (-1.40, 0.84, 1.30), (0.09, 0.08, 1.12)),
+        ("WinTrim_N", (-1.40, 1.96, 1.30), (0.09, 0.08, 1.12)),
+        ("WinMull_V", (-1.43, 1.40, 1.30), (0.05, 0.05, 1.04)),
+        ("WinMull_H", (-1.43, 1.40, 1.30), (0.05, 1.10, 0.05)),
+    ):
+        _add_box_mesh(stage, f"/World/Cabin/{wname}", wc, ws, wood_trim_mat, uv_per_meter=0.6, collide=False, jitter_seed=hash(wname) & 0xFFFF)
+    # Pet-door frame
+    for dname, dc, ds in (
+        ("DoorTrim_T", (-1.40, 0.0, 0.68), (0.08, 0.74, 0.07)),
+        ("DoorTrim_S", (-1.40, -0.33, 0.35), (0.08, 0.07, 0.66)),
+        ("DoorTrim_N", (-1.40, 0.33, 0.35), (0.08, 0.07, 0.66)),
+    ):
+        _add_box_mesh(stage, f"/World/Cabin/{dname}", dc, ds, wood_trim_mat, uv_per_meter=0.6, collide=False, jitter_seed=hash(dname) & 0xFFFF)
 
     # Transmissive cabin window pane
     _add_box_mesh(stage, "/World/Cabin/WindowGlass", (-1.5, 1.40, 1.30), (0.02, 1.08, 1.02), glass_mat, collide=False)
 
     # Hinged Pet-Flap Door (dynamic rigid body hung on top Y-axis RevoluteJoint at z=0.64)
-    flap = _add_box_mesh(stage, "/World/Cabin/PetDoorFlap", (-1.5, 0.0, 0.35), (0.035, 0.56, 0.58), wood_mat, collide=True)
+    flap = _add_box_mesh(stage, "/World/Cabin/PetDoorFlap", (-1.5, 0.0, 0.35), (0.035, 0.56, 0.58), wood_trim_mat, collide=True, uv_per_meter=0.75, jitter_seed=404)
     UsdPhysics.RigidBodyAPI.Apply(flap.GetPrim())
     UsdPhysics.MeshCollisionAPI.Apply(flap.GetPrim()).CreateApproximationAttr("boundingCube")
     mass_api = UsdPhysics.MassAPI.Apply(flap.GetPrim())
@@ -400,7 +464,7 @@ def _build_cabin(
         g.CreatePointsAttr([Gf.Vec3f(-5.5, yv, 2.55), Gf.Vec3f(-1.5, yv, 2.55), Gf.Vec3f(-3.5, yv, 3.56)])
         g.CreateFaceVertexCountsAttr([3])
         g.CreateFaceVertexIndicesAttr([0, 1, 2])
-        _bind_mat(g.GetPrim(), wood_out_mat)
+        _bind_mat(g.GetPrim(), wood_siding_mat)
 
     # Permanent Low Warm Hearth (stone firebox + chimney + glowing logs/flames + SphereLight)
     UsdGeom.Xform.Define(stage, "/World/Cabin/Hearth")
@@ -450,16 +514,60 @@ def _build_cabin(
     lxf.AddTranslateOp().Set(Gf.Vec3d(-4.68, 0.0, 0.54))
 
 
-def _build_fence(stage: Usd.Stage, wood_mat: UsdShade.Material) -> None:
+def _build_fence(stage: Usd.Stage, fence_mat: UsdShade.Material, post_mat: UsdShade.Material) -> None:
+    """Staggered weathered-wood perimeter fence with dark timber posts every ~1.85 m."""
     UsdGeom.Xform.Define(stage, "/World/Environment/Fence")
     h = 1.35
-    for name, c, sz in (
-        ("Fence_North", (0.0, 7.35, h * 0.5), (14.8, 0.14, h)),
-        ("Fence_South", (0.0, -7.35, h * 0.5), (14.8, 0.14, h)),
-        ("Fence_East", (7.35, 0.0, h * 0.5), (0.14, 14.8, h)),
-        ("Fence_West", (-7.35, 0.0, h * 0.5), (0.14, 14.8, h)),
-    ):
-        _add_box_mesh(stage, f"/World/Environment/Fence/{name}", c, sz, wood_mat, uv_per_meter=0.6)
+    span = 14.8
+    n_bays = 8
+    bay_len = span / n_bays
+    sides = (
+        ("North", (0.0, 7.35), True),
+        ("South", (0.0, -7.35), True),
+        ("East", (7.35, 0.0), False),
+        ("West", (-7.35, 0.0), False),
+    )
+    for sname, (ox, oy), along_x in sides:
+        # Timber fence posts at each bay junction
+        for p_i in range(n_bays + 1):
+            offset = -span * 0.5 + p_i * bay_len
+            px, py = (offset, oy) if along_x else (ox, offset)
+            _add_box_mesh(
+                stage,
+                f"/World/Environment/Fence/Post_{sname}_{p_i}",
+                (px, py, (h + 0.10) * 0.5),
+                (0.18, 0.18, h + 0.10),
+                post_mat,
+                uv_per_meter=0.55,
+                jitter_seed=500 + p_i * 7,
+            )
+        # Top & bottom horizontal rails + staggered weathered infill panels
+        for b_i in range(n_bays):
+            mid = -span * 0.5 + (b_i + 0.5) * bay_len
+            cx, cy = (mid, oy) if along_x else (ox, mid)
+            psize = (bay_len - 0.14, 0.09, h - 0.08) if along_x else (0.09, bay_len - 0.14, h - 0.08)
+            _add_box_mesh(
+                stage,
+                f"/World/Environment/Fence/Panel_{sname}_{b_i}",
+                (cx, cy, h * 0.5),
+                psize,
+                fence_mat,
+                uv_per_meter=0.44,
+                uv_rotate_90=(b_i % 2 == 1),
+                jitter_seed=700 + b_i * 13 + (hash(sname) & 0xFF),
+            )
+            rsize = (bay_len - 0.06, 0.15, 0.09) if along_x else (0.15, bay_len - 0.06, 0.09)
+            _add_box_mesh(
+                stage,
+                f"/World/Environment/Fence/RailTop_{sname}_{b_i}",
+                (cx, cy, h - 0.05),
+                rsize,
+                post_mat,
+                uv_per_meter=0.5,
+                uv_rotate_90=True,
+                collide=False,
+                jitter_seed=900 + b_i * 11,
+            )
 
 
 def _build_trees_and_props(
@@ -517,16 +625,30 @@ def _build_trees_and_props(
                 bark_mat,
                 collider_path=f"{tpath}/Branch_{j}_Collider",
             )
-            canopy = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_{j}")
-            canopy.CreateRadiusAttr(0.95 * sc)
-            cxf = UsdGeom.Xformable(canopy.GetPrim())
-            cxf.AddTranslateOp().Set(Gf.Vec3d(p1[0], p1[1], p1[2] + 0.45 * sc))
-            _bind_mat(canopy.GetPrim(), leaf_mat)
-        # Top crown foliage
-        crown = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_Crown")
-        crown.CreateRadiusAttr(1.25 * sc)
-        UsdGeom.Xformable(crown.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(tx + 0.12 * sc, ty - 0.08 * sc, tz + 3.65 * sc))
-        _bind_mat(crown.GetPrim(), leaf_mat)
+            # Layered irregular mossy-green foliage clusters instead of single smooth sphere
+            for ci, (dx, dy, dz, rad) in enumerate((
+                (0.0, 0.0, 0.40, 0.62),
+                (0.38, 0.24, 0.28, 0.46),
+                (-0.32, -0.20, 0.52, 0.44),
+                (0.10, -0.34, 0.30, 0.42),
+            )):
+                canopy = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_{j}_{ci}")
+                canopy.CreateRadiusAttr(rad * sc)
+                cxf = UsdGeom.Xformable(canopy.GetPrim())
+                cxf.AddTranslateOp().Set(Gf.Vec3d(p1[0] + dx * sc, p1[1] + dy * sc, p1[2] + dz * sc))
+                _bind_mat(canopy.GetPrim(), leaf_mat)
+        # Top crown foliage cluster
+        for ci, (dx, dy, dz, rad) in enumerate((
+            (0.0, 0.0, 3.60, 0.85),
+            (0.45, 0.30, 3.45, 0.62),
+            (-0.42, -0.28, 3.50, 0.64),
+        )):
+            crown = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_Crown_{ci}")
+            crown.CreateRadiusAttr(rad * sc)
+            UsdGeom.Xformable(crown.GetPrim()).AddTranslateOp().Set(
+                Gf.Vec3d(tx + (0.12 + dx) * sc, ty + (-0.08 + dy) * sc, tz + dz * sc)
+            )
+            _bind_mat(crown.GetPrim(), leaf_mat)
 
     # Converted CC0 props (stump, shrubs, mossy boulders)
     UsdGeom.Xform.Define(stage, "/World/Props")
@@ -723,12 +845,26 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         normal_path=tex / "plank_flooring_02" / "plank_flooring_02_nor_gl_2k.jpg",
         base_color=(0.45, 0.30, 0.17), roughness=0.68, outdoor_wettable=False,
     )
-    mat_wood_out = create_pbr_material(
-        stage, "/World/Looks/CabinWoodOutdoor",
-        albedo_path=tex / "plank_flooring_02" / "plank_flooring_02_diff_2k.jpg",
-        rough_path=tex / "plank_flooring_02" / "plank_flooring_02_rough_2k.jpg",
-        normal_path=tex / "plank_flooring_02" / "plank_flooring_02_nor_gl_2k.jpg",
-        base_color=(0.38, 0.24, 0.13), roughness=0.78, outdoor_wettable=True,
+    mat_wood_siding = create_pbr_material(
+        stage, "/World/Looks/CabinWoodSiding",
+        albedo_path=tex / "weathered_brown_planks" / "weathered_brown_planks_diff_2k.jpg",
+        rough_path=tex / "weathered_brown_planks" / "weathered_brown_planks_rough_2k.jpg",
+        normal_path=tex / "weathered_brown_planks" / "weathered_brown_planks_nor_gl_2k.jpg",
+        base_color=(0.36, 0.23, 0.14), roughness=0.82, outdoor_wettable=True,
+    )
+    mat_wood_trim = create_pbr_material(
+        stage, "/World/Looks/CabinWoodTrim",
+        albedo_path=tex / "dark_wooden_planks" / "dark_wooden_planks_diff_2k.jpg",
+        rough_path=tex / "dark_wooden_planks" / "dark_wooden_planks_rough_2k.jpg",
+        normal_path=tex / "dark_wooden_planks" / "dark_wooden_planks_nor_gl_2k.jpg",
+        base_color=(0.24, 0.15, 0.09), roughness=0.78, outdoor_wettable=True,
+    )
+    mat_fence = create_pbr_material(
+        stage, "/World/Looks/PerimeterFenceWood",
+        albedo_path=tex / "wood_planks_grey" / "wood_planks_grey_diff_2k.jpg",
+        rough_path=tex / "wood_planks_grey" / "wood_planks_grey_rough_2k.jpg",
+        normal_path=tex / "wood_planks_grey" / "wood_planks_grey_nor_gl_2k.jpg",
+        base_color=(0.38, 0.35, 0.31), roughness=0.88, outdoor_wettable=True,
     )
     mat_stone = create_pbr_material(
         stage, "/World/Looks/HearthStone",
@@ -775,14 +911,17 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         stage, "/World/Looks/HearthFire", base_color=(1.0, 0.48, 0.10), roughness=0.40, emissive=(6.5, 2.2, 0.35)
     )
     mat_leaf = create_pbr_material(
-        stage, "/World/Looks/TreeCanopy", base_color=(0.14, 0.29, 0.10), roughness=0.72, outdoor_wettable=True
+        stage, "/World/Looks/TreeCanopy",
+        rough_path=tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg",
+        normal_path=tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg",
+        base_color=(0.14, 0.29, 0.10), roughness=0.78, uv_scale=(2.5, 2.5), outdoor_wettable=True,
     )
 
     UsdGeom.Xform.Define(stage, "/World/Environment")
     _build_terrain(stage, mat_forest)
     _build_stream(stage, mat_pebbles, mat_water)
-    _build_fence(stage, mat_wood_out)
-    _build_cabin(stage, mat_wood_in, mat_wood_out, mat_stone, mat_glass, mat_fire, mat_roof)
+    _build_fence(stage, mat_fence, mat_wood_trim)
+    _build_cabin(stage, mat_wood_in, mat_wood_siding, mat_wood_trim, mat_stone, mat_glass, mat_fire, mat_roof)
     _build_trees_and_props(stage, mat_bark, mat_moss, mat_leaf)
     _build_harvestable_fruits(stage)
     _build_sky(stage)

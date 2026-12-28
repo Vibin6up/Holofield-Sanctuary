@@ -18,8 +18,38 @@ assets:
     license: CC0
     default_res: 2k
     max_res: 4k
-    role: cabin_floor_and_walls
+    role: cabin_interior_floor
     source_url: https://polyhaven.com/a/plank_flooring_02
+
+  - id: weathered_brown_planks
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: cabin_exterior_siding
+    source_url: https://polyhaven.com/a/weathered_brown_planks
+
+  - id: dark_wooden_planks
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: cabin_trim_and_porch
+    source_url: https://polyhaven.com/a/dark_wooden_planks
+
+  - id: wood_planks_grey
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: outdoor_perimeter_fence
+    source_url: https://polyhaven.com/a/wood_planks_grey
 
   - id: mossy_stone_wall
     category: textures
