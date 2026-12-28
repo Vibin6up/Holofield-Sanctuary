@@ -63,3 +63,40 @@ def accessory(surface, paint, coords, path, name):
                 material,
                 [uv[int(pair[1]) - 1] for pair in corners],
             )
+
+
+def feather(surface, paint, first):
+    """Lay tapered flyaways over the sampled crown, flowing toward the tie."""
+    from random import Random
+    from mathutils.bvhtree import BVHTree
+    from mathutils import Vector
+
+    rng = Random(601)
+    tree = BVHTree.FromPolygons(surface.v, surface.faces[first:])
+    colors = [
+        paint.mat("strand" + str(i), rgb, rough=0.74)
+        for i, rgb in enumerate([(0.033, 0.018, 0.011), (0.059, 0.026, 0.012), (0.087, 0.042, 0.025)])
+    ]
+    center = Vector((0, 19, 1658))
+    for i in range(146):
+        s = rng.choice([-1, 1])
+        radial = Vector(
+            (s * rng.uniform(0.15, 1.2), rng.uniform(0.22, 1), rng.uniform(0.24, 1.43))
+        ).normalized()
+        point, normal, _, _ = tree.ray_cast(center + radial * 160, -radial, 104)
+        if point is None:
+            continue
+        direction = Vector((s * 0.25, -1, 0.24))
+        tangent = (direction - radial * direction.dot(radial)).normalized()
+        width = radial.cross(tangent) * rng.uniform(0.07, 0.18)
+        length = rng.uniform(9, 24)
+        mid = point + radial * rng.uniform(0.25, 0.9)
+        p = point - tangent * (0.37 * length) - radial * 0.4
+        q = point + tangent * (0.63 * length) - radial * 0.6
+        ids = [
+            surface.point(v, "head", "lock")
+            for v in (p - width, p + width, mid + width * 0.6, mid - width * 0.6, q)
+        ]
+        mat = rng.choice(colors)
+        surface.face(ids[:4], mat)
+        surface.face([ids[3], ids[2], ids[4]], mat)

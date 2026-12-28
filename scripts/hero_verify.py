@@ -3,12 +3,14 @@
 
 from pathlib import Path
 import json
+import io
 import struct
 import numpy as np
 from pxr import Usd, UsdSkel, UsdGeom
 from PIL import Image
 
 NAMES = ["expr_" + s for s in ("happy", "sad", "scared", "mad", "loving")]
+GRIPS = [f"grip_{side}_{step}" for side in ("L", "R") for step in (25, 50, 75, 100)]
 HIDDEN = {"head_mesh", "eye_L_mesh", "eye_R_mesh"}
 ROOT = Path(__file__).resolve().parents[1] / "assets/generated"
 
@@ -16,6 +18,34 @@ ROOT = Path(__file__).resolve().parents[1] / "assets/generated"
 def weights(w):
     assert w.shape[1] <= 4 and np.isfinite(w).all() and np.min(w) >= 0
     assert np.allclose(w.sum(axis=1), 1, atol=2e-6)
+
+
+def check_morph(points, faces, offsets):
+    """Recheck the decoded positions, including sparse targets and intermediate weights."""
+
+    def normals(vertices):
+        a, b, c = vertices[faces].transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+
+    points = points.astype(float)
+    rest = normals(points)
+    for strength in (0.25, 0.5, 0.75, 1):
+        moved = normals(points + strength * offsets)
+        assert np.all((rest * moved).sum(axis=1) > 0), ("fold risk", strength)
+
+
+def check_grip(points, faces, offsets, label):
+    moved = np.any(offsets != 0, axis=1)
+    assert np.isfinite(offsets).all()
+    if moved.any():
+        side = -1 if "_L_" in label else 1
+        assert np.all(points[moved, 0] * side > 0.20)
+        edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [0, 2]]))
+        a, b = edges.T
+        rest = np.linalg.norm(points[a] - points[b], axis=1)
+        new = points + offsets
+        ratio = np.linalg.norm(new[a] - new[b], axis=1) / rest
+        assert ratio.max() < 1.65 and ratio.min() > 0.48, (label, ratio.min(), ratio.max())
 
 
 def check(path, human):
@@ -58,6 +88,25 @@ def check(path, human):
         for suffix in ("ponytail01", "eyebrow001"):
             m = next(m for m in doc["materials"] if m["name"] == "caregiver_" + suffix)
             assert m.get("alphaMode") == "BLEND" and m.get("doubleSided")
+    else:
+        assert {"fans", "nose", "skin", "muzzle"} <= {m["name"].split("_")[-1] for m in doc["materials"]}
+        for material in doc["materials"]:
+            suffix = material["name"].split("_")[-1]
+            if suffix == "fans":
+                assert material.get("alphaMode") == "BLEND" and material.get("doubleSided")
+            if suffix not in ("nose", "skin", "muzzle"):
+                continue
+            pbr = material["pbrMetallicRoughness"]
+            texture = doc["textures"][pbr["metallicRoughnessTexture"]["index"]]
+            view = doc["bufferViews"][doc["images"][texture["source"]]["bufferView"]]
+            start = 28 + size + view.get("byteOffset", 0)
+            with Image.open(io.BytesIO(data[start : start + view["byteLength"]])) as im:
+                mean = np.asarray(im)[:, :, 1].mean() / 255 * pbr.get("roughnessFactor", 1)
+            assert abs(mean - {"nose": 0.4, "muzzle": 0.51, "skin": 0.61}[suffix]) < 0.006, (
+                suffix,
+                mean,
+            )
+    active = set()
     counts = {}
     for node in doc["nodes"]:
         if "mesh" not in node:
@@ -68,6 +117,7 @@ def check(path, human):
         mesh = doc["meshes"][node["mesh"]]
         counts[name] = 0
         moving = set()
+        targets = NAMES if name == "head_mesh" else GRIPS if name == "Caregiver_Body" else []
         for p in mesh["primitives"]:
             a = p["attributes"]
             counts[name] += len(array(p["indices"])) // 3
@@ -75,23 +125,31 @@ def check(path, human):
             weights(w)
             joints = array(a["JOINTS_0"])
             assert joints.max() < len(bones) and "JOINTS_1" not in a
+            active.update(bones[i] for i in np.unique(joints[w > 0]))
             if name.startswith("eye_"):
                 assert np.all(joints[w > 0] == bones.index(name[:5]))
                 uv = array(a["TEXCOORD_0"])
                 pos = array(a["POSITION"])
                 # Blender forward becomes glTF -Z.
                 assert np.linalg.norm(uv[pos[:, 2].argmin()] - 0.5) < 1.0e-4
-            if name == "head_mesh":
-                assert mesh["extras"]["targetNames"] == NAMES
+            if targets:
+                assert mesh["extras"]["targetNames"] == targets
                 assert not any(mesh["weights"])
-                assert len(p["targets"]) == 5
-                for label, target in zip(NAMES, p["targets"]):
+                assert len(p["targets"]) == len(targets)
+                for label, target in zip(targets, p["targets"]):
                     delta = array(target["POSITION"])
                     assert np.isfinite(delta).all()
+                    xyz, faces = array(a["POSITION"]), array(p["indices"]).reshape(-1, 3)
+                    if targets == GRIPS:
+                        check_grip(xyz, faces, delta, label)
+                    else:
+                        check_morph(xyz, faces, delta)
                     if np.any(delta):
                         moving.add(label)
-        if name == "head_mesh":
-            assert moving == set(NAMES)
+        if targets:
+            assert moving == set(targets)
+    assert active == set(bones), set(bones) - active
+    active.clear()
     total = sum(counts.values())
     assert 12000 <= total <= 25000 if human else 8000 <= total <= 15000
     stage = Usd.Stage.Open(str(path.with_suffix(".usdc")))
@@ -124,17 +182,29 @@ def check(path, human):
         w = np.asarray(b.GetJointWeightsPrimvar().Get()).reshape(n, -1)
         weights(w)
         ids = np.asarray(b.GetJointIndicesPrimvar().Get()).reshape(w.shape)
+        active.update(joints[i] for i in np.unique(ids[w > 0]))
         assert ids.min() >= 0 and ids.max() < len(joints)
         if name.startswith("eye_"):
             assert np.all(ids[w > 0] == joints.index(name[:5]))
-        if name == "head_mesh":
-            assert list(b.GetBlendShapesAttr().Get()) == NAMES
+        targets = NAMES if name == "head_mesh" else GRIPS if name == "Caregiver_Body" else []
+        if targets:
+            assert list(b.GetBlendShapesAttr().Get()) == targets
             paths = b.GetBlendShapeTargetsRel().GetTargets()
-            assert len(paths) == 5
-            for label, target in zip(NAMES, paths):
+            assert len(paths) == len(targets)
+            for label, target in zip(targets, paths):
                 shape = UsdSkel.BlendShape.Get(stage, target)
                 delta = np.asarray(shape.GetOffsetsAttr().Get())
                 assert target.name == label and np.any(delta) and np.isfinite(delta).all()
+                points = np.asarray(p.GetAttribute("points").Get())
+                faces = np.asarray(p.GetAttribute("faceVertexIndices").Get()).reshape(-1, 3)
+                indices = shape.GetPointIndicesAttr().Get()
+                full = np.zeros_like(points)
+                full[slice(None) if indices is None else np.asarray(indices)] = delta
+                if targets == GRIPS:
+                    check_grip(points, faces, full, label)
+                else:
+                    check_morph(points, faces, full)
+    assert active == set(joints), set(joints) - active
     assert names == set(counts) and HIDDEN <= names and tex
     sizes = {}
     for fp in tex:

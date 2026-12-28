@@ -4,7 +4,7 @@ The owner chose common marmosets and preferred the swept-back ponytail portrait.
 
 ## Rebuild
 
-Use Blender 4.2.23 LTS and the existing Sanctuary Python 3.11 environment. The marmosets use only original geometry and procedural maps. The caregiver uses original clothing, hands and eyes around a fitted CC0 MakeHuman head. Sources are [MPFB core anatomy](https://github.com/makehumancommunity/mpfb2/tree/30c159e4632ce72a6c0c6ec9650987cf432608cc/src/mpfb/data), [MakeHuman system assets](https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html) (ponytail01 and eyebrow001), and [Skins 01](https://static.makehumancommunity.org/assets/assetpacks/skins01.html) (Margaret Toigo's freckled diffuse PNG). The builder verifies SHA-256 before loading, fits the cards via their authored offsets, preserves per-corner face UVs, tints the hair and skin, and masks unused areas. No add-on or third-party Python implementation is included. Reference photos are excluded.
+Use Blender 4.2.23 LTS and the existing Sanctuary Python 3.11 environment. The marmosets use only original geometry and procedural maps. The caregiver uses original clothing and eyes with a fitted CC0 MakeHuman head, continuous neck, forearms and hands. Sources are [MPFB core anatomy](https://github.com/makehumancommunity/mpfb2/tree/30c159e4632ce72a6c0c6ec9650987cf432608cc/src/mpfb/data), [MakeHuman system assets](https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html) (ponytail01 and eyebrow001), and [Skins 01](https://static.makehumancommunity.org/assets/assetpacks/skins01.html) (Margaret Toigo's freckled diffuse PNG). The builder verifies SHA-256 before loading, fits the cards via their authored offsets, preserves per-corner face UVs, tints the hair and skin, and masks unused areas. No add-on or third-party Python implementation is included. Reference photos are excluded.
 
 On a fresh checkout, populate the ignored folder once. The asset manifest test also needs the normal S2 inventory.
 
@@ -25,7 +25,7 @@ mkdir -p assets/downloaded/hero
 )
 ```
 
-Build and verify with the pinned toolchain. The preview renderer uses CPU Cycles at 20 samples with seed 71. The coat and tuft seeds are 321 and 31. Outputs stay in assets/generated. USD files require the adjacent textures directory. GLBs embed their images. Keep generated files out of Git.
+Build and verify with the pinned toolchain. The preview renderer uses CPU Cycles at 20 samples with seed 71. The coat seed is 321. Tuft geometry uses 31 plus the variant index, tuft opacity uses 713 and flyaways use 601. Outputs stay in assets/generated. USD files require the adjacent textures directory. GLBs embed their images. Keep generated files out of Git.
 
 ```bash
 set -e
@@ -36,19 +36,31 @@ done
 .venv-sanctuary/bin/pytest -v
 ```
 
-## Results
+## Refinement pass • 28 December 2026
 
-| Character | Body | Head incl. hair | Eyes each | Total triangles | Texture widths and counts |
+Baseline commit 63f8e1cf6b08073d9acc02c4ad2f1851a5ccdcc1. Keep the original rig schema unchanged. The Blender studio checks every posed hinge against its signed range, ball rotation against its cone and each local quaternion against its rest frame. The mouth rests closed. The positive-X jaw limit points toward closure in the authored frame. An open-jaw physics motion still needs separate validation.
+
+| Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo, Pip, Kiki, Luna each | 5,862 | 7,616 | 716 | 14,910 | 256 × 8, 512 × 6, 1024 × 4 |
-| Caregiver | 8,406 | 14,024 | 716 | 23,862 | 512 × 9, 1024 × 6, 2048 × 2 |
+| Momo, Pip, Kiki and Luna each | 6,690 | 6,408 | 516 | 14,130 | 256 × 12, 512 × 11, 1024 × 3 |
+| Caregiver | 9,038 | 14,822 | 516 | 24,892 | 512 × 9, 1024 × 5, 2048 × 2 |
 
-All 14 tests passed in the isolated Stage S2 checkout. The additional verifier reads skin weights, eye ownership, GLB UV centers, USD texture resolution, hair alpha connections, first-person flags, joint bindings and expression buffers. The two MJCF files retain the schema capsule physics. Motion and face animation are separate. The neutral Basis is the base geometry. On head_mesh, apply expr_happy, expr_sad, expr_scared, expr_mad or expr_loving from zero to one. For the welcome pose use 0.8 loving, a gentle head cant and slightly converged eyes. The USD animation source must bind the corresponding blend shape names and weights to drive these live.
+### Driving the controls
 
-## Visual review and scope
+The neutral face is Basis. Drive one of `expr_happy`, `expr_sad`, `expr_scared`, `expr_mad` or `expr_loving` from zero to one on head_mesh. The welcome portrait uses 0.8 loving. The independent eye meshes face +Y. The head and both eyes remain first-person hideable on the human. The tests cover individual expression sweeps. Arbitrary mixtures can still collide.
+
+The left and right forearms are fitted in mirrored wrist frames, with the roll distributed toward the elbow. The unchanged 36-bone skeleton has one bone for the last three fingers on each hand. Their joint bends are sampled as **additional body blend shapes** before skinning. For each hand, interpolate between adjacent samples only. At zero all weights are zero. At 25%, 50%, 75% or 100% set only the corresponding `grip_L_25`, `grip_L_50`, `grip_L_75` or `grip_L_100` to one. The right side uses `grip_R_*`. At 62.5%, for example, use 0.5 on each of 50 and 75. Keep thumb and index rotations independent. To reproduce the point, use `grip_L_100` at one with the rotations in scripts/hero_studio.py. An application must send the body and head weights to the corresponding GLB or UsdSkel animation channels. Bone-only playback will miss the curled grip. The MJCF files contain the schema capsules, without facial or grip shapes.
+
+### What changed
+
+The owner requested slimmer arms, a narrower body and a distinct uniform. The blue field shirt and indigo trim avoid relying on red–green discrimination, which varies among [common marmosets](https://pmc.ncbi.nlm.nih.gov/articles/PMC4126041/). Both dichromatic and trichromatic individuals have [short-wavelength sensitivity](https://pmc.ncbi.nlm.nih.gov/articles/PMC2655435/). In a separate 64-pixel RGB comparison against five saved Sanctuary scene images, the blue shirt had greater blue-channel separation than green or slate. Luminance separation varied. The comparison used a studio render against saved backgrounds, without simulating individual photoreceptors, learned associations or illumination changes in Isaac.
+
+The four bodies vary in girth, facial contour, coat, ear span and tail tip. The bind pose stays upright for compatibility. Perching is a studio pose with individual tail arcs and temporary supports fitted to the paws. The supports are excluded from exports. Stereo diagnostics use a 36 mm baseline and show centered gaze plus opposite 9° offsets at two distances. The studio renders use CPU Cycles. Long-range gaze is still hard to distinguish at 64 pixels.
+
+### Validation and limits
+
+All 14 Stage S2 tests passed in the character checkout. The separate verifier checks both exports for weighted joints, separate eye ownership, first-person flags, morph names, isolated face orientation at 25, 50, 75 and 100 percent, and grip side and edge lengths. It checks GLB nose, lip and skin roughness separately. Final CPU checks also included the scene animation binding in the integration checkout.
+
+Three critics rescored the exported characters and still noted angular fingertips, a stiff shirt collar and sleeves, forefoot-heavy balance, bright cheek hairs and imperfect toe wrapping. The mesh uses overlapping cloth and alpha cards. No watertightness, physical grasp, open jaw, live Isaac playback, real-time memory or photorealism claim is implied.
 
 Compared the generated caregiver against publisher descriptions for [three](https://mint.gg/free-3d-models/brazilian-woman-character) [finished](https://mint.gg/free-3d-models/realistic-young-black-woman) [alternatives](https://mint.gg/free-3d-models/realistic-middle-aged-woman). Their single-mesh listings did not establish separate gaze, pointing or expression controls. No Mint files were used. Tested several CC0 complexions and rendered ponytail01, bob02, braid01, long01 and short02 on the same head. The ponytail exposes both eyes and keeps the hair away from the front collar.
-
-Independent reviewers scored the ponytail welcome portrait about 6/10 for realism and 7–7.5/10 for warmth. The troop scored 5.5/10 for realism and 8/10 for close-up recognition. These are subjective visual judgments. Temple seams, sleeve folds, grouped fingers, stylized head proportions and pointed fur cards remain visible. The characters use skinned intersecting layers, including open hair cards, and are not single watertight solids. Directional maps were generated procedurally. No dedicated AO bake, high-poly groom, exhaustive joint sweep, or VRAM benchmark was performed.
-
-The two 64 × 64 perspective samples per subject are close-up CPU renders with a 36 mm baseline. They do not validate foveation, gaze discrimination or expression playback in Isaac. A separate CPU check with Sanctuary scene_builder and UsdSkelTroopDriver from 1d5e8a0 bound all four rigs and advanced each ten steps with 40 rotations. No live rollout, service change or GPU handoff.

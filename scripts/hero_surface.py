@@ -69,24 +69,28 @@ class Paint:
             r = np.hypot(np.sin(u) * np.cos(v), np.sin(v))
             a = np.arctan2(np.sin(v), np.sin(u) * np.cos(v))
             if self.name == "caregiver":
-                r = r * 1.55
+                r = r * 1.59
             dark = np.array([0.003, 0.002, 0.002])
             strands = (
                 0.78 + 0.19 * np.sin(78 * a + 9 * r) + 0.11 * np.sin(137 * a - 17 * r) + 0.08 * noise
             )
             iris = strands[:, :, None] * color
             iris *= np.clip((0.75 - r) * 17, 0.07, 1)[:, :, None]
-            iris[r < 0.38] = dark
-            rgb = np.where(((r < 0.755) & (abs(u) < 1.57))[:, :, None], iris, [0.72, 0.65, 0.55])
+            iris[r < (0.36 if self.name == "caregiver" else 0.455)] = dark
+            rgb = np.where(
+                ((r < 0.755) & (abs(u) < 1.57))[:, :, None],
+                iris,
+                [0.51, 0.465, 0.4] if self.name == "caregiver" else [0.205, 0.139, 0.095],
+            )
             if self.name == "caregiver":
-                rgb += (0.46 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
+                rgb += (0.13 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
             shader.inputs["Coat Weight"].default_value = 1
             shader.inputs["Coat Roughness"].default_value = 0.045
         else:
             if kind == "skin":
-                field = noise * 0.062
+                field = noise * 0.044
             elif kind == "cloth":
-                field = noise * 0.115 + 0.082 * np.sin(x * TAU * size / 4) * np.sin(y * TAU * size / 4)
+                field = noise * 0.070 + 0.048 * np.sin(x * TAU * size / 4) * np.sin(y * TAU * size / 4)
             else:
                 # Anisotropic multi-scale streaks, broken along the hair shaft.
                 field = np.zeros_like(x)
@@ -114,7 +118,7 @@ class Paint:
                     # Mottled dark tips over a warm undercoat.
                     islands = np.sin(72 * x + 3 * np.cos(y * 19)) + np.sin(53 * y + np.sin(43 * x) * 3)
                     field += 0.13 * islands + 0.15 * np.sin(129 * y + islands * 3 + field * 8)
-                shader.inputs["Sheen Weight"].default_value = 0.16
+                shader.inputs["Sheen Weight"].default_value = 0.022 if kind == "face" else 0.065
             rgb = (1 + field[:, :, None]) * color
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
@@ -122,33 +126,43 @@ class Paint:
                 rgb = rgb * (1 - belly[:, :, None]) + self.belly * ((1 + field) * belly)[:, :, None]
             if kind == "tail":
                 f = np.clip(
-                    6 * np.sin(10.5 * TAU * y + 0.12 * np.sin(13 * x) + field * 0.65) + 0.5, 0, 1
-                )[:, :, None]
-                rgb = rgb * (1 - f) + self.light * f * (1 + field[:, :, None])
-            if kind == "face":
-                # Dark mask, pale central forehead star and silver temples.
-                blaze = np.clip(
-                    (
-                        self.star * (1 - ((y - 0.72) * 7) ** 2)
-                        + field * 0.026
-                        - abs(x - 0.5 + 0.01 * np.sin(41 * y))
+                    2.0
+                    * np.sin(
+                        10.5 * TAU * y
+                        + 0.34 * np.sin(17 * y + self.star * 71)
+                        + 0.24 * np.sin(13 * x)
+                        + field * 1.15
                     )
-                    * 44,
+                    + 0.5,
                     0,
                     1,
+                )[:, :, None]
+                f *= np.clip((y - 0.03) * 9, 0, 1)[:, :, None]
+                rgb = rgb * (1 - f) + self.light * f * (1 + field[:, :, None])
+            if kind == "face":
+                # Radial charcoal eye patches, pale forehead plume, warm bare muzzle.
+                dx = x - 0.5
+                u = np.abs(dx)
+                fuzz = field * 0.018 + 0.004 * np.sin(65 * x + 4 * np.sin(11 * y))
+                sw = 0.008 * np.sin(23 * y + self.star * 50)
+                star = np.clip(
+                    (self.star * (1 - ((y - 0.694) * 6.7) ** 2) + fuzz - np.abs(dx + sw)) * 43, 0, 1
                 )
-                mask = np.clip((0.19 - np.hypot(x - 0.5, (y - 0.48) * 0.45) + field * 0.016) * 30, 0, 1)
-                rgb = rgb * (1 - mask[:, :, None]) + np.array([0.16, 0.085, 0.057]) * mask[:, :, None]
-                rgb = rgb * (1 - blaze[:, :, None]) + (0.84 * (1 + field) * blaze)[:, :, None]
-            group = (
-                kind if kind in ("skin", "cloth") else "hair",
-                size,
-            )
+                orbit = np.exp(-(((u - 0.064) / 0.069) ** 2) - ((y - 0.475) / 0.158) ** 2)
+                temple = np.exp(-(((u - 0.184) / 0.077) ** 2) - ((y - 0.38) / 0.32) ** 2)
+                rgb *= (1 - 0.82 * orbit + 0.59 * temple)[:, :, None]
+                skin = np.clip((0.108 - np.hypot(dx, (y - 0.235) * 0.47) + fuzz * 0.42) * 29, 0, 1)
+                rgb = (
+                    rgb * (1 - skin[:, :, None])
+                    + np.array([0.154, 0.075, 0.054]) * ((1 + 0.15 * field) * skin)[:, :, None]
+                )
+                rgb = rgb * (1 - star[:, :, None]) + (0.73 * (1 + field) * star)[:, :, None]
+            group = (kind, size, rough)
             if group not in self.maps:
                 dy, dx = np.gradient(field)
                 n = np.stack((-dx, -dy, np.ones_like(x)), axis=2)
                 n = 0.5 + 0.5 * n / np.linalg.norm(n, axis=2, keepdims=True)
-                prefix = self.name + "_" + group[0] + str(size)
+                prefix = f"{self.name}_{kind}{size}_{round(rough * 100)}"
                 self.maps[group] = (
                     bitmap(self.path / (prefix + "_n.png"), n, True),
                     bitmap(
@@ -246,7 +260,7 @@ class Surface:
             tag=tag,
         )
 
-    def finish(self, name, arm, scale, express=None, hidden=False):
+    def finish(self, name, arm, scale, express=None, hidden=False, targets=None):
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata([p * (scale * 0.001) for p in self.v], [], self.faces)
         ob = bpy.data.objects.new(name, mesh)
@@ -282,10 +296,15 @@ class Surface:
             idx = [x.value for x in mesh.attributes["source_index"].data]
             mesh.attributes.remove(mesh.attributes["source_index"])
             ob.shape_key_add(name="Basis")
-            for j, label in enumerate(EXPRESSIONS):
-                key = ob.shape_key_add(name="expr_" + label, from_mix=False)
-                for i, v in enumerate(key.data):
-                    v.co += Vector(deltas[idx[i]][j]) * (scale * 0.001)
+            triangles = np.array([f.vertices[:] for f in mesh.polygons])
+            base = np.array([v.co[:] for v in mesh.vertices])
+            names = targets or ["expr_" + label for label in EXPRESSIONS]
+            for j, label in enumerate(names):
+                key = ob.shape_key_add(name=label, from_mix=False)
+                offset = np.array([deltas[k][j] for k in idx]) * (scale * 0.001)
+                if targets is None:
+                    relax_morph(base, offset, triangles)
+                key.data.foreach_set("co", (base + offset).astype("f").ravel())
         ob.parent = arm
         ob.parent_type = "OBJECT"
         ob.modifiers.new("Skin", "ARMATURE").object = arm
@@ -294,6 +313,40 @@ class Surface:
         mesh.update()
         print(name, len(mesh.polygons), "tris", flush=True)
         return ob
+
+
+def relax_morph(base, offset, faces):
+    """Smooth only local creases. Keep the projected area positive along a linear morph.
+
+    A triangle's oriented area along the original normal is quadratic in weight.
+    Include its interior minimum to catch folds hidden between the endpoints.
+    """
+
+    def cross(v):
+        a, b, c = v[faces].transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+
+    n = cross(base)
+
+    def dot(a, b):
+        return np.sum(a * b, axis=1)
+
+    area = dot(n, n)
+    for _ in range(48):
+        a = dot(n, cross(offset))
+        end = dot(n, cross(base + offset))
+        b = end - area - a
+        t = np.clip(-0.5 * b / np.maximum(a, 1e-32), 0, 1)
+        bad = faces[np.minimum(end, area + t * (b + t * a)) < 0.14 * area]
+        if not len(bad):
+            return
+        # Dampen relative motion, preserving the group's common translation.
+        ids = np.unique(bad)
+        neighbors = faces[np.isin(faces, ids).any(axis=1)]
+        for i in ids:
+            adjacent = np.unique(neighbors[(neighbors == i).any(axis=1)])
+            offset[i] = 0.55 * offset[i] + 0.45 * offset[adjacent].mean(axis=0)
+    raise ValueError("expression surface has unresolved fold")
 
 
 def eyes(arm, bones, scale, paint, color, human=False):
@@ -305,10 +358,10 @@ def eyes(arm, bones, scale, paint, color, human=False):
         center = Vector(b.head) * 1000
         r = b.radius * 1000
         rows = []
-        for i in range(15):
-            th = (i - 7) * pi / 15
+        for i in range(13):
+            th = (i - 6) * pi / 13
             rows.append((center + Vector((0, 0, r * sin(th))), r * cos(th), r * cos(th), b.name))
-        surf.loft(rows, 24, mat)
+        surf.loft(rows, 20, mat)
         surf.finish(b.name + "_mesh", arm, scale, hidden=human)
 
 
@@ -327,7 +380,7 @@ def facial_offsets(p, tag, human):
     lid = exp(-((u / 9) ** 4) - (v / 6.5) ** 4) * front
     cheek = exp(-(((u - 2) / 10) ** 2) - ((v + 11) / 7) ** 2) * front
     corner = exp(-(((a / unit - 11) / 7.2) ** 2) - ((z - lip) / (6.7 * unit)) ** 2) * front
-    if tag == "brow":
+    if tag == "brow" and not human:
         brow, lid = 1, 0
     if tag == "lock":
         return [(0, 0, 0)] * 5
@@ -341,18 +394,18 @@ def facial_offsets(p, tag, human):
     ]:
         if human:
             if smile > 0:
-                squint = 0
-                raise_brow = 0.12
+                squint = 0.085 if smile > 2 else 0.035
+                raise_brow = 0.30 if smile > 2 else 0.08
             elif smile < 0 and squint > 0:
                 squint *= 0.6
             corner = (
-                min(a / 24, 1) ** 1.85
+                sin(pi * min(a / 27, 1) / 2) ** 2
                 * exp(-((max(0, a - 24) / 15) ** 2) - ((z - lip) / 15) ** 2)
                 * front
             )
         dz = (
             smile * corner
-            + max(0, smile) * 0.45 * cheek
+            + max(0, smile) * (0.62 if smile > 2 and human else 0.33) * cheek
             + brow * (raise_brow + tilt * u / 8)
             - v * squint * lid
         )
@@ -360,117 +413,73 @@ def facial_offsets(p, tag, human):
             dz += smile * (0.18 * lid * clamp((-v + 0.2) / 2) + 0.09 * corner * side)
         dx = side * unit * (abs(smile) * 0.52 * corner)
         dy = unit * (0.3 * cheek * smile + 0.75 * lid * squint)
-        if tag == "lid" or (human and abs(u) < 7.5 and abs(v) < 4.5 and front > 0.9):
+        if not human and tag == "lid":
+            # All five rings share a smooth radial field. Move along the sphere
+            # tangent without collapsing the recess into the anterior ring.
+            squeeze = squint * (0.76 if squint > 0 else 0.59)
+            dz = -v * squeeze * exp(-((u / 9.6) ** 4) - (v / 8.4) ** 4) + 0.24 * brow * raise_brow
+            dy = -v * dz / 6.9
+            dx = 0
+        elif human and abs(u) < 7.5 and abs(v) < 4.5 and front > 0.9:
             # Move the lid on the globe, preserving the recess of its inner edge.
             radius = 14.5 if human else 9.5
 
             def sphere(t):
                 return sqrt(max(0, radius**2 - (a - ex) ** 2 - t * t))
 
-            if not human and tag == "lid" and y >= ey:
-                # The outer lid ring descends into the upper globe during a frown.
-                # Preserve the globe clearance even where the neutral surface is tangent.
-                dy = max(dy, sphere(z - ez + dz) + 1.15 - (y - ey))
-            elif y > ey + 2:
-                dy = max(dy, sphere(z - ez + unit * dz) - sphere(z - ez) + 0.15)
-        if not human and tag in ("", "brow") and y > ey - 2 and abs(u) < 11 and abs(v) < 13:
-            dy = max(dy, sqrt(max(0, 10.65**2 - u * u - (v + dz) ** 2)) - (y - ey))
+            if y > ey + 2:
+                dy = max(dy, sphere(z - ez + unit * dz) - sphere(z - ez))
         out.append((dx, dy, unit * dz))
     return out
 
 
-def digits(m, s, side, skin, nail, human=False, foot=False, forearm=None):
+def digits(m, s, side, skin, nail, foot=False):
     def bone(n):
         return n + "_" + side
 
-    if human:
-        palm = bone("hand")
-        wrist = m.loft(
-            [
-                ((s * x, y, z), r, h, w)
-                for x, y, z, r, h, w in [
-                    (338, 49, 954, 24, 23, blend(bone("forearm"), palm, 0.32)),
-                    (341, 51, 930, 24, 21, palm),
-                    (348, 59, 902, 36, 21, palm),
-                    (357, 68, 868, 39, 16, palm),
-                    (358, 70, 855, 33, 12, palm),
-                ]
-            ],
-            16,
-            skin,
-            caps=(False, True),
-        )
-        m.join(forearm, wrist[0], skin)
+    palm = bone("foot" if foot else "hand")
     for i in range(5):
-        if human:
-            x = 318 + 16 * i
-            start = (s * x, 70, 865)
-            mid = (s * (x + 14), 82, 825 + (i - 2) ** 2 * 4)
-            end = (s * (x + 18), 132, 793 + (i - 2) ** 2 * 8)
-            a = b = bone("fingers")
-            radius = 8.75 - i * 0.31
+        bone_name = bone("toes" if foot else "fingers" if i else "thumb")
+        radius = 2.8 if i == 0 else 2.45 - 0.10 * abs(i - 2)
+        if foot:
+            x = 30 + 5.0 * i
+            p = (s * x, 26, 9.5)
+            q = (s * x, 44, 8)
+            r = (s * (x + 1), 61 - 2.3 * (i - 2) ** 2, 3.5)
             if i == 0:
-                start, mid, end = (s * 342, 61, 906), (s * 313, 91, 878), (s * 310, 116, 856)
-                a, b = bone("thumb"), bone("thumb_tip")
-                radius = 12
-            if i == 1:
-                a, b = bone("index"), bone("index_tip")
-                mid, end = (s * 350, 100, 820), (s * 357, 120, 780)
+                p, q, r = (s * 33, 19, 10), (s * 24, 31, 8), (s * 21, 39, 4.3)
         else:
-            a = b = bone("thumb" if i == 0 else "fingers")
-            palm = bone("hand")
-            radius = 2.45 if not i else 2.1
-            x = 94 + 4.6 * i
-            start, mid, end = (
-                (s * x, 69, 178),
-                (s * (x + 2), 82, 166),
-                (s * (x + 4), 91 - 1.6 * i, 155 + 1.6 * (i - 2) ** 2),
-            )
+            x = 92 + 4.8 * i
+            p = (s * x, 68, 178 + 0.7 * (i - 2) ** 2)
+            q = (s * (x + 2), 82 - 0.7 * (i - 2) ** 2, 169 + 1.2 * (i - 2) ** 2)
+            r = (s * (x + 3), 85 - 1.1 * (i - 2) ** 2, 154 + 1.55 * (i - 2) ** 2)
             if i == 0:
-                start, mid, end = (s * 98, 65, 182), (s * 89, 76, 176), (s * 84, 82, 171)
-            if foot:
-                a = b = bone("toes")
-                palm = bone("foot")
-                x = 31 + 5 * i
-                start, mid, end = (
-                    (s * x, 29, 10),
-                    (s * x, 45, 7),
-                    (s * (x + 1), 60 - 2 * (i - 2) ** 2, 4),
-                )
-                if i == 0:
-                    mid, end = (s * 25, 36, 8), (s * 20, 43, 5)
-        p, q, r = map(Vector, (start, mid, end))
-        bend = Vector((0, -8, 1)) if human and i > 1 else Vector((0, 0, 0))
+                p, q, r = (s * 99, 64, 184), (s * 89, 71, 176), (s * 86, 72, 167)
+        p, q, r = map(Vector, (p, q, r))
         m.loft(
             [
-                (p, radius * (1.36 if human and not i else 1.15), radius, blend(palm, a, 0.24)),
-                (p.lerp(q, 0.36), radius, radius, a),
-                (q, radius * 0.94, radius * 0.96, blend(a, b, 0.5) if a != b else a),
-                (q.lerp(r, 0.58) + bend, radius * 0.83, radius * 0.84, b),
-                (r, radius * 0.52, radius * 0.6, b),
+                (p, radius * 1.4, radius * 1.45, palm),
+                (p.lerp(q, 0.42), radius * 1.13, radius * 1.17, blend(palm, bone_name, 0.57)),
+                (q, radius, radius, bone_name),
+                (
+                    q.lerp(r, 0.53) + Vector((0, 1.1 if not foot else 0, 1)),
+                    radius * 0.89,
+                    radius * 0.92,
+                    bone_name,
+                ),
+                (r, radius * 0.6, radius * 0.72, bone_name),
             ],
-            10 if human else 6,
+            6,
             skin,
             None,
         )
-        if not human and not (foot and not i):
+        if not foot or i:
             m.spindle(
-                q.lerp(r, 0.72),
-                r + (r - q).normalized() * 3 + Vector((0, 0, -0.8)),
-                1.35,
-                1.2,
+                q.lerp(r, 0.77),
+                r + (r - q).normalized() * 2.6 + Vector((0, -0.5, -1)),
+                1.28,
+                1.15,
                 nail,
-                b,
-                5,
-            )
-        elif human:
-            m.spindle(
-                q.lerp(r, 0.56) + bend + Vector((0, -radius * 0.79, 0)),
-                r + Vector((0, -radius * 0.54, 0)),
-                radius * 0.7,
-                1,
-                nail,
-                b,
-                8,
-                tip=0.5,
+                bone_name,
+                4,
             )
