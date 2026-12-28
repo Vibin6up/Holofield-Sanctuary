@@ -1,19 +1,24 @@
-"""NVIDIA Isaac Sim 5.1 headless runtime for Holofield-Sanctuary (Stage S3).
+"""NVIDIA Isaac Sim 6.3 headless runtime for Holofield-Sanctuary (Wave A / v0.4.0).
 
 Uses:
-  - 1 `TiledRenderProduct` packing all 8 stereo eye cameras (4×2 × 64×64 = 256×128)
+  - 1 `render_product_tiled` packing all 8 stereo eye cameras (4x2 x 64x64 = 256x128)
     with lossless uncompressed `uint8` RGB readback.
-  - 1 `RenderProduct` (1280×720) for the Visitor / Spectator view.
-  - Dynamic circadian sun/moon/HDRI lighting, hearth firelight flicker, Lagarde
-    outdoor porous wetness shader modulation, and GPU Warp thermal/wetness/pain.
+  - 1 `RenderProduct` (1280x720) for the Visitor / Spectator view + Cabin Interior cam.
+  - Continuous circadian sun/moon arc, `dikhololo_night_2k.hdr` night fill + upper-
+    hemisphere NASA 4K `StarDome`, subtle RTX distance fog, warm hearth-bounce GI at
+    night, real Lagarde wetness via `UsdUVTexture.scale` + `clearcoat`, and GPU Warp
+    velocity-aligned `BasisCurves` rain streaks + fluttering low-emissive snow.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import math
+import queue
+import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
 import numpy as np
 from PIL import Image
@@ -32,15 +37,11 @@ GEN_DIR = REPO_ROOT / "assets" / "generated"
 TROOP_NAMES = ("momo", "pip", "kiki", "luna")
 EYE_RES = 64
 EXPRESSION_NAMES = ("expr_happy", "expr_sad", "expr_scared", "expr_mad", "expr_loving")
+VISITOR_CAM_POS = np.array([3.25, -3.35, 2.20], dtype=np.float32)
 
 
 def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -> int:
-    """Drive `UsdSkel.BlendShape` expression weights on any bound character meshes.
-
-    Expects `neutral` as Basis and canonical shape-key names in `EXPRESSION_NAMES`.
-    Safely no-ops on starter meshes that do not yet carry blendshapes.
-    Returns the number of `UsdSkel` animation/binding prims updated.
-    """
+    """Drive `UsdSkel.BlendShape` expression weights on any bound character meshes."""
     from pxr import UsdSkel, Vt  # type: ignore[import-not-found]
 
     root = stage.GetPrimAtPath(prim_root)
@@ -57,7 +58,6 @@ def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -
         bs_names = list(bs_attr.Get() or []) if bs_attr else []
         if not bs_names:
             continue
-        # Ensure a matching SkelAnimation child or existing anim target stores weights
         anim_targets = binding.GetAnimationSourceRel().GetTargets()
         if not anim_targets:
             continue
@@ -72,7 +72,6 @@ def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -
 
 
 def _gpu_vram_used_mb() -> float:
-    import subprocess
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -82,6 +81,283 @@ def _gpu_vram_used_mb() -> float:
         return float(out)
     except Exception:
         return -1.0
+
+
+def _configure_rtx_settings(settings) -> None:
+    """Enable fractional cutout opacity for crisp leaves & subtle RTX distance fog."""
+    settings.set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
+    settings.set_bool("/rtx/fog/enabled", True)
+    settings.set_float("/rtx/fog/fogStartDist", 13.0)
+    settings.set_float("/rtx/fog/fogEndDist", 65.0)
+    settings.set_float("/rtx/fog/fogColorIntensity", 0.35)
+
+
+class _EnvironmentRig:
+    """Shared dynamic sky, light, fog, Lagarde wetness & precipitation controller."""
+
+    def __init__(self, stage, sensors, settings) -> None:
+        from pxr import UsdGeom, UsdShade  # type: ignore[import-not-found]
+
+        self.stage = stage
+        self.sensors = sensors
+        self.settings = settings
+
+        self.sun_prim = stage.GetPrimAtPath("/World/Sky/SunLight")
+        self.moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
+        self.moon_orb = stage.GetPrimAtPath("/World/Sky/MoonOrb")
+        self.dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
+        self.star_dome = stage.GetPrimAtPath("/World/Sky/StarDome")
+        self.hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
+        self.lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+        self.water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
+        self.snow_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
+        self.rain_prim = stage.GetPrimAtPath("/World/Sky/RainCurves")
+
+        self.daylight_fills = [
+            (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 5400.0, "south"),
+            (stage.GetPrimAtPath("/World/Cabin/DaylightFill/NorthFill"), 4200.0, "north"),
+            (stage.GetPrimAtPath("/World/Cabin/DaylightFill/EastFill"), 3800.0, "east"),
+        ]
+
+        # Pre-cache Xform rotate ops for SunLight, MoonLight, SkyDome & MoonOrb translate
+        self._sun_ops = UsdGeom.Xformable(self.sun_prim).GetOrderedXformOps() if self.sun_prim.IsValid() else []
+        self._moon_ops = UsdGeom.Xformable(self.moon_prim).GetOrderedXformOps() if self.moon_prim.IsValid() else []
+        self._dome_ops = UsdGeom.Xformable(self.dome_prim).GetOrderedXformOps() if self.dome_prim.IsValid() else []
+        self._orb_ops = UsdGeom.Xformable(self.moon_orb).GetOrderedXformOps() if self.moon_orb.IsValid() else []
+
+        # Pre-cache wettable materials (supports BOTH textured UsdUVTexture.scale & untextured fallback!)
+        self.wet_entries = []
+        for prim in stage.Traverse():
+            attr = prim.GetAttribute("holofield:wettable")
+            if attr and attr.Get():
+                pbr_p = stage.GetPrimAtPath(f"{prim.GetPath()}/PreviewSurface")
+                if not pbr_p.IsValid():
+                    continue
+                alb_p = stage.GetPrimAtPath(f"{prim.GetPath()}/AlbedoTex")
+                rgh_p = stage.GetPrimAtPath(f"{prim.GetPath()}/RoughTex")
+                base_a = prim.GetAttribute("holofield:baseAlbedoScale")
+                base_a_v = tuple(float(c) for c in base_a.Get()) if (base_a and base_a.Get() is not None) else (1.0, 1.0, 1.0)
+                base_r = prim.GetAttribute("holofield:baseRoughScale")
+                base_r_v = float(base_r.Get()) if (base_r and base_r.Get() is not None) else 1.0
+                self.wet_entries.append((
+                    UsdShade.Shader(pbr_p),
+                    UsdShade.Shader(alb_p) if alb_p.IsValid() else None,
+                    UsdShade.Shader(rgh_p) if rgh_p.IsValid() else None,
+                    base_a_v,
+                    base_r_v,
+                ))
+
+        self.hdris = {
+            "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
+            "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
+            "night": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
+        }
+
+    def apply(self, weather, outdoor_wetness: float, tick: int, *, step_precip: bool = True) -> None:
+        from pxr import Gf, UsdGeom, UsdLux, UsdShade  # type: ignore[import-not-found]
+        from sanctuary.env_sensors import lagarde_wetness_factors
+
+        # Continuous circadian sun & moon arc
+        az_deg = (360.0 * weather.phase - 90.0) % 360.0
+        raw_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.sun_elev))))
+        sun_elev_active = max(8.0, raw_elev_deg)
+        if self.sun_prim.IsValid():
+            sl = UsdLux.DistantLight(self.sun_prim)
+            if weather.sun_elev > 0.28:
+                sun_int = (weather.sun_elev * 4200.0) * (1.0 if weather.weather == "clear" else 0.26)
+                sun_ang = 1.6 if weather.weather == "clear" else 10.0
+            elif weather.sun_elev > -0.05:
+                sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2600.0
+                sun_ang = 4.2 if weather.weather == "clear" else 11.0
+            else:
+                sun_int = 0.0
+                sun_ang = 1.6
+            sl.GetIntensityAttr().Set(float(sun_int))
+            sl.GetAngleAttr().Set(float(sun_ang))
+            sl.GetColorTemperatureAttr().Set(float(weather.cct_kelvin))
+            if weather.sun_elev < 0.24:
+                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.56, 0.26))
+            elif weather.weather != "clear":
+                sl.GetColorAttr().Set(Gf.Vec3f(0.84, 0.90, 1.0))
+            else:
+                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.96, 0.88))
+            if len(self._sun_ops) >= 2:
+                self._sun_ops[0].Set(float(az_deg))
+                self._sun_ops[1].Set(float(90.0 - sun_elev_active))
+
+        moon_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.moon_elev))))
+        if self.moon_prim.IsValid():
+            ml = UsdLux.DistantLight(self.moon_prim)
+            ml.GetIntensityAttr().Set(max(0.0, weather.moon_elev) * 420.0)
+            if len(self._moon_ops) >= 2:
+                self._moon_ops[0].Set(float((az_deg + 180.0) % 360.0))
+                self._moon_ops[1].Set(float(90.0 - max(10.0, moon_elev_deg)))
+        if self.moon_orb.IsValid():
+            if weather.moon_elev > 0.04 and len(self._orb_ops) >= 1:
+                rad = 52.0
+                elev_r = math.radians(max(14.0, moon_elev_deg * 0.65))
+                az_r = math.radians(125.0 + 30.0 * weather.phase)
+                self._orb_ops[0].Set(Gf.Vec3d(
+                    rad * math.cos(elev_r) * math.cos(az_r),
+                    rad * math.cos(elev_r) * math.sin(az_r),
+                    rad * math.sin(elev_r),
+                ))
+                UsdGeom.Imageable(self.moon_orb).MakeVisible()
+            else:
+                UsdGeom.Imageable(self.moon_orb).MakeInvisible()
+
+        # Primary HDRI sky dome + upper-hemisphere NASA 4K StarDome + subtle RTX fog color
+        if self.dome_prim.IsValid():
+            dl = UsdLux.DomeLight(self.dome_prim)
+            if weather.sun_elev > 0.28:
+                dl.GetTextureFileAttr().Set(self.hdris["day"])
+                if weather.weather == "clear":
+                    dl.GetIntensityAttr().Set(920.0)
+                    dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
+                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.22)
+                else:
+                    dl.GetIntensityAttr().Set(560.0)
+                    dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.82, 0.92))
+                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.55)
+                if self._dome_ops:
+                    self._dome_ops[0].Set(0.0)
+            elif weather.sun_elev > -0.05:
+                dl.GetTextureFileAttr().Set(self.hdris["sunset"])
+                dl.GetIntensityAttr().Set(640.0)
+                dl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.88, 0.80))
+                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.48)
+                if self._dome_ops:
+                    self._dome_ops[0].Set(float((az_deg + 45.0) % 360.0))
+            else:
+                # Readable blue-silver night sky fill via dikhololo_night_2k.hdr!
+                dl.GetTextureFileAttr().Set(self.hdris["night"])
+                dl.GetIntensityAttr().Set(520.0)
+                dl.GetColorAttr().Set(Gf.Vec3f(0.72, 0.82, 1.0))
+                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.28)
+                if self._dome_ops:
+                    self._dome_ops[0].Set(float((az_deg + 90.0) % 360.0))
+
+        if self.star_dome.IsValid():
+            if weather.star_alpha > 0.12:
+                UsdGeom.Imageable(self.star_dome).MakeVisible()
+            else:
+                UsdGeom.Imageable(self.star_dome).MakeInvisible()
+
+        # Hearth fire & Porch lantern flicker
+        flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
+        if self.hearth_light.IsValid():
+            UsdLux.SphereLight(self.hearth_light).GetIntensityAttr().Set(24000.0 * flicker)
+        if self.lantern_light.IsValid():
+            l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
+            base_l = 200.0 if weather.sun_elev > 0.28 else (45000.0 if weather.sun_elev > -0.05 else 85000.0)
+            UsdLux.SphereLight(self.lantern_light).GetIntensityAttr().Set(base_l * l_flicker)
+
+        # Dual role for existing 3 RectLights (ZERO extra lights!): daytime sky bounce vs. night hearth GI
+        for fill_prim, base_int, tag in self.daylight_fills:
+            if not fill_prim.IsValid():
+                continue
+            rl = UsdLux.RectLight(fill_prim)
+            if weather.sun_elev > 0.28:
+                scale, col = (1.0, (1.0, 0.97, 0.90)) if weather.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
+                rl.GetIntensityAttr().Set(base_int * scale)
+                rl.GetColorAttr().Set(Gf.Vec3f(*col))
+            elif weather.sun_elev > -0.05:
+                rl.GetIntensityAttr().Set(base_int * 0.28)
+                rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.68, 0.42))
+            else:
+                if tag in ("south", "north"):
+                    # Warm indirect hearth bounce illuminating walls, ceiling & Luna!
+                    rl.GetIntensityAttr().Set(950.0 * flicker)
+                    rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.52, 0.22))
+                else:
+                    # Subtle cool moonlight rim near East window
+                    rl.GetIntensityAttr().Set(180.0)
+                    rl.GetColorAttr().Set(Gf.Vec3f(0.48, 0.68, 1.0))
+
+        # Stream normal scroll
+        if self.water_xform_prim.IsValid():
+            tx = UsdShade.Shader(self.water_xform_prim).GetInput("translation")
+            if tx:
+                tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
+
+        # REAL Lagarde porous wetness modulation (works on BOTH textured & untextured materials!)
+        w_clamped = max(0.0, min(1.0, float(outdoor_wetness)))
+        alb_m, rgh_m = lagarde_wetness_factors(w_clamped)
+        cc_val = 0.78 * (w_clamped ** 1.3)
+        cc_rgh = 0.04 + 0.12 * (1.0 - w_clamped)
+        for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
+            if alb_sh is not None:
+                sc_in = alb_sh.GetInput("scale")
+                if sc_in:
+                    sc_in.Set(Gf.Vec4f(base_a[0] * alb_m, base_a[1] * alb_m, base_a[2] * alb_m, 1.0))
+            else:
+                d_in = pbr_sh.GetInput("diffuseColor")
+                if d_in and not d_in.HasConnectedSource():
+                    d_in.Set(Gf.Vec3f(0.20 * alb_m, 0.24 * alb_m, 0.14 * alb_m))
+            if rgh_sh is not None:
+                rs_in = rgh_sh.GetInput("scale")
+                if rs_in:
+                    r_eff = max(0.22, base_r * (1.0 - 0.68 * w_clamped))
+                    rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+            else:
+                r_in = pbr_sh.GetInput("roughness")
+                if r_in and not r_in.HasConnectedSource():
+                    r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
+            cc_in = pbr_sh.GetInput("clearcoat")
+            if cc_in:
+                cc_in.Set(float(cc_val))
+            ccr_in = pbr_sh.GetInput("clearcoatRoughness")
+            if ccr_in:
+                ccr_in.Set(float(cc_rgh))
+
+        # Precipitation: BasisCurves velocity-aligned rain streaks vs. low-emissive fluttering snow
+        if weather.weather == "rain" and weather.precip_intensity > 0.01:
+            pts = self.sensors.step_precipitation(weather, dt=0.04) if step_precip else self.sensors.precip_pos
+            in_cab = (pts[:, 0] >= -5.98) & (pts[:, 0] <= -1.02) & (pts[:, 1] >= -2.98) & (pts[:, 1] <= 2.98) & (pts[:, 2] <= 3.62)
+            ext = pts[~in_cab]
+            if self.rain_prim.IsValid() and len(ext) > 0:
+                streak = np.array([-0.028 * weather.wind_speed, -0.058 * weather.wind_speed, 0.26], dtype=np.float32)
+                ext_s = ext[:1400]
+                hw = 0.0028
+                verts = []
+                counts = []
+                indices = []
+                for idx_r, p in enumerate(ext_s):
+                    px, py, pz = float(p[0]), float(p[1]), float(p[2])
+                    qx, qy, qz = px + float(streak[0]), py + float(streak[1]), pz + float(streak[2])
+                    base_i = idx_r * 4
+                    verts.extend([
+                        Gf.Vec3f(px - hw, py - hw, pz),
+                        Gf.Vec3f(px + hw, py + hw, pz),
+                        Gf.Vec3f(qx + hw, qy + hw, qz),
+                        Gf.Vec3f(qx - hw, qy - hw, qz),
+                    ])
+                    counts.append(4)
+                    indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
+                rm = UsdGeom.Mesh(self.rain_prim)
+                rm.GetPointsAttr().Set(verts)
+                rm.GetFaceVertexCountsAttr().Set(counts)
+                rm.GetFaceVertexIndicesAttr().Set(indices)
+                UsdGeom.Imageable(self.rain_prim).MakeVisible()
+            if self.snow_prim.IsValid():
+                UsdGeom.Imageable(self.snow_prim).MakeInvisible()
+        elif weather.weather == "snow" and weather.precip_intensity > 0.01:
+            pts = self.sensors.step_precipitation(weather, dt=0.04) if step_precip else self.sensors.precip_pos
+            in_cab = (pts[:, 0] >= -5.98) & (pts[:, 0] <= -1.02) & (pts[:, 1] >= -2.98) & (pts[:, 1] <= 2.98) & (pts[:, 2] <= 3.62)
+            dist_cam = np.linalg.norm(pts - VISITOR_CAM_POS[None, :], axis=1)
+            ext = pts[(~in_cab) & (dist_cam > 1.15)][:1400]
+            if self.snow_prim.IsValid():
+                pp = UsdGeom.Points(self.snow_prim)
+                pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
+                pp.GetWidthsAttr().Set([0.0055] * len(ext))
+                UsdGeom.Imageable(self.snow_prim).MakeVisible()
+            if self.rain_prim.IsValid():
+                UsdGeom.Imageable(self.rain_prim).MakeInvisible()
+        else:
+            if self.snow_prim.IsValid():
+                UsdGeom.Imageable(self.snow_prim).MakeInvisible()
+            if self.rain_prim.IsValid():
+                UsdGeom.Imageable(self.rain_prim).MakeInvisible()
 
 
 def run_s3(
@@ -109,16 +385,11 @@ def run_s3(
     import omni.replicator.core as rep  # type: ignore[import-not-found]
     import omni.timeline  # type: ignore[import-not-found]
     import omni.usd  # type: ignore[import-not-found]
-    from pxr import Gf, UsdGeom, UsdLux, UsdShade  # type: ignore[import-not-found]
 
-    carb.settings.get_settings().set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
+    from sanctuary.env_sensors import SanctuaryEnvSensors, circadian_weather_state
 
-    from sanctuary.env_sensors import (
-        SanctuaryEnvSensors,
-        WeatherSnapshot,
-        circadian_weather_state,
-        lagarde_wetness_factors,
-    )
+    settings = carb.settings.get_settings()
+    _configure_rtx_settings(settings)
 
     t_boot = time.perf_counter()
     usd_ctx = omni.usd.get_context()
@@ -127,34 +398,22 @@ def run_s3(
         app.update()
     stage = usd_ctx.get_stage()
 
-    # Bind Warp roof-occlusion, thermal, wetness & precipitation sensors
     sensors = SanctuaryEnvSensors(usdc_path)
+    env_rig = _EnvironmentRig(stage, sensors, settings)
 
-    # Create 1 single-pass render_product_tiled packing all 8 stereo eyes (4×2 × 64×64 = 256×128)
     eye_cam_paths = [
         f"/World/Troop/{name}/eye_{side}_cam"
         for name in TROOP_NAMES
         for side in ("L", "R")
     ]
     used_tiled_api = "render_product_tiled"
-    try:
-        eyes_rp = rep.create.render_product_tiled(
-            cameras=eye_cam_paths,
-            tile_resolution=(EYE_RES, EYE_RES),
-        )
-        eyes_annot = rep.AnnotatorRegistry.get_annotator("rgb")
-        eyes_annot.attach([eyes_rp])
-    except Exception as exc:
-        print(f"[s3] render_product_tiled fallback note: {exc}")
-        used_tiled_api = "individual_eye_fallback"
-        eyes_rps = [rep.create.render_product(p, (EYE_RES, EYE_RES)) for p in eye_cam_paths]
-        eyes_annots = [rep.AnnotatorRegistry.get_annotator("rgb") for _ in eyes_rps]
-        for a, rp in zip(eyes_annots, eyes_rps):
-            a.attach([rp])
-        eyes_rp = eyes_rps[0]
-        eyes_annot = eyes_annots[0]
+    eyes_rp = rep.create.render_product_tiled(
+        cameras=eye_cam_paths,
+        tile_resolution=(EYE_RES, EYE_RES),
+    )
+    eyes_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    eyes_annot.attach([eyes_rp])
 
-    # Create Visitor (1280×720) & Cabin Interior Hearth (960×540) cameras
     vis_rp = rep.create.render_product("/World/Cameras/VisitorCam", (1280, 720))
     vis_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     vis_annot.attach([vis_rp])
@@ -163,144 +422,28 @@ def run_s3(
     cabin_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     cabin_annot.attach([cabin_rp])
 
-    # Pre-cache lighting, water ripple xform, porch lantern, precipitation & outdoor wettable prims
-    sun_prim = stage.GetPrimAtPath("/World/Sky/SunLight")
-    moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
-    dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
-    hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
-    lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
-    daylight_fills = [
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 4200.0),
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/NorthFill"), 3200.0),
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/EastFill"), 3000.0),
-    ]
-    water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
-    precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
-    wet_surfaces = []
-    for prim in stage.Traverse():
-        attr = prim.GetAttribute("holofield:wettable")
-        if attr and attr.Get():
-            pbr = stage.GetPrimAtPath(f"{prim.GetPath()}/PreviewSurface")
-            if pbr.IsValid():
-                wet_surfaces.append(UsdShade.Shader(pbr))
-
-    hdris = {
-        "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
-        "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
-        "night": str(DL_DIR / "celestial" / "nasa_starmap_2020_4k" / "starmap_2020_4k.exr"),
-        "night_fallback": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
-    }
-
-    def apply_env(weather: WeatherSnapshot, outdoor_wetness: float, tick: int) -> None:
-        # Sun & Moon lights (physically-based lux scale matching HearthLight ~28k cd)
-        if sun_prim.IsValid():
-            sl = UsdLux.DistantLight(sun_prim)
-            sl.GetIntensityAttr().Set(max(0.0, weather.sun_elev) * 4200.0)
-            if weather.sun_elev < 0.25:
-                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.58, 0.28))
-            else:
-                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.96, 0.88))
-        if moon_prim.IsValid():
-            ml = UsdLux.DistantLight(moon_prim)
-            ml.GetIntensityAttr().Set(max(0.0, weather.moon_elev) * 320.0)
-        if dome_prim.IsValid():
-            dl = UsdLux.DomeLight(dome_prim)
-            if weather.sun_elev > 0.28:
-                dl.GetTextureFileAttr().Set(hdris["day"])
-                dl.GetIntensityAttr().Set(950.0 if weather.weather == "clear" else 520.0)
-            elif weather.sun_elev > -0.05:
-                dl.GetTextureFileAttr().Set(hdris["sunset"])
-                dl.GetIntensityAttr().Set(620.0)
-            else:
-                stars = hdris["night"] if Path(hdris["night"]).exists() else hdris["night_fallback"]
-                dl.GetTextureFileAttr().Set(stars)
-                dl.GetIntensityAttr().Set(420.0)
-        if hearth_light.IsValid():
-            flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
-            UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(26000.0 * flicker)
-        if lantern_light.IsValid():
-            l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
-            base_l = 400.0 if weather.sun_elev > 0.28 else (16000.0 if weather.sun_elev > -0.05 else 24000.0)
-            UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l * l_flicker)
-        if weather.sun_elev > 0.28:
-            fill_scale, fill_col = (1.0, (1.0, 0.97, 0.90)) if weather.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
-        elif weather.sun_elev > -0.05:
-            fill_scale, fill_col = 0.26, (1.0, 0.68, 0.42)
-        else:
-            fill_scale, fill_col = 0.012, (0.55, 0.68, 1.0)
-        for fill_prim, base_int in daylight_fills:
-            if fill_prim.IsValid():
-                rl = UsdLux.RectLight(fill_prim)
-                rl.GetIntensityAttr().Set(base_int * fill_scale)
-                rl.GetColorAttr().Set(Gf.Vec3f(*fill_col))
-        if water_xform_prim.IsValid():
-            tx = UsdShade.Shader(water_xform_prim).GetInput("translation")
-            if tx:
-                tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
-        if precip_prim.IsValid():
-            img_api = UsdGeom.Imageable(precip_prim)
-            if weather.weather in ("rain", "snow") and weather.precip_intensity > 0.01:
-                pts = sensors.step_precipitation(weather, dt=0.04)
-                # Strictly exclude any droplet inside cabin roof footprint/volume
-                in_cabin = (
-                    (pts[:, 0] >= -5.95) & (pts[:, 0] <= -1.05)
-                    & (pts[:, 1] >= -2.95) & (pts[:, 1] <= 2.95)
-                    & (pts[:, 2] <= 2.85)
-                )
-                ext = pts[~in_cabin][::2]
-                pp = UsdGeom.Points(precip_prim)
-                pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
-                width = 0.006 if weather.weather == "rain" else 0.011
-                pp.GetWidthsAttr().Set([width] * len(ext))
-                img_api.MakeVisible()
-            else:
-                img_api.MakeInvisible()
-        # Lagarde porous wetness darkening & roughness sharpening on outdoor materials only
-        alb_m, rgh_m = lagarde_wetness_factors(outdoor_wetness)
-        for sh in wet_surfaces:
-            r_in = sh.GetInput("roughness")
-            if r_in and not r_in.HasConnectedSource():
-                r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
-            d_in = sh.GetInput("diffuseColor")
-            if d_in and not d_in.HasConnectedSource():
-                d_in.Set(Gf.Vec3f(0.14 * alb_m, 0.29 * alb_m, 0.10 * alb_m))
-
     def read_rgb(annot) -> np.ndarray:
         arr = annot.get_data()
         if arr is None or arr.size == 0:
             return np.zeros((1, 1, 3), dtype=np.uint8)
         arr = np.asarray(arr, dtype=np.uint8)
-        if arr.ndim == 3 and arr.shape[2] >= 3:
-            return arr[:, :, :3].copy()
-        return arr
+        return arr[:, :, :3].copy() if arr.ndim == 3 and arr.shape[2] >= 3 else arr
 
     def read_tiled_eyes() -> tuple[np.ndarray, np.ndarray]:
-        if used_tiled_api == "render_product_tiled":
-            mega = read_rgb(eyes_annot)
-            h, w = mega.shape[:2]
-            # Handle any tile layout (e.g. 3×3 or 4×2) emitted by render_product_tiled
-            out_mega = np.zeros((EYE_RES * 2, EYE_RES * 4, 3), dtype=np.uint8)
-            eyes = np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
-            cols = max(1, w // EYE_RES)
-            for idx in range(8):
-                sr, sc = idx // cols, idx % cols
-                if (sr + 1) * EYE_RES <= h and (sc + 1) * EYE_RES <= w:
-                    tile = mega[sr * EYE_RES : (sr + 1) * EYE_RES, sc * EYE_RES : (sc + 1) * EYE_RES]
-                    eyes[idx // 2, idx % 2] = tile
-                    dr, dc = idx // 4, idx % 4
-                    out_mega[dr * EYE_RES : (dr + 1) * EYE_RES, dc * EYE_RES : (dc + 1) * EYE_RES] = tile
-            return eyes, out_mega
+        mega = read_rgb(eyes_annot)
+        h, w = mega.shape[:2]
+        out_mega = np.zeros((EYE_RES * 2, EYE_RES * 4, 3), dtype=np.uint8)
         eyes = np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
-        mega = np.zeros((EYE_RES * 2, EYE_RES * 4, 3), dtype=np.uint8)
-        for idx, a in enumerate(eyes_annots):
-            tile = read_rgb(a)
-            if tile.shape[:2] == (EYE_RES, EYE_RES):
+        cols = max(1, w // EYE_RES)
+        for idx in range(8):
+            sr, sc = idx // cols, idx % cols
+            if (sr + 1) * EYE_RES <= h and (sc + 1) * EYE_RES <= w:
+                tile = mega[sr * EYE_RES : (sr + 1) * EYE_RES, sc * EYE_RES : (sc + 1) * EYE_RES]
                 eyes[idx // 2, idx % 2] = tile
-                r, c = idx // 4, idx % 4
-                mega[r * EYE_RES : (r + 1) * EYE_RES, c * EYE_RES : (c + 1) * EYE_RES] = tile
-        return eyes, mega
+                dr, dc = idx // 4, idx % 4
+                out_mega[dr * EYE_RES : (dr + 1) * EYE_RES, dc * EYE_RES : (dc + 1) * EYE_RES] = tile
+        return eyes, out_mega
 
-    # Start physics timeline
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
     for _ in range(18):
@@ -309,7 +452,7 @@ def run_s3(
 
     agent_positions = np.array(
         [
-            [-0.85, 0.25, 0.05],
+            [-0.85, 0.25, 0.08],
             [0.45, -0.35, 0.05],
             [1.25, 0.85, 0.05],
             [-2.65, -0.25, 0.05],
@@ -320,7 +463,6 @@ def run_s3(
     body_temp = np.full(4, 38.0, dtype=np.float32)
     vdown = np.zeros(4, dtype=np.float32)
 
-    import importlib.metadata
     try:
         isaac_ver = importlib.metadata.version("isaacsim")
     except Exception:
@@ -343,8 +485,8 @@ def run_s3(
         ]
         for fname, phase, wname, precip, tout, wet_val in scenarios:
             w = circadian_weather_state(phase, weather_override=wname, precip_override=precip, outdoor_temp_override=tout)
-            apply_env(w, wet_val, tick=12)
-            for _ in range(14):
+            for k in range(14):
+                env_rig.apply(w, wet_val, tick=12 + k, step_precip=True)
                 app.update()
             vis = read_rgb(vis_annot)
             Image.fromarray(vis).save(snapshot_dir / fname)
@@ -377,14 +519,13 @@ def run_s3(
                     "std": round(float(cabin_img.std()), 2),
                 }
 
-        # Steady-state FPS & VRAM benchmark (day clear, 40 ticks)
         w_bench = circadian_weather_state(0.45, weather_override="clear")
-        apply_env(w_bench, 0.0, tick=20)
+        env_rig.apply(w_bench, 0.0, tick=20, step_precip=False)
         for _ in range(10):
             app.update()
         t0 = time.perf_counter()
         n_frames = 40
-        for k in range(n_frames):
+        for _ in range(n_frames):
             app.update()
             _ = sensors.step(agent_positions, vdown, coat_wet, body_temp, w_bench, dt=0.05)
             _ = read_tiled_eyes()
@@ -394,10 +535,7 @@ def run_s3(
         summary["warp_sensor_sample"] = {
             k: [round(float(x), 3) for x in v]
             for k, v in sensors.step(
-                agent_positions,
-                vdown,
-                coat_wet,
-                body_temp,
+                agent_positions, vdown, coat_wet, body_temp,
                 circadian_weather_state(0.72, weather_override="rain", outdoor_temp_override=9.0),
                 dt=0.5,
             ).items()
@@ -405,7 +543,6 @@ def run_s3(
         (snapshot_dir / "s3_benchmark.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"[s3] benchmark: {json.dumps(summary, indent=2)}")
 
-    # Optional live SanctuaryTransport streaming loop
     elif serve_shm or serve_tcp:
         shm = ShmRingTransport(name=serve_shm, create=True) if serve_shm else None
         tick = 0
@@ -413,7 +550,7 @@ def run_s3(
             while max_ticks == 0 or tick < max_ticks:
                 phase = (0.35 + tick * 0.0001) % 1.0
                 w = circadian_weather_state(phase)
-                apply_env(w, 0.0, tick=tick)
+                env_rig.apply(w, float(coat_wet.mean()), tick=tick)
                 app.update()
                 env = sensors.step(agent_positions, vdown, coat_wet, body_temp, w, dt=0.05)
                 coat_wet = env["coat_wetness"]
@@ -461,15 +598,7 @@ def run_s4_tcp_server(
     snapshot_dir: Path | None = None,
     ready_file: Path | None = None,
 ) -> dict:
-    """Thread-safe Isaac Sim 6.3 TCP server driving 40-bone CPG/IK UsdSkel marmosets.
-
-    Receives `SanctuaryMotorPacket`s from Holofield's 4 live `EmbodiedMarmoset3D`
-    brains over `TCP_NODELAY`, executes USD/Kit/PhysX/Warp/RTX steps synchronously
-    on the main thread, and returns lossless `8×(64,64,3)` RGB + egocentric sensors.
-    """
-    import importlib.metadata
-    import queue
-
+    """Thread-safe Isaac Sim 6.3 TCP server driving 40-bone CPG/IK UsdSkel marmosets."""
     from isaacsim import SimulationApp  # type: ignore[import-not-found]
 
     app = SimulationApp(
@@ -485,16 +614,14 @@ def run_s4_tcp_server(
     import omni.replicator.core as rep  # type: ignore[import-not-found]
     import omni.timeline  # type: ignore[import-not-found]
     import omni.usd  # type: ignore[import-not-found]
-    from pxr import Gf, UsdGeom, UsdLux  # type: ignore[import-not-found]
+    from pxr import Gf, UsdGeom  # type: ignore[import-not-found]
 
-    carb.settings.get_settings().set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
-
-    from sanctuary.env_sensors import (
-        SanctuaryEnvSensors,
-        circadian_weather_state,
-    )
+    from sanctuary.env_sensors import SanctuaryEnvSensors, circadian_weather_state
     from sanctuary.primate_motor import PrimateMotorController, neuromod_to_expression
     from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+
+    settings = carb.settings.get_settings()
+    _configure_rtx_settings(settings)
 
     t_boot = time.perf_counter()
     usd_ctx = omni.usd.get_context()
@@ -504,6 +631,7 @@ def run_s4_tcp_server(
     stage = usd_ctx.get_stage()
 
     sensors = SanctuaryEnvSensors(usdc_path)
+    env_rig = _EnvironmentRig(stage, sensors, settings)
     driver = UsdSkelTroopDriver(stage)
     controllers = {
         name: PrimateMotorController(phase_offset=0.25 * idx)
@@ -527,7 +655,6 @@ def run_s4_tcp_server(
     vis_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     vis_annot.attach([vis_rp])
 
-    # Gait close-up tracking camera hovering ~1.1 m from Momo & Pip
     cu_cam = UsdGeom.Camera.Define(stage, "/World/Cameras/GaitCloseupCam")
     cu_cam.CreateFocalLengthAttr(34.0)
     cu_cam.CreateHorizontalApertureAttr(36.0)
@@ -538,24 +665,6 @@ def run_s4_tcp_server(
     cu_rp = rep.create.render_product("/World/Cameras/GaitCloseupCam", (960, 540))
     cu_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     cu_annot.attach([cu_rp])
-
-    sun_prim = stage.GetPrimAtPath("/World/Sky/SunLight")
-    moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
-    dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
-    hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
-    lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
-    daylight_fills = [
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 4200.0),
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/NorthFill"), 3200.0),
-        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/EastFill"), 3000.0),
-    ]
-    water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
-    precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
-    hdris = {
-        "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
-        "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
-        "night": str(DL_DIR / "celestial" / "nasa_starmap_2020_4k" / "starmap_2020_4k.exr"),
-    }
 
     def read_rgb(annot) -> np.ndarray:
         arr = annot.get_data()
@@ -605,7 +714,6 @@ def run_s4_tcp_server(
     if snapshot_dir is not None:
         snapshot_dir.mkdir(parents=True, exist_ok=True)
 
-    # Thread-safe mailbox between TcpSanctuaryServer thread and Kit main thread
     req_q: queue.Queue = queue.Queue()
 
     def _enqueue(pkt: SanctuaryMotorPacket) -> SanctuaryObservation:
@@ -622,6 +730,7 @@ def run_s4_tcp_server(
 
     coat_wet = np.zeros(4, dtype=np.float32)
     body_temp = np.full(4, 38.0, dtype=np.float32)
+    outdoor_wet = 0.0
     dt = 0.06
     tick_times: list[float] = []
     tick = 0
@@ -634,55 +743,11 @@ def run_s4_tcp_server(
                 continue
             t0 = time.perf_counter()
 
-            # Smooth circadian progression across the rollout (bright day -> warm golden dusk)
             phase = 0.45 + 0.24 * (tick / max(1, max_ticks))
-            w = circadian_weather_state(phase, weather_override="rain" if tick >= int(0.65 * max_ticks) else "clear")
-            if sun_prim.IsValid():
-                UsdLux.DistantLight(sun_prim).GetIntensityAttr().Set(max(0.0, w.sun_elev) * 4200.0)
-            if moon_prim.IsValid():
-                UsdLux.DistantLight(moon_prim).GetIntensityAttr().Set(max(0.0, w.moon_elev) * 260.0)
-            if dome_prim.IsValid():
-                dl = UsdLux.DomeLight(dome_prim)
-                dl.GetTextureFileAttr().Set(hdris["day"] if w.sun_elev > 0.28 else hdris["sunset"])
-                dl.GetIntensityAttr().Set(920.0 if w.weather == "clear" else 560.0)
-            if hearth_light.IsValid():
-                flicker = 1.0 + 0.14 * math.sin(tick * 0.45)
-                UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(26000.0 * flicker)
-            if lantern_light.IsValid():
-                base_l = 400.0 if w.sun_elev > 0.28 else 18000.0
-                UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l)
-            if w.sun_elev > 0.28:
-                fill_scale, fill_col = (1.0, (1.0, 0.97, 0.90)) if w.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
-            elif w.sun_elev > -0.05:
-                fill_scale, fill_col = 0.26, (1.0, 0.68, 0.42)
-            else:
-                fill_scale, fill_col = 0.012, (0.55, 0.68, 1.0)
-            for fill_prim, base_int in daylight_fills:
-                if fill_prim.IsValid():
-                    rl = UsdLux.RectLight(fill_prim)
-                    rl.GetIntensityAttr().Set(base_int * fill_scale)
-                    rl.GetColorAttr().Set(Gf.Vec3f(*fill_col))
-            if water_xform_prim.IsValid():
-                from pxr import UsdShade  # type: ignore[import-not-found]
-                tx = UsdShade.Shader(water_xform_prim).GetInput("translation")
-                if tx:
-                    tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
-            if precip_prim.IsValid():
-                img_api = UsdGeom.Imageable(precip_prim)
-                if w.weather in ("rain", "snow") and w.precip_intensity > 0.01:
-                    pts = sensors.step_precipitation(w, dt=0.04)
-                    in_cabin = (
-                        (pts[:, 0] >= -5.95) & (pts[:, 0] <= -1.05)
-                        & (pts[:, 1] >= -2.95) & (pts[:, 1] <= 2.95)
-                        & (pts[:, 2] <= 2.85)
-                    )
-                    ext = pts[~in_cabin][::2]
-                    pp = UsdGeom.Points(precip_prim)
-                    pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
-                    pp.GetWidthsAttr().Set([0.006 if w.weather == "rain" else 0.011] * len(ext))
-                    img_api.MakeVisible()
-                else:
-                    img_api.MakeInvisible()
+            is_rain = tick >= int(0.65 * max_ticks)
+            w = circadian_weather_state(phase, weather_override="rain" if is_rain else "clear")
+            outdoor_wet = min(1.0, outdoor_wet + 0.04) if is_rain else max(0.0, outdoor_wet - 0.02)
+            env_rig.apply(w, outdoor_wet, tick=tick)
 
             cmds = list(pkt.commands)
             for idx, name in enumerate(TROOP_NAMES):

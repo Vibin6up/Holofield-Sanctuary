@@ -20,7 +20,7 @@ from sanctuary.primate_motor import quat_mul
 from sanctuary.scene_builder import _stream_x, _terrain_height
 
 TROOP_INITIAL: Tuple[Tuple[str, Tuple[float, float, float], float], ...] = (
-    ("momo", (-0.85, 0.25, 0.03), -85.0),
+    ("momo", (-0.85, 0.25, 0.08), -85.0),
     ("pip", (0.45, -0.35, 0.00), 15.0),
     ("kiki", (1.25, 0.85, 0.00), 155.0),
     ("luna", (-2.65, -0.25, 0.04), 100.0),
@@ -176,7 +176,7 @@ class UsdSkelTroopDriver:
         if -5.45 <= x <= -1.55 and -2.45 <= y <= 2.45:
             return 0.04
         if -1.55 < x <= -0.45 and -2.10 <= y <= 0.90:
-            return 0.03
+            return 0.08
         return _terrain_height(x, y)
 
     def _resolve_collisions(self, name: str, old_x: float, old_y: float, new_x: float, new_y: float) -> tuple[float, float, bool]:

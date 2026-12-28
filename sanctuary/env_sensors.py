@@ -195,19 +195,26 @@ if _HAS_WARP:
     def _precip_step_kernel(
         mesh_id: wp.uint64,
         pos: wp.array(dtype=wp.vec3),
-        vel: wp.array(dtype=wp.vec3),
+        phases: wp.array(dtype=wp.float32),
         respawn_seeds: wp.array(dtype=wp.vec3),
+        base_vel: wp.vec3,
+        flutter_amp: float,
+        sim_time: float,
         dt: float,
     ):
         i = wp.tid()
         p = pos[i]
-        v = vel[i]
-        step = v * dt
+        ph = phases[i]
+        vx = base_vel[0] + flutter_amp * wp.sin(1.7 * sim_time + ph)
+        vy = base_vel[1] + flutter_amp * wp.cos(1.3 * sim_time + 1.7 * ph)
+        vz = base_vel[2]
+        step = wp.vec3(vx * dt, vy * dt, vz * dt)
         dist = wp.length(step)
         dir_v = step / wp.max(dist, 1e-6)
-        hit = wp.mesh_query_ray(mesh_id, p, dir_v, dist + 0.05)
+        hit = wp.mesh_query_ray(mesh_id, p, dir_v, dist + 0.08)
         np_ = p + step
-        if hit.result or np_[2] <= 0.02 or wp.abs(np_[0]) > 7.6 or wp.abs(np_[1]) > 7.6:
+        under_now = wp.mesh_query_ray(mesh_id, wp.vec3(np_[0], np_[1], np_[2] + 0.04), wp.vec3(0.0, 0.0, 1.0), 10.0)
+        if hit.result or under_now.result or np_[2] <= 0.04 or wp.abs(np_[0]) > 8.2 or wp.abs(np_[1]) > 8.2:
             pos[i] = respawn_seeds[i]
         else:
             pos[i] = np_
@@ -222,7 +229,7 @@ class SanctuaryEnvSensors:
         *,
         roof_prim_path: str = "/World/Cabin/RoofOccluder",
         hearth_pos: Tuple[float, float, float] = (-4.85, 0.0, 0.38),
-        n_precip: int = 2048,
+        n_precip: int = 3072,
         device: str | None = None,
     ) -> None:
         self.hearth_pos = tuple(float(c) for c in hearth_pos)
@@ -247,14 +254,23 @@ class SanctuaryEnvSensors:
         rng = np.random.default_rng(2026)
         self._precip_seeds = np.stack(
             [
-                rng.uniform(-7.3, 7.3, self.n_precip),
-                rng.uniform(-7.3, 7.3, self.n_precip),
-                rng.uniform(5.2, 8.8, self.n_precip),
+                rng.uniform(-7.6, 7.6, self.n_precip),
+                rng.uniform(-7.6, 7.6, self.n_precip),
+                rng.uniform(4.8, 6.8, self.n_precip),
             ],
             axis=-1,
         ).astype(np.float32)
+        self._precip_phases = rng.uniform(0.0, 2.0 * math.pi, self.n_precip).astype(np.float32)
         self.precip_pos = self._precip_seeds.copy()
-        self.precip_pos[:, 2] = rng.uniform(0.4, 8.5, self.n_precip).astype(np.float32)
+        self.precip_pos[:, 2] = rng.uniform(0.25, 6.5, self.n_precip).astype(np.float32)
+        self._sim_time = 0.0
+        self._wp_pos = None
+        self._wp_seeds = None
+        self._wp_phases = None
+        if self.use_warp:
+            self._wp_pos = wp.array(self.precip_pos, dtype=wp.vec3, device=self.device)
+            self._wp_seeds = wp.array(self._precip_seeds, dtype=wp.vec3, device=self.device)
+            self._wp_phases = wp.array(self._precip_phases, dtype=wp.float32, device=self.device)
 
         # Precompute XY roof footprint fallback for non-Warp environments
         self._roof_xmin = float(self.verts[:, 0].min())
@@ -362,27 +378,37 @@ class SanctuaryEnvSensors:
         }
 
     def step_precipitation(self, weather: WeatherSnapshot, dt: float = 0.04) -> np.ndarray:
-        """Advance roof-occluded rain/snow droplets; returns current (N, 3) positions."""
+        """Advance roof-occluded rain/snow droplets using persistent Warp GPU arrays."""
         if weather.weather not in ("rain", "snow") or weather.precip_intensity <= 0.01:
             return self.precip_pos
-        vy = 1.4 * weather.wind_speed
-        vz = -9.5 if weather.weather == "rain" else -1.8
-        vel = np.tile(np.array([0.5 * weather.wind_speed, vy, vz], dtype=np.float32), (self.n_precip, 1))
-        if self.use_warp:
-            wp_pos = wp.array(self.precip_pos, dtype=wp.vec3, device=self.device)
-            wp_vel = wp.array(vel, dtype=wp.vec3, device=self.device)
-            wp_seeds = wp.array(self._precip_seeds, dtype=wp.vec3, device=self.device)
+        self._sim_time += float(dt)
+        bx = 0.65 * weather.wind_speed
+        by = 1.65 * weather.wind_speed
+        bz = -9.5 if weather.weather == "rain" else -1.65
+        flutter = 0.0 if weather.weather == "rain" else 0.42
+        if self.use_warp and self._wp_pos is not None:
             wp.launch(
                 _precip_step_kernel,
                 dim=self.n_precip,
-                inputs=[self._wp_mesh.id, wp_pos, wp_vel, wp_seeds, float(dt)],
+                inputs=[
+                    self._wp_mesh.id,
+                    self._wp_pos,
+                    self._wp_phases,
+                    self._wp_seeds,
+                    wp.vec3(float(bx), float(by), float(bz)),
+                    float(flutter),
+                    float(self._sim_time),
+                    float(dt),
+                ],
                 device=self.device,
             )
-            self.precip_pos = wp_pos.numpy()
+            self.precip_pos = self._wp_pos.numpy()
         else:
-            nxt = self.precip_pos + vel * dt
+            vx = bx + flutter * np.sin(1.7 * self._sim_time + self._precip_phases)
+            vy = by + flutter * np.cos(1.3 * self._sim_time + 1.7 * self._precip_phases)
+            nxt = self.precip_pos + np.stack([vx, vy, np.full(self.n_precip, bz, dtype=np.float32)], axis=-1) * dt
             under = self.query_under_roof(nxt)
-            reset = (under == 1) | (nxt[:, 2] <= 0.02) | (np.abs(nxt[:, 0]) > 7.6) | (np.abs(nxt[:, 1]) > 7.6)
+            reset = (under == 1) | (nxt[:, 2] <= 0.04) | (np.abs(nxt[:, 0]) > 8.2) | (np.abs(nxt[:, 1]) > 8.2)
             nxt[reset] = self._precip_seeds[reset]
             self.precip_pos = nxt
         return self.precip_pos
