@@ -26,6 +26,12 @@ PROP_IDS = (
     "tree_stump_01",
     "shrub_01",
     "rock_moss_set_01",
+    "fern_02",
+    "grass_medium_01",
+    "dry_branches_medium_01",
+    "wicker_basket_01",
+    "wooden_lantern_01",
+    "wooden_bucket_01",
 )
 
 

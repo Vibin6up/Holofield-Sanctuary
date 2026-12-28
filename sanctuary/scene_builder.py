@@ -49,9 +49,12 @@ def create_pbr_material(
     albedo_path: Path | None = None,
     rough_path: Path | None = None,
     normal_path: Path | None = None,
+    ao_path: Path | None = None,
     base_color: tuple[float, float, float] = (0.5, 0.5, 0.5),
     roughness: float = 0.78,
     metallic: float = 0.0,
+    clearcoat: float = 0.0,
+    clearcoat_roughness: float = 0.04,
     opacity: float = 1.0,
     ior: float = 1.5,
     emissive: tuple[float, float, float] | None = None,
@@ -63,6 +66,8 @@ def create_pbr_material(
     pbr.CreateIdAttr("UsdPreviewSurface")
     pbr.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
     pbr.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
+    pbr.CreateInput("clearcoat", Sdf.ValueTypeNames.Float).Set(float(clearcoat))
+    pbr.CreateInput("clearcoatRoughness", Sdf.ValueTypeNames.Float).Set(float(clearcoat_roughness))
     pbr.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(opacity))
     pbr.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(float(ior))
     pbr.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*base_color))
@@ -79,6 +84,7 @@ def create_pbr_material(
         xform.CreateIdAttr("UsdTransform2d")
         xform.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(uv_out)
         xform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*uv_scale))
+        xform.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(0.0, 0.0))
         uv_out = xform.CreateOutput("result", Sdf.ValueTypeNames.Float2)
 
     def _wire_tex(name: str, tex_path: Path, colorspace: str) -> UsdShade.Shader:
@@ -109,6 +115,12 @@ def create_pbr_material(
         tex.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2.0, 2.0, 2.0, 1.0))
         pbr.CreateInput("normal", Sdf.ValueTypeNames.Normal3f).ConnectToSource(
             tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+        )
+    if ao_path is not None and ao_path.exists():
+        tex = _wire_tex("AOTex", ao_path, "raw")
+        tex.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1.0, 1.0, 1.0, 1.0))
+        pbr.CreateInput("occlusion", Sdf.ValueTypeNames.Float).ConnectToSource(
+            tex.CreateOutput("r", Sdf.ValueTypeNames.Float)
         )
 
     mat.CreateSurfaceOutput().ConnectToSource(pbr.CreateOutput("surface", Sdf.ValueTypeNames.Token))
@@ -513,6 +525,46 @@ def _build_cabin(
     lxf = UsdGeom.Xformable(light.GetPrim())
     lxf.AddTranslateOp().Set(Gf.Vec3d(-4.68, 0.0, 0.54))
 
+    # Glowing airborne hearth embers inside firebox
+    ember_mat = create_pbr_material(stage, "/World/Looks/HearthEmber", base_color=(1.0, 0.35, 0.05), roughness=0.4, emissive=(10.0, 2.8, 0.2))
+    for ei, (ex, ey, ez) in enumerate(((-4.78, -0.14, 0.58), (-4.88, 0.16, 0.72), (-4.80, 0.05, 0.84), (-4.92, -0.06, 0.66))):
+        em = UsdGeom.Sphere.Define(stage, f"/World/Cabin/Hearth/Ember_{ei}")
+        em.CreateRadiusAttr(0.016)
+        UsdGeom.Xformable(em.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(ex, ey, ez))
+        _bind_mat(em.GetPrim(), ember_mat)
+
+    # Cozy interior sleeping nest basket near hearth + window lookout perch & ramp
+    basket_src = PROPS_DIR / "wicker_basket_01.usdc"
+    if basket_src.exists():
+        bk = UsdGeom.Xform.Define(stage, "/World/Cabin/SleepingBasket")
+        bk.GetPrim().GetReferences().AddReference(str(basket_src))
+        bxf = UsdGeom.Xformable(bk.GetPrim())
+        bxf.AddTranslateOp().Set(Gf.Vec3d(-4.05, 0.95, 0.04))
+        bxf.AddRotateZOp().Set(24.0)
+        bxf.AddScaleOp().Set(Gf.Vec3f(1.25, 1.25, 1.15))
+
+    _add_box_mesh(stage, "/World/Cabin/WindowPerch", (-1.78, 1.40, 0.72), (0.42, 1.18, 0.05), wood_floor_mat, uv_per_meter=0.7, jitter_seed=601)
+    _add_box_mesh(stage, "/World/Cabin/PerchBracket_S", (-1.72, 0.92, 0.56), (0.30, 0.06, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=602)
+    _add_box_mesh(stage, "/World/Cabin/PerchBracket_N", (-1.72, 1.88, 0.56), (0.30, 0.06, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=603)
+
+    # Porch Lantern beside the doorway (glows warmly at dusk/night)
+    lantern_root = UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern")
+    l_src = PROPS_DIR / "wooden_lantern_01.usdc"
+    if l_src.exists():
+        lm = UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern/Model")
+        lm.GetPrim().GetReferences().AddReference(str(l_src))
+        lmxf = UsdGeom.Xformable(lm.GetPrim())
+        lmxf.AddTranslateOp().Set(Gf.Vec3d(-1.26, -0.58, 1.25))
+        lmxf.AddRotateZOp().Set(20.0)
+        lmxf.AddScaleOp().Set(Gf.Vec3f(1.15, 1.15, 1.15))
+    ll = UsdLux.SphereLight.Define(stage, "/World/Cabin/PorchLantern/LanternLight")
+    ll.CreateRadiusAttr(0.08)
+    ll.CreateColorAttr(Gf.Vec3f(1.0, 0.68, 0.30))
+    ll.CreateIntensityAttr(400.0)
+    ll.CreateEnableColorTemperatureAttr(True)
+    ll.CreateColorTemperatureAttr(2200.0)
+    UsdGeom.Xformable(ll.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-1.08, -0.58, 1.38))
+
 
 def _build_fence(stage: Usd.Stage, fence_mat: UsdShade.Material, post_mat: UsdShade.Material) -> None:
     """Staggered weathered-wood perimeter fence with dark timber posts every ~1.85 m."""
@@ -659,6 +711,30 @@ def _build_trees_and_props(
         ("Shrub_2", "shrub_01.usdc", (5.55, 2.25, _terrain_height(5.55, 2.25)), 1.10, 140.0),
         ("Rocks_0", "rock_moss_set_01.usdc", (4.55, -1.95, _terrain_height(4.55, -1.95)), 0.55, 15.0),
         ("Rocks_1", "rock_moss_set_01.usdc", (4.85, 3.85, _terrain_height(4.85, 3.85)), 0.65, 110.0),
+        ("Bucket_0", "wooden_bucket_01.usdc", (-0.65, -0.92, 0.03), 1.0, 35.0),
+        ("Branch_0", "dry_branches_medium_01.usdc", (2.15, -2.55, _terrain_height(2.15, -2.55)), 1.15, 22.0),
+        ("Branch_1", "dry_branches_medium_01.usdc", (-2.15, 3.45, _terrain_height(-2.15, 3.45)), 1.05, 118.0),
+        ("Branch_2", "dry_branches_medium_01.usdc", (4.75, 0.85, _terrain_height(4.75, 0.85)), 0.95, 210.0),
+        # Lush woodland ferns around cabin, trees & stream
+        ("Fern_0", "fern_02.usdc", (-1.10, -2.72, _terrain_height(-1.10, -2.72)), 1.2, 15.0),
+        ("Fern_1", "fern_02.usdc", (0.75, 2.75, _terrain_height(0.75, 2.75)), 1.1, 80.0),
+        ("Fern_2", "fern_02.usdc", (2.25, 2.15, _terrain_height(2.25, 2.15)), 1.25, 145.0),
+        ("Fern_3", "fern_02.usdc", (-0.25, -3.35, _terrain_height(-0.25, -3.35)), 1.15, 210.0),
+        ("Fern_4", "fern_02.usdc", (2.95, 0.65, _terrain_height(2.95, 0.65)), 1.05, 55.0),
+        ("Fern_5", "fern_02.usdc", (2.85, -1.65, _terrain_height(2.85, -1.65)), 1.2, 190.0),
+        ("Fern_6", "fern_02.usdc", (-1.05, 2.78, _terrain_height(-1.05, 2.78)), 1.15, 295.0),
+        ("Fern_7", "fern_02.usdc", (4.95, 2.15, _terrain_height(4.95, 2.15)), 1.25, 120.0),
+        # Grass tufts breaking up terrain horizon
+        ("Grass_0", "grass_medium_01.usdc", (-0.35, 1.85, _terrain_height(-0.35, 1.85)), 1.2, 10.0),
+        ("Grass_1", "grass_medium_01.usdc", (1.85, -0.65, _terrain_height(1.85, -0.65)), 1.1, 45.0),
+        ("Grass_2", "grass_medium_01.usdc", (2.45, 1.35, _terrain_height(2.45, 1.35)), 1.25, 95.0),
+        ("Grass_3", "grass_medium_01.usdc", (-2.65, -2.95, _terrain_height(-2.65, -2.95)), 1.15, 130.0),
+        ("Grass_4", "grass_medium_01.usdc", (-4.15, -3.10, _terrain_height(-4.15, -3.10)), 1.2, 200.0),
+        ("Grass_5", "grass_medium_01.usdc", (0.85, -2.25, _terrain_height(0.85, -2.25)), 1.15, 260.0),
+        ("Grass_6", "grass_medium_01.usdc", (3.15, 2.95, _terrain_height(3.15, 2.95)), 1.2, 310.0),
+        ("Grass_7", "grass_medium_01.usdc", (4.65, -0.35, _terrain_height(4.65, -0.35)), 1.15, 70.0),
+        ("Grass_8", "grass_medium_01.usdc", (-1.85, 3.05, _terrain_height(-1.85, 3.05)), 1.25, 165.0),
+        ("Grass_9", "grass_medium_01.usdc", (1.15, 3.95, _terrain_height(1.15, 3.95)), 1.2, 225.0),
     ]
     for name, fname, pos, sc, yaw in prop_placements:
         src = PROPS_DIR / fname
@@ -707,7 +783,7 @@ def _build_sky(stage: Usd.Stage) -> None:
     UsdGeom.Xform.Define(stage, "/World/Sky")
     sun = UsdLux.DistantLight.Define(stage, "/World/Sky/SunLight")
     sun.CreateIntensityAttr(3500.0)
-    sun.CreateAngleAttr(0.53)
+    sun.CreateAngleAttr(1.6)  # soft natural ray-traced shadow penumbra
     sun.CreateColorAttr(Gf.Vec3f(1.0, 0.96, 0.88))
     sxf = UsdGeom.Xformable(sun.GetPrim())
     sxf.AddRotateXOp().Set(48.0)
@@ -715,11 +791,22 @@ def _build_sky(stage: Usd.Stage) -> None:
 
     moon = UsdLux.DistantLight.Define(stage, "/World/Sky/MoonLight")
     moon.CreateIntensityAttr(180.0)
-    moon.CreateAngleAttr(0.52)
+    moon.CreateAngleAttr(1.2)
     moon.CreateColorAttr(Gf.Vec3f(0.68, 0.78, 1.0))
     mxf = UsdGeom.Xformable(moon.GetPrim())
     mxf.AddRotateXOp().Set(-48.0)
     mxf.AddRotateZOp().Set(215.0)
+
+    # Roof-occluded 3D precipitation point cloud (rain/snow, hidden when clear)
+    precip_mat = create_pbr_material(
+        stage, "/World/Looks/PrecipMat",
+        base_color=(0.82, 0.88, 0.96), roughness=0.15, opacity=0.65, emissive=(0.35, 0.42, 0.55),
+    )
+    pp = UsdGeom.Points.Define(stage, "/World/Sky/PrecipPoints")
+    pp.CreatePointsAttr([])
+    pp.CreateWidthsAttr([])
+    _bind_mat(pp.GetPrim(), precip_mat)
+    UsdGeom.Imageable(pp.GetPrim()).MakeInvisible()
 
     dome = UsdLux.DomeLight.Define(stage, "/World/Sky/SkyDome")
     day_hdri = DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"
@@ -836,6 +923,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "forest_floor" / "forest_floor_diff_2k.jpg",
         rough_path=tex / "forest_floor" / "forest_floor_rough_2k.jpg",
         normal_path=tex / "forest_floor" / "forest_floor_nor_gl_2k.jpg",
+        ao_path=tex / "forest_floor" / "forest_floor_ao_2k.jpg",
         base_color=(0.24, 0.30, 0.16), roughness=0.90, outdoor_wettable=True,
     )
     mat_wood_in = create_pbr_material(
@@ -843,6 +931,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "plank_flooring_02" / "plank_flooring_02_diff_2k.jpg",
         rough_path=tex / "plank_flooring_02" / "plank_flooring_02_rough_2k.jpg",
         normal_path=tex / "plank_flooring_02" / "plank_flooring_02_nor_gl_2k.jpg",
+        ao_path=tex / "plank_flooring_02" / "plank_flooring_02_ao_2k.jpg",
         base_color=(0.45, 0.30, 0.17), roughness=0.68, outdoor_wettable=False,
     )
     mat_wood_siding = create_pbr_material(
@@ -850,6 +939,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "weathered_brown_planks" / "weathered_brown_planks_diff_2k.jpg",
         rough_path=tex / "weathered_brown_planks" / "weathered_brown_planks_rough_2k.jpg",
         normal_path=tex / "weathered_brown_planks" / "weathered_brown_planks_nor_gl_2k.jpg",
+        ao_path=tex / "weathered_brown_planks" / "weathered_brown_planks_ao_2k.jpg",
         base_color=(0.36, 0.23, 0.14), roughness=0.82, outdoor_wettable=True,
     )
     mat_wood_trim = create_pbr_material(
@@ -857,6 +947,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "dark_wooden_planks" / "dark_wooden_planks_diff_2k.jpg",
         rough_path=tex / "dark_wooden_planks" / "dark_wooden_planks_rough_2k.jpg",
         normal_path=tex / "dark_wooden_planks" / "dark_wooden_planks_nor_gl_2k.jpg",
+        ao_path=tex / "dark_wooden_planks" / "dark_wooden_planks_ao_2k.jpg",
         base_color=(0.24, 0.15, 0.09), roughness=0.78, outdoor_wettable=True,
     )
     mat_fence = create_pbr_material(
@@ -864,6 +955,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "wood_planks_grey" / "wood_planks_grey_diff_2k.jpg",
         rough_path=tex / "wood_planks_grey" / "wood_planks_grey_rough_2k.jpg",
         normal_path=tex / "wood_planks_grey" / "wood_planks_grey_nor_gl_2k.jpg",
+        ao_path=tex / "wood_planks_grey" / "wood_planks_grey_ao_2k.jpg",
         base_color=(0.38, 0.35, 0.31), roughness=0.88, outdoor_wettable=True,
     )
     mat_stone = create_pbr_material(
@@ -871,6 +963,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "mossy_stone_wall" / "mossy_stone_wall_diff_2k.jpg",
         rough_path=tex / "mossy_stone_wall" / "mossy_stone_wall_rough_2k.jpg",
         normal_path=tex / "mossy_stone_wall" / "mossy_stone_wall_nor_gl_2k.jpg",
+        ao_path=tex / "mossy_stone_wall" / "mossy_stone_wall_ao_2k.jpg",
         base_color=(0.34, 0.33, 0.31), roughness=0.86, outdoor_wettable=False,
     )
     mat_bark = create_pbr_material(
@@ -878,6 +971,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "bark_brown_01" / "bark_brown_01_diff_2k.jpg",
         rough_path=tex / "bark_brown_01" / "bark_brown_01_rough_2k.jpg",
         normal_path=tex / "bark_brown_01" / "bark_brown_01_nor_gl_2k.jpg",
+        ao_path=tex / "bark_brown_01" / "bark_brown_01_ao_2k.jpg",
         base_color=(0.28, 0.20, 0.13), roughness=0.92, outdoor_wettable=True,
     )
     mat_moss = create_pbr_material(
@@ -885,6 +979,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "Moss002" / "Moss002_2K-JPG_Color.jpg",
         rough_path=tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg",
         normal_path=tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg",
+        ao_path=tex / "Moss002" / "Moss002_2K-JPG_AmbientOcclusion.jpg",
         base_color=(0.18, 0.34, 0.12), roughness=0.95, outdoor_wettable=True,
     )
     mat_pebbles = create_pbr_material(
@@ -892,29 +987,38 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         albedo_path=tex / "river_small_rocks" / "river_small_rocks_diff_2k.jpg",
         rough_path=tex / "river_small_rocks" / "river_small_rocks_rough_2k.jpg",
         normal_path=tex / "river_small_rocks" / "river_small_rocks_nor_gl_2k.jpg",
+        ao_path=tex / "river_small_rocks" / "river_small_rocks_ao_2k.jpg",
         base_color=(0.30, 0.30, 0.28), roughness=0.42, outdoor_wettable=True,
     )
     mat_roof = create_pbr_material(
         stage, "/World/Looks/CabinRoof",
-        albedo_path=tex / "Rock030" / "Rock030_2K-JPG_Color.jpg",
-        rough_path=tex / "Rock030" / "Rock030_2K-JPG_Roughness.jpg",
-        normal_path=tex / "Rock030" / "Rock030_2K-JPG_NormalGL.jpg",
-        base_color=(0.22, 0.20, 0.18), roughness=0.82, outdoor_wettable=True,
+        albedo_path=tex / "roof_slates_02" / "roof_slates_02_diff_2k.jpg",
+        rough_path=tex / "roof_slates_02" / "roof_slates_02_rough_2k.jpg",
+        normal_path=tex / "roof_slates_02" / "roof_slates_02_nor_gl_2k.jpg",
+        ao_path=tex / "roof_slates_02" / "roof_slates_02_ao_2k.jpg",
+        base_color=(0.18, 0.19, 0.21), roughness=0.72, outdoor_wettable=True,
     )
     mat_water = create_pbr_material(
-        stage, "/World/Looks/StreamWater", base_color=(0.06, 0.22, 0.28), roughness=0.04, opacity=0.60, ior=1.333
+        stage, "/World/Looks/StreamWater",
+        normal_path=tex / "Rock030" / "Rock030_2K-JPG_NormalGL.jpg",
+        base_color=(0.05, 0.24, 0.30), roughness=0.03, clearcoat=1.0, clearcoat_roughness=0.02,
+        opacity=0.52, ior=1.333, uv_scale=(4.5, 14.0),
     )
     mat_glass = create_pbr_material(
-        stage, "/World/Looks/CabinGlass", base_color=(0.82, 0.90, 0.95), roughness=0.04, opacity=0.22, ior=1.50
+        stage, "/World/Looks/CabinGlass",
+        base_color=(0.82, 0.90, 0.95), roughness=0.03, clearcoat=1.0, clearcoat_roughness=0.02,
+        opacity=0.18, ior=1.52,
     )
     mat_fire = create_pbr_material(
         stage, "/World/Looks/HearthFire", base_color=(1.0, 0.48, 0.10), roughness=0.40, emissive=(6.5, 2.2, 0.35)
     )
     mat_leaf = create_pbr_material(
         stage, "/World/Looks/TreeCanopy",
+        albedo_path=tex / "Moss002" / "Moss002_2K-JPG_Color.jpg",
         rough_path=tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg",
         normal_path=tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg",
-        base_color=(0.14, 0.29, 0.10), roughness=0.78, uv_scale=(2.5, 2.5), outdoor_wettable=True,
+        ao_path=tex / "Moss002" / "Moss002_2K-JPG_AmbientOcclusion.jpg",
+        base_color=(0.14, 0.29, 0.10), roughness=0.82, uv_scale=(3.5, 3.5), outdoor_wettable=True,
     )
 
     UsdGeom.Xform.Define(stage, "/World/Environment")

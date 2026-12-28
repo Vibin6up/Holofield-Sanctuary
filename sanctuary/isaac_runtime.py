@@ -160,11 +160,14 @@ def run_s3(
     cabin_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     cabin_annot.attach([cabin_rp])
 
-    # Pre-cache lighting & outdoor wettable material prims
+    # Pre-cache lighting, water ripple xform, porch lantern, precipitation & outdoor wettable prims
     sun_prim = stage.GetPrimAtPath("/World/Sky/SunLight")
     moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
     dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
+    lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+    water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
+    precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
     wet_surfaces = []
     for prim in stage.Traverse():
         attr = prim.GetAttribute("holofield:wettable")
@@ -176,7 +179,8 @@ def run_s3(
     hdris = {
         "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
         "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
-        "night": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
+        "night": str(DL_DIR / "celestial" / "nasa_starmap_2020_4k" / "starmap_2020_4k.exr"),
+        "night_fallback": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
     }
 
     def apply_env(weather: WeatherSnapshot, outdoor_wetness: float, tick: int) -> None:
@@ -190,7 +194,7 @@ def run_s3(
                 sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.96, 0.88))
         if moon_prim.IsValid():
             ml = UsdLux.DistantLight(moon_prim)
-            ml.GetIntensityAttr().Set(max(0.0, weather.moon_elev) * 260.0)
+            ml.GetIntensityAttr().Set(max(0.0, weather.moon_elev) * 320.0)
         if dome_prim.IsValid():
             dl = UsdLux.DomeLight(dome_prim)
             if weather.sun_elev > 0.28:
@@ -200,11 +204,38 @@ def run_s3(
                 dl.GetTextureFileAttr().Set(hdris["sunset"])
                 dl.GetIntensityAttr().Set(620.0)
             else:
-                dl.GetTextureFileAttr().Set(hdris["night"])
-                dl.GetIntensityAttr().Set(360.0)
+                stars = hdris["night"] if Path(hdris["night"]).exists() else hdris["night_fallback"]
+                dl.GetTextureFileAttr().Set(stars)
+                dl.GetIntensityAttr().Set(420.0)
         if hearth_light.IsValid():
             flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
             UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(28000.0 * flicker)
+        if lantern_light.IsValid():
+            l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
+            base_l = 400.0 if weather.sun_elev > 0.28 else (16000.0 if weather.sun_elev > -0.05 else 24000.0)
+            UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l * l_flicker)
+        if water_xform_prim.IsValid():
+            tx = UsdShade.Shader(water_xform_prim).GetInput("translation")
+            if tx:
+                tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
+        if precip_prim.IsValid():
+            img_api = UsdGeom.Imageable(precip_prim)
+            if weather.weather in ("rain", "snow") and weather.precip_intensity > 0.01:
+                pts = sensors.step_precipitation(weather, dt=0.04)
+                # Strictly exclude any droplet inside cabin roof footprint/volume
+                in_cabin = (
+                    (pts[:, 0] >= -5.95) & (pts[:, 0] <= -1.05)
+                    & (pts[:, 1] >= -2.95) & (pts[:, 1] <= 2.95)
+                    & (pts[:, 2] <= 2.85)
+                )
+                ext = pts[~in_cabin][::2]
+                pp = UsdGeom.Points(precip_prim)
+                pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
+                width = 0.006 if weather.weather == "rain" else 0.011
+                pp.GetWidthsAttr().Set([width] * len(ext))
+                img_api.MakeVisible()
+            else:
+                img_api.MakeInvisible()
         # Lagarde porous wetness darkening & roughness sharpening on outdoor materials only
         alb_m, rgh_m = lagarde_wetness_factors(outdoor_wetness)
         for sh in wet_surfaces:
@@ -483,10 +514,13 @@ def run_s4_tcp_server(
     moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
     dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
+    lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+    water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
+    precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
     hdris = {
         "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
         "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
-        "night": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
+        "night": str(DL_DIR / "celestial" / "nasa_starmap_2020_4k" / "starmap_2020_4k.exr"),
     }
 
     def read_rgb(annot) -> np.ndarray:
@@ -580,6 +614,30 @@ def run_s4_tcp_server(
             if hearth_light.IsValid():
                 flicker = 1.0 + 0.14 * math.sin(tick * 0.45)
                 UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(28000.0 * flicker)
+            if lantern_light.IsValid():
+                base_l = 400.0 if w.sun_elev > 0.28 else 18000.0
+                UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l)
+            if water_xform_prim.IsValid():
+                from pxr import UsdShade  # type: ignore[import-not-found]
+                tx = UsdShade.Shader(water_xform_prim).GetInput("translation")
+                if tx:
+                    tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
+            if precip_prim.IsValid():
+                img_api = UsdGeom.Imageable(precip_prim)
+                if w.weather in ("rain", "snow") and w.precip_intensity > 0.01:
+                    pts = sensors.step_precipitation(w, dt=0.04)
+                    in_cabin = (
+                        (pts[:, 0] >= -5.95) & (pts[:, 0] <= -1.05)
+                        & (pts[:, 1] >= -2.95) & (pts[:, 1] <= 2.95)
+                        & (pts[:, 2] <= 2.85)
+                    )
+                    ext = pts[~in_cabin][::2]
+                    pp = UsdGeom.Points(precip_prim)
+                    pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
+                    pp.GetWidthsAttr().Set([0.006 if w.weather == "rain" else 0.011] * len(ext))
+                    img_api.MakeVisible()
+                else:
+                    img_api.MakeInvisible()
 
             cmds = list(pkt.commands)
             for idx, name in enumerate(TROOP_NAMES):

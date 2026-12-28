@@ -132,6 +132,16 @@ assets:
     role: stream_boulders_hearth_stones
     source_url: https://ambientcg.com/view?id=Rock030
 
+  - id: roof_slates_02
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: cabin_slate_shingle_roof
+    source_url: https://polyhaven.com/a/roof_slates_02
+
   # ── Harvestable Fruits & Nature Props (Poly Haven glTF, CC0) ───────────
   - id: food_apple_01
     category: models
@@ -192,6 +202,66 @@ assets:
     max_res: 2k
     role: mossy_rocks_stream_edge
     source_url: https://polyhaven.com/a/rock_moss_set_01
+
+  - id: fern_02
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: forest_ferns
+    source_url: https://polyhaven.com/a/fern_02
+
+  - id: grass_medium_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: woodland_grass_tufts
+    source_url: https://polyhaven.com/a/grass_medium_01
+
+  - id: dry_branches_medium_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: fallen_branches
+    source_url: https://polyhaven.com/a/dry_branches_medium_01
+
+  - id: wicker_basket_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: cabin_sleeping_nest_basket
+    source_url: https://polyhaven.com/a/wicker_basket_01
+
+  - id: wooden_lantern_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: cabin_porch_lantern
+    source_url: https://polyhaven.com/a/wooden_lantern_01
+
+  - id: wooden_bucket_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: stream_porch_bucket
+    source_url: https://polyhaven.com/a/wooden_bucket_01
 
   # ── Circadian Sky HDRIs (Poly Haven, CC0) ──────────────────────────────
   - id: epping_forest_01
