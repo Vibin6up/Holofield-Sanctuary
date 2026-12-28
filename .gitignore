@@ -34,3 +34,4 @@ tools/
 .cache/
 .DS_Store
 *.log
+*.elf

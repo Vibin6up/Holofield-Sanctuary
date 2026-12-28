@@ -2,7 +2,7 @@
 
 **Hyperrealistic OpenUSD / NVIDIA Isaac Sim 5.1 3D habitat, CC0/MIT-0/Public Domain 4K PBR asset pipeline, and canonical 40-bone articulated marmoset + 36-bone caregiver rigs — streaming lossless stereo vision and physics state over `SanctuaryTransport` to [`Vibin6up/Holofield`](https://github.com/Vibin6up/Holofield) brains.**
 
-> **Status: `v0.2.0` — Stage S3 Complete** (**NVIDIA Isaac Sim `6.3.0.0`** + CUDA `13` + native **`newton` `1.9.0`** & **`mujoco-warp` `4.1.0`** + `warp-lang` `1.20.1`, `15m × 15m` indoor/outdoor OpenUSD Sanctuary, single-pass `render_product_tiled` `8`-eye stereo capture at **`30.22 FPS` / `3,446 MiB` VRAM**, **`18/18` tests passing**).
+> **Status: `v0.3.0` — Stage S4 Complete** (live **closed-loop `4`-brain `Holofield` `EmbodiedMarmoset3D` ↔ NVIDIA Isaac Sim `6.3.0.0`** troop running at **`35.97 FPS` / `28.14 ms` TCP RTT / `3,797 MiB` combined VRAM**, hierarchical **40-bone Primate DSDC CPG + 2-bone IK + eye-vergence + 7-bone tail spring-damper**, **`22/22` tests passing**).
 
 ---
 
@@ -22,7 +22,7 @@ Both communicate strictly over `SanctuaryTransport` (local double-buffered `/dev
 - [x] **Stage S1** (in `Holofield` `v3.2.0`): `SanctuaryTransport` protocol, `64×64` stereo vision burn, extended thermal/wetness/pain/circadian `HomeostaticDrives`, 4-marmoset troop (`Momo, Pip, Kiki, Luna`).
 - [x] **Stage S2** (`v0.1.0`, this repo): Isolated `uv` + Python `3.11` toolchain, portable Blender `4.2 LTS`, `CC0`/`MIT-0`/`Public Domain` asset fetcher, canonical 40-bone marmoset rig (`4` coat variants) + 36-bone caregiver rig exporting synchronized `.usdc` (`UsdSkel`), `.glb`, and MJCF `.xml`.
 - [x] **Stage S3** (`v0.2.0`, this repo): **NVIDIA Isaac Sim `6.3.0.0`** OpenUSD `15m × 15m` Sanctuary (cabin + hinged `RevoluteJoint` pet-flap door + permanent warm hearth + 3 climbable mossy trees with `Capsule` colliders + 3 bushes + 9 rigid-body fruits + water stream + 15-min sun/moon/stars circadian sky + GPU Warp roof-occluded rain/snow & Lagarde wetness + single-pass `render_product_tiled` `8×64×64` stereo eyes + `UsdSkel` expression hook `apply_expression_weights()`).
-- [ ] **Stage S4**: Hierarchical Primate Diagonal-Sequence CPG + Analytical 2-Bone IK + Eye-Vergence + 7-Bone Tail Spring-Damper driving closed-loop troop brains.
+- [x] **Stage S4** (`v0.3.0`, this repo): Hierarchical Primate Diagonal-Sequence CPG + Analytical 2-Bone IK + Metric Stereo Eye-Vergence + 7-Bone Tail Spring-Damper + Live `UsdSkel.Animation` (`q_final = q_rest * q_delta`) + thread-safe `TCP_NODELAY` closed-loop server running **4 trained `Holofield` `EmbodiedMarmoset3D` brains** (`64×64` lossless RGB, zero symbolic coordinates).
 - [ ] **Stage S5**: Dual-3090 offload over direct-LAN TCP + live Phase 4 Audio/Voice.
 
 ---
@@ -56,7 +56,15 @@ OMNI_KIT_ACCEPT_EULA=YES ACCEPT_EULA=Y \
 ### Verified Stage S3 RTX 3090 Benchmark (`Isaac Sim 6.3.0.0`, Driver `620.73.04`, CUDA `13`)
 - **Single-pass `render_product_tiled`:** `8` stereo `64×64` eyes + `1280×720` Visitor RTX + `960×540` Cabin Interior RTX + PhysX 5 + GPU Warp `cuda:0`
 - **Warm Boot:** `1.31 s` | **Steady-State:** **`30.22 FPS`** | **Total VRAM:** **`3,446 MiB` / `24,576 MiB`** (`>20 GiB` headroom)
-- **GPU Warp Thermal/Wetness Proof:** Indoor `Luna` (`under_roof=1`, **`25.3°C`**, `wetness=0.000`) vs. Outdoor `Momo/Pip/Kiki` in rain (`under_roof=0`, **`7.1–7.2°C`**, `wetness=0.088`)
+### Verified Stage S4 Closed-Loop 4-Brain Benchmark (`Isaac Sim 6.3.0.0` ↔ `Holofield` CUDA)
+- **Closed-Loop Speed:** **`35.97 FPS`** (`27.8 ms` server / **`28.14 ms`** full `TCP_NODELAY` round-trip) | **Combined VRAM:** **`3,797 MiB` / `24,576 MiB`**
+- **60-Tick Rollout:** Total distance **`6.1753 m`**, peak joint articulation **`48.7°`**, **`3` fruits harvested** (`Momo: 1.30 m / 1 fruit`, `Pip: 1.61 m / 1 fruit`, `Kiki: 1.52 m / 1 fruit`, `Luna: 1.75 m` inside cabin near hearth)
+- **Verification:** **`22/22` pytest gates passing** in `0.44 s`
+
+```bash
+# 6. Run live 60-tick closed-loop 4-brain rollout (Isaac Sim 6.3 server <-> Holofield client)
+python3 scripts/run_sanctuary_s4_closed_loop.py --ticks 60 --snapshot-dir assets/generated/s4_renders
+```
 
 ### Hot-Swapping Hero Meshes (Astra / Blender)
 

@@ -393,3 +393,318 @@ def run_s3(
     timeline.stop()
     app.close()
     return summary
+
+
+def run_s4_tcp_server(
+    usdc_path: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    max_ticks: int = 60,
+    snapshot_dir: Path | None = None,
+    ready_file: Path | None = None,
+) -> dict:
+    """Thread-safe Isaac Sim 6.3 TCP server driving 40-bone CPG/IK UsdSkel marmosets.
+
+    Receives `SanctuaryMotorPacket`s from Holofield's 4 live `EmbodiedMarmoset3D`
+    brains over `TCP_NODELAY`, executes USD/Kit/PhysX/Warp/RTX steps synchronously
+    on the main thread, and returns lossless `8×(64,64,3)` RGB + egocentric sensors.
+    """
+    import importlib.metadata
+    import queue
+
+    from isaacsim import SimulationApp  # type: ignore[import-not-found]
+
+    app = SimulationApp(
+        {
+            "headless": True,
+            "renderer": "RayTracedLighting",
+            "anti_aliasing": 1,
+            "multi_gpu": False,
+        }
+    )
+
+    import omni.replicator.core as rep  # type: ignore[import-not-found]
+    import omni.timeline  # type: ignore[import-not-found]
+    import omni.usd  # type: ignore[import-not-found]
+    from pxr import Gf, UsdGeom, UsdLux  # type: ignore[import-not-found]
+
+    from sanctuary.env_sensors import (
+        SanctuaryEnvSensors,
+        circadian_weather_state,
+    )
+    from sanctuary.primate_motor import PrimateMotorController, neuromod_to_expression
+    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+
+    t_boot = time.perf_counter()
+    usd_ctx = omni.usd.get_context()
+    usd_ctx.open_stage(str(usdc_path))
+    for _ in range(10):
+        app.update()
+    stage = usd_ctx.get_stage()
+
+    sensors = SanctuaryEnvSensors(usdc_path)
+    driver = UsdSkelTroopDriver(stage)
+    controllers = {
+        name: PrimateMotorController(phase_offset=0.25 * idx)
+        for idx, name in enumerate(TROOP_NAMES)
+    }
+
+    eye_cam_paths = [
+        f"/World/Troop/{name}/eye_{side}_cam"
+        for name in TROOP_NAMES
+        for side in ("L", "R")
+    ]
+    used_tiled_api = "render_product_tiled"
+    eyes_rp = rep.create.render_product_tiled(
+        cameras=eye_cam_paths,
+        tile_resolution=(EYE_RES, EYE_RES),
+    )
+    eyes_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    eyes_annot.attach([eyes_rp])
+
+    vis_rp = rep.create.render_product("/World/Cameras/VisitorCam", (1280, 720))
+    vis_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    vis_annot.attach([vis_rp])
+
+    # Gait close-up tracking camera hovering ~1.1 m from Momo & Pip
+    cu_cam = UsdGeom.Camera.Define(stage, "/World/Cameras/GaitCloseupCam")
+    cu_cam.CreateFocalLengthAttr(34.0)
+    cu_cam.CreateHorizontalApertureAttr(36.0)
+    cu_cam.CreateVerticalApertureAttr(20.25)
+    cu_xf = UsdGeom.Xformable(cu_cam.GetPrim())
+    cu_t = cu_xf.AddTranslateOp()
+    cu_o = cu_xf.AddOrientOp()
+    cu_rp = rep.create.render_product("/World/Cameras/GaitCloseupCam", (960, 540))
+    cu_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    cu_annot.attach([cu_rp])
+
+    sun_prim = stage.GetPrimAtPath("/World/Sky/SunLight")
+    moon_prim = stage.GetPrimAtPath("/World/Sky/MoonLight")
+    dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
+    hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
+    hdris = {
+        "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
+        "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
+        "night": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
+    }
+
+    def read_rgb(annot) -> np.ndarray:
+        arr = annot.get_data()
+        if arr is None or arr.size == 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+        arr = np.asarray(arr, dtype=np.uint8)
+        return arr[:, :, :3].copy() if arr.ndim == 3 and arr.shape[2] >= 3 else arr
+
+    def read_tiled_eyes() -> tuple[np.ndarray, np.ndarray]:
+        mega = read_rgb(eyes_annot)
+        h, w = mega.shape[:2]
+        out_mega = np.zeros((EYE_RES * 2, EYE_RES * 4, 3), dtype=np.uint8)
+        eyes = np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
+        cols = max(1, w // EYE_RES)
+        for idx in range(8):
+            sr, sc = idx // cols, idx % cols
+            if (sr + 1) * EYE_RES <= h and (sc + 1) * EYE_RES <= w:
+                tile = mega[sr * EYE_RES : (sr + 1) * EYE_RES, sc * EYE_RES : (sc + 1) * EYE_RES]
+                eyes[idx // 2, idx % 2] = tile
+                dr, dc = idx // 4, idx % 4
+                out_mega[dr * EYE_RES : (dr + 1) * EYE_RES, dc * EYE_RES : (dc + 1) * EYE_RES] = tile
+        return eyes, out_mega
+
+    def aim_closeup() -> None:
+        m = driver.agents["momo"]
+        cam_p = Gf.Vec3d(m.x + 1.05, m.y - 0.85, m.z + 0.48)
+        tgt = Gf.Vec3d(m.x, m.y, m.z + 0.22)
+        fwd = (tgt - cam_p).GetNormalized()
+        right = (fwd ^ Gf.Vec3d(0, 0, 1)).GetNormalized()
+        up = (right ^ fwd).GetNormalized()
+        mat = Gf.Matrix4d(
+            right[0], right[1], right[2], 0.0,
+            up[0], up[1], up[2], 0.0,
+            -fwd[0], -fwd[1], -fwd[2], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        q = mat.ExtractRotationQuat()
+        cu_t.Set(cam_p)
+        cu_o.Set(Gf.Quatf(float(q.GetReal()), *(float(c) for c in q.GetImaginary())))
+
+    timeline = omni.timeline.get_timeline_interface()
+    timeline.play()
+    for _ in range(10):
+        app.update()
+    boot_s = round(time.perf_counter() - t_boot, 2)
+
+    if snapshot_dir is not None:
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+    # Thread-safe mailbox between TcpSanctuaryServer thread and Kit main thread
+    req_q: queue.Queue = queue.Queue()
+
+    def _enqueue(pkt: SanctuaryMotorPacket) -> SanctuaryObservation:
+        res_q: queue.Queue = queue.Queue(maxsize=1)
+        req_q.put((pkt, res_q))
+        return res_q.get(timeout=30.0)
+
+    server = TcpSanctuaryServer(_enqueue, host=host, port=port)
+    actual_port = server.port
+    if ready_file is not None:
+        ready_file.parent.mkdir(parents=True, exist_ok=True)
+        ready_file.write_text(json.dumps({"host": host, "port": actual_port, "boot_seconds": boot_s}) + "\n", encoding="utf-8")
+    print(f"[s4-server] READY on {host}:{actual_port} (boot={boot_s}s)", flush=True)
+
+    coat_wet = np.zeros(4, dtype=np.float32)
+    body_temp = np.full(4, 38.0, dtype=np.float32)
+    dt = 0.06
+    tick_times: list[float] = []
+    tick = 0
+
+    try:
+        while max_ticks == 0 or tick < max_ticks:
+            try:
+                pkt, res_q = req_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            t0 = time.perf_counter()
+
+            # Smooth circadian progression across the rollout (bright day -> warm golden dusk)
+            phase = 0.45 + 0.24 * (tick / max(1, max_ticks))
+            w = circadian_weather_state(phase, weather_override="rain" if tick >= int(0.65 * max_ticks) else "clear")
+            if sun_prim.IsValid():
+                UsdLux.DistantLight(sun_prim).GetIntensityAttr().Set(max(0.0, w.sun_elev) * 4200.0)
+            if moon_prim.IsValid():
+                UsdLux.DistantLight(moon_prim).GetIntensityAttr().Set(max(0.0, w.moon_elev) * 260.0)
+            if dome_prim.IsValid():
+                dl = UsdLux.DomeLight(dome_prim)
+                dl.GetTextureFileAttr().Set(hdris["day"] if w.sun_elev > 0.28 else hdris["sunset"])
+                dl.GetIntensityAttr().Set(920.0 if w.weather == "clear" else 560.0)
+            if hearth_light.IsValid():
+                flicker = 1.0 + 0.14 * math.sin(tick * 0.45)
+                UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(28000.0 * flicker)
+
+            cmds = list(pkt.commands)
+            for idx, name in enumerate(TROOP_NAMES):
+                cmd = cmds[idx] if idx < len(cmds) else {}
+                fwd = float(cmd.get("fwd", 0.0))
+                strafe = float(cmd.get("strafe", 0.0))
+                b_dyaw = float(cmd.get("body_dyaw", 0.0))
+                h_dyaw = float(cmd.get("head_dyaw", 0.0))
+                h_pitch = float(cmd.get("head_pitch", 0.0))
+                z_fix = float(cmd.get("z_fix", 1.2))
+                ne = float(cmd.get("ne", 0.25))
+                da = float(cmd.get("da", 0.0))
+                sero = float(cmd.get("serotonin", 0.3))
+                pain = float(cmd.get("pain", 0.0))
+                hunger = float(cmd.get("hunger", 0.3))
+                ag_prev = driver.agents[name]
+
+                deltas = controllers[name].step(
+                    fwd_speed=fwd,
+                    strafe_speed=strafe,
+                    body_dyaw=b_dyaw,
+                    head_dyaw=h_dyaw,
+                    head_pitch=h_pitch,
+                    z_fix_m=z_fix,
+                    arousal_ne=ne,
+                    eating=(ag_prev.eating_timer > 0.0),
+                    dt=dt,
+                )
+                driver.step_agent(
+                    name,
+                    fwd=fwd,
+                    strafe=strafe,
+                    body_dyaw=b_dyaw,
+                    head_yaw=controllers[name].state.head_yaw,
+                    head_pitch=controllers[name].state.head_pitch,
+                    vergence_rad=controllers[name].state.vergence_rad,
+                    joint_deltas=deltas,
+                    dt=dt,
+                )
+                expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
+                apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
+
+            driver.step_world_props(dt=dt)
+            aim_closeup()
+            env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
+            coat_wet = env["coat_wetness"]
+            body_temp = env["body_temp_c"]
+
+            app.update()
+            eyes, mega = read_tiled_eyes()
+
+            if snapshot_dir is not None:
+                if tick in (0, max_ticks // 2, max_ticks - 1):
+                    vis = read_rgb(vis_annot)
+                    Image.fromarray(vis).save(snapshot_dir / f"s4_frame_{tick:03d}.png")
+                    if tick == max_ticks - 1:
+                        Image.fromarray(mega).save(snapshot_dir / f"s4_eyes_{tick:03d}.png")
+                if tick == max_ticks // 2:
+                    cu = read_rgb(cu_annot)
+                    Image.fromarray(cu).save(snapshot_dir / "s4_closeup_gait.png")
+
+            tick_times.append(time.perf_counter() - t0)
+            obs = SanctuaryObservation(
+                tick_id=tick,
+                eyes_rgb=eyes,
+                sensors=[
+                    {
+                        "name": name,
+                        "under_roof": int(env["under_roof"][i]),
+                        "ambient_temp_c": round(float(env["ambient_temp_c"][i]), 2),
+                        "coat_wetness": round(float(env["coat_wetness"][i]), 3),
+                        "body_temp_c": round(float(env["body_temp_c"][i]), 2),
+                        "pain_nociception": round(float(env["pain_nociception"][i]), 3),
+                        "bumped": bool(driver.agents[name].bumped),
+                        "reward": round(float(driver.agents[name].reward_pending), 3),
+                        "proprio_vel_3d": [round(float(v), 3) for v in driver.agents[name].vel_xyz],
+                        "distance_m": round(float(driver.agents[name].distance_m), 4),
+                        "max_joint_deg": round(float(driver.agents[name].max_joint_deg), 2),
+                        "fruits_eaten": int(driver.agents[name].fruits_eaten),
+                        "drinks": int(driver.agents[name].drinks),
+                        "head_yaw": round(float(driver.agents[name].head_yaw), 4),
+                        "head_pitch": round(float(driver.agents[name].head_pitch), 4),
+                    }
+                    for i, name in enumerate(TROOP_NAMES)
+                ],
+                weather={
+                    "phase": round(w.phase, 4),
+                    "sun_elev": round(w.sun_elev, 4),
+                    "outdoor_temp_c": round(w.outdoor_temp_c, 2),
+                    "weather": w.weather,
+                    "raining": w.weather == "rain",
+                    "snowing": w.weather == "snow",
+                },
+            )
+            res_q.put(obs)
+            tick += 1
+    finally:
+        server.close()
+        timeline.stop()
+        try:
+            isaac_ver = importlib.metadata.version("isaacsim")
+        except Exception:
+            isaac_ver = "unknown"
+        stats = {
+            "engine": f"NVIDIA Isaac Sim {isaac_ver}",
+            "tiled_api": used_tiled_api,
+            "warp_device": sensors.device,
+            "boot_seconds": boot_s,
+            "ticks_served": tick,
+            "mean_server_ms": round(float(np.mean(tick_times)) * 1000.0, 2) if tick_times else 0.0,
+            "fps_closed_loop": round(1.0 / max(float(np.mean(tick_times)), 1e-6), 2) if tick_times else 0.0,
+            "vram_used_mb": _gpu_vram_used_mb(),
+            "agents": {
+                name: {
+                    "distance_m": round(float(driver.agents[name].distance_m), 4),
+                    "max_joint_deg": round(float(driver.agents[name].max_joint_deg), 2),
+                    "fruits_eaten": int(driver.agents[name].fruits_eaten),
+                    "drinks": int(driver.agents[name].drinks),
+                    "final_under_roof": int(sensors.query_under_roof(driver.positions_array())[i]),
+                }
+                for i, name in enumerate(TROOP_NAMES)
+            },
+        }
+        if snapshot_dir is not None:
+            (snapshot_dir / "s4_server_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+        print(f"[s4-server] DONE: {json.dumps(stats)}", flush=True)
+        app.close()
+        return stats
