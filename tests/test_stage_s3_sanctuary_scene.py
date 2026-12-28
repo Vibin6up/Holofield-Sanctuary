@@ -34,12 +34,26 @@ def test_s3_01_usd_stage_structure() -> None:
     assert UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
     assert abs(UsdGeom.GetStageMetersPerUnit(stage) - 1.0) < 1e-6
 
-    # Cabin, roof occluder, hinged pet-flap door & hearth
+    # Cabin, roof occluder, hinged pet-flap door, hinged half-lite human door & hearth
     assert stage.GetPrimAtPath("/World/Cabin/RoofOccluder").IsA(UsdGeom.Mesh)
     flap = stage.GetPrimAtPath("/World/Cabin/PetDoorFlap")
     assert flap.IsValid() and flap.HasAPI(UsdPhysics.RigidBodyAPI)
     hinge = stage.GetPrimAtPath("/World/Cabin/PetDoorHinge")
     assert hinge.IsA(UsdPhysics.RevoluteJoint)
+    hdoor = stage.GetPrimAtPath("/World/Cabin/HumanDoorLeaf")
+    assert hdoor.IsValid() and hdoor.HasAPI(UsdPhysics.RigidBodyAPI)
+    hhinge = stage.GetPrimAtPath("/World/Cabin/HumanDoorHinge")
+    assert hhinge.IsA(UsdPhysics.RevoluteJoint)
+    for wpath in (
+        "/World/Cabin/WindowGlass",
+        "/World/Cabin/WindowSouth_Glass",
+        "/World/Cabin/WindowNorth_Glass",
+        "/World/Cabin/WindowWest_S_Glass",
+        "/World/Cabin/WindowWest_N_Glass",
+        "/World/Cabin/HumanDoorLeaf/DoorGlass",
+    ):
+        assert stage.GetPrimAtPath(wpath).IsValid(), f"Missing glass prim {wpath}"
+    assert stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill").IsA(UsdLux.RectLight)
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
     assert hearth_light.IsA(UsdLux.SphereLight)
 
@@ -123,14 +137,21 @@ def test_s3_03_rtx_render_artifacts_and_bench() -> None:
         "sanctuary_sunset_rain.png": (720, 1280, 3),
         "sanctuary_night_hearth.png": (720, 1280, 3),
         "sanctuary_cabin_interior.png": (540, 960, 3),
+        "sanctuary_cabin_interior_day.png": (540, 960, 3),
         "eyes_tiled_day.png": (128, 256, 3),
     }
+    means: dict[str, float] = {}
     for fname, shape in expected.items():
         p = RENDER_DIR / fname
         assert p.exists() and p.stat().st_size > 2_000, f"Missing/tiny render {p}"
         arr = np.asarray(Image.open(p).convert("RGB"))
         assert arr.shape == shape, f"{fname}: expected {shape}, got {arr.shape}"
         assert float(arr.std()) > 5.0, f"{fname} appears flat/blank (std={arr.std():.2f})"
+        means[fname] = float(arr.mean())
+    assert means["sanctuary_cabin_interior_day.png"] > means["sanctuary_cabin_interior.png"], (
+        f"Expected daytime cabin interior brighter than night: {means['sanctuary_cabin_interior_day.png']:.2f} "
+        f"vs {means['sanctuary_cabin_interior.png']:.2f}"
+    )
 
 
 def test_s3_04_transport_wire_parity() -> None:

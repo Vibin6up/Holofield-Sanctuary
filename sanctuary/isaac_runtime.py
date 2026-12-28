@@ -166,6 +166,11 @@ def run_s3(
     dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
     lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+    daylight_fills = [
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 4200.0),
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/NorthFill"), 3200.0),
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/EastFill"), 3000.0),
+    ]
     water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
     precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
     wet_surfaces = []
@@ -209,11 +214,22 @@ def run_s3(
                 dl.GetIntensityAttr().Set(420.0)
         if hearth_light.IsValid():
             flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
-            UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(28000.0 * flicker)
+            UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(26000.0 * flicker)
         if lantern_light.IsValid():
             l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
             base_l = 400.0 if weather.sun_elev > 0.28 else (16000.0 if weather.sun_elev > -0.05 else 24000.0)
             UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l * l_flicker)
+        if weather.sun_elev > 0.28:
+            fill_scale, fill_col = (1.0, (1.0, 0.97, 0.90)) if weather.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
+        elif weather.sun_elev > -0.05:
+            fill_scale, fill_col = 0.26, (1.0, 0.68, 0.42)
+        else:
+            fill_scale, fill_col = 0.012, (0.55, 0.68, 1.0)
+        for fill_prim, base_int in daylight_fills:
+            if fill_prim.IsValid():
+                rl = UsdLux.RectLight(fill_prim)
+                rl.GetIntensityAttr().Set(base_int * fill_scale)
+                rl.GetColorAttr().Set(Gf.Vec3f(*fill_col))
         if water_xform_prim.IsValid():
             tx = UsdShade.Shader(water_xform_prim).GetInput("translation")
             if tx:
@@ -341,6 +357,13 @@ def run_s3(
                     "shape": list(mega.shape),
                     "mean": round(float(mega.mean()), 2),
                     "std": round(float(mega.std()), 2),
+                }
+                cabin_day = read_rgb(cabin_annot)
+                Image.fromarray(cabin_day).save(snapshot_dir / "sanctuary_cabin_interior_day.png")
+                summary["renders"]["sanctuary_cabin_interior_day.png"] = {
+                    "shape": list(cabin_day.shape),
+                    "mean": round(float(cabin_day.mean()), 2),
+                    "std": round(float(cabin_day.std()), 2),
                 }
             if fname == "sanctuary_night_hearth.png":
                 cabin_img = read_rgb(cabin_annot)
@@ -515,6 +538,11 @@ def run_s4_tcp_server(
     dome_prim = stage.GetPrimAtPath("/World/Sky/SkyDome")
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
     lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+    daylight_fills = [
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 4200.0),
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/NorthFill"), 3200.0),
+        (stage.GetPrimAtPath("/World/Cabin/DaylightFill/EastFill"), 3000.0),
+    ]
     water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
     precip_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
     hdris = {
@@ -613,10 +641,21 @@ def run_s4_tcp_server(
                 dl.GetIntensityAttr().Set(920.0 if w.weather == "clear" else 560.0)
             if hearth_light.IsValid():
                 flicker = 1.0 + 0.14 * math.sin(tick * 0.45)
-                UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(28000.0 * flicker)
+                UsdLux.SphereLight(hearth_light).GetIntensityAttr().Set(26000.0 * flicker)
             if lantern_light.IsValid():
                 base_l = 400.0 if w.sun_elev > 0.28 else 18000.0
                 UsdLux.SphereLight(lantern_light).GetIntensityAttr().Set(base_l)
+            if w.sun_elev > 0.28:
+                fill_scale, fill_col = (1.0, (1.0, 0.97, 0.90)) if w.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
+            elif w.sun_elev > -0.05:
+                fill_scale, fill_col = 0.26, (1.0, 0.68, 0.42)
+            else:
+                fill_scale, fill_col = 0.012, (0.55, 0.68, 1.0)
+            for fill_prim, base_int in daylight_fills:
+                if fill_prim.IsValid():
+                    rl = UsdLux.RectLight(fill_prim)
+                    rl.GetIntensityAttr().Set(base_int * fill_scale)
+                    rl.GetColorAttr().Set(Gf.Vec3f(*fill_col))
             if water_xform_prim.IsValid():
                 from pxr import UsdShade  # type: ignore[import-not-found]
                 tx = UsdShade.Shader(water_xform_prim).GetInput("translation")

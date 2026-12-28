@@ -355,6 +355,70 @@ def _build_stream(stage: Usd.Stage, bed_mat: UsdShade.Material, water_mat: UsdSh
             mesh.GetPrim().CreateAttribute("holofield:waterZone", Sdf.ValueTypeNames.Bool).Set(True)
 
 
+def _add_window_assembly(
+    stage: Usd.Stage,
+    *,
+    prefix: str,
+    glass_path: str,
+    axis: str,
+    wall_coord: float,
+    u_center: float,
+    u_width: float,
+    z_center: float,
+    z_height: float,
+    trim_mat: UsdShade.Material,
+    glass_mat: UsdShade.Material,
+    wall_thickness: float = 0.18,
+    n_vert_mullions: int = 1,
+    horiz_mullion_z: float | None = None,
+) -> None:
+    """Build outer trim (exterior+interior), mullions, and non-shadow-casting glass pane.
+
+    `axis="x"` means the wall normal is along X (East/West wall; span runs along Y).
+    `axis="y"` means the wall normal is along Y (South/North wall; span runs along X).
+    """
+    frame_depth = wall_thickness + 0.08
+    frame_t = 0.08
+    mull_depth = 0.06
+    mull_t = 0.045
+    hw = u_width * 0.5
+    hh = z_height * 0.5
+    z_mull = z_center if horiz_mullion_z is None else horiz_mullion_z
+
+    def _box(name: str, c_n: float, c_u: float, c_z: float, s_n: float, s_u: float, s_z: float, mat: UsdShade.Material, *, is_glass: bool = False) -> UsdGeom.Mesh:
+        if axis == "x":
+            center, size = (c_n, c_u, c_z), (s_n, s_u, s_z)
+        else:
+            center, size = (c_u, c_n, c_z), (s_u, s_n, s_z)
+        path = glass_path if is_glass else f"/World/Cabin/{prefix}_{name}"
+        mesh = _add_box_mesh(
+            stage, path, center, size, mat,
+            uv_per_meter=0.6, collide=False,
+            jitter_seed=None if is_glass else (hash(path) & 0xFFFF),
+        )
+        if is_glass:
+            mesh.GetPrim().CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+        return mesh
+
+    # Outer frame (wraps both exterior and interior faces of the wall)
+    _box("Trim_B", wall_coord, u_center, z_center - hh - frame_t * 0.25, frame_depth, u_width + 2.0 * frame_t, frame_t, trim_mat)
+    _box("Trim_T", wall_coord, u_center, z_center + hh + frame_t * 0.25, frame_depth, u_width + 2.0 * frame_t, frame_t, trim_mat)
+    _box("Trim_L", wall_coord, u_center - hw - frame_t * 0.25, z_center, frame_depth, frame_t, z_height + frame_t, trim_mat)
+    _box("Trim_R", wall_coord, u_center + hw + frame_t * 0.25, z_center, frame_depth, frame_t, z_height + frame_t, trim_mat)
+
+    # Interior mullions
+    if n_vert_mullions == 1:
+        _box("Mull_V", wall_coord, u_center, z_center, mull_depth, mull_t, z_height, trim_mat)
+    else:
+        for idx in range(n_vert_mullions):
+            mu = u_center - hw + u_width * (idx + 1) / (n_vert_mullions + 1)
+            _box(f"Mull_V{idx}", wall_coord, mu, z_center, mull_depth, mull_t, z_height, trim_mat)
+    _box("Mull_H", wall_coord, u_center, z_mull, mull_depth, u_width, mull_t, trim_mat)
+
+    # Non-shadow-casting transmissive glass pane
+    _box("Glass", wall_coord, u_center, z_center, 0.02, u_width - 0.02, z_height - 0.02, glass_mat, is_glass=True)
+
+
 def _build_cabin(
     stage: Usd.Stage,
     wood_floor_mat: UsdShade.Material,
@@ -364,6 +428,7 @@ def _build_cabin(
     glass_mat: UsdShade.Material,
     fire_mat: UsdShade.Material,
     roof_mat: UsdShade.Material,
+    brass_mat: UsdShade.Material,
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Cabin")
     # Staggered cabin interior floor bands (organic knot spread under firelight)
@@ -375,11 +440,11 @@ def _build_cabin(
             stage, f"/World/Cabin/Floor_{i}", (cx, 0.0, 0.02), (fx_w, 5.2, 0.04),
             wood_floor_mat, uv_per_meter=0.38, jitter_seed=10 + i,
         )
-    # Staggered planked porch (dark weathered timber)
-    n_porch = 6
-    py_w = 2.4 / n_porch
+    # Expanded staggered planked porch spanning both Human Door and Pet Door (y in [-2.10, +0.90])
+    n_porch = 8
+    py_w = 3.0 / n_porch
     for i in range(n_porch):
-        cy = -1.2 + (i + 0.5) * py_w
+        cy = -2.10 + (i + 0.5) * py_w
         _add_box_mesh(
             stage, f"/World/Cabin/Porch_{i}", (-0.95, cy, 0.015), (1.12, py_w - 0.008, 0.03),
             wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=(i % 2 == 0), jitter_seed=40 + i,
@@ -387,37 +452,147 @@ def _build_cabin(
 
     t = 0.18
     wh = 2.60
-    # Solid west, south, north walls split into courses with varied UV offsets/flips (horizontal siding!)
-    _add_box_mesh(stage, "/World/Cabin/WallWest", (-5.5, 0.0, wh * 0.5), (t, 5.0, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=101)
-    for k, cx in enumerate((-4.5, -2.5)):
-        _add_box_mesh(stage, f"/World/Cabin/WallSouth_{k}", (cx, -2.5, wh * 0.5), (2.0, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=110 + k)
-        _add_box_mesh(stage, f"/World/Cabin/WallNorth_{k}", (cx, 2.5, wh * 0.5), (2.0, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=120 + k)
 
-    # East wall (x = -1.5) framed cleanly around Pet Door (y in [-0.30, 0.30], z in [0.04, 0.66])
-    # and Glass Window (y in [0.85, 1.95], z in [0.78, 1.82]) with varied horizontal siding courses
-    _add_box_mesh(stage, "/World/Cabin/WallEast_South", (-1.5, -1.40, wh * 0.5), (t, 2.20, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=201)
+    # West wall (x = -5.5) with two symmetric windows flanking the stone hearth (y in [-0.71, +0.71])
+    _add_box_mesh(stage, "/World/Cabin/WallWest_SouthCorner", (-5.5, -2.275, wh * 0.5), (t, 0.45, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=101)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_WinS_Sill", (-5.5, -1.60, 0.425), (t, 0.90, 0.85), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=102)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_WinS_Header", (-5.5, -1.60, 2.275), (t, 0.90, 0.65), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=103)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_Center", (-5.5, 0.0, wh * 0.5), (t, 2.30, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=104)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_WinN_Sill", (-5.5, 1.60, 0.425), (t, 0.90, 0.85), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=105)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_WinN_Header", (-5.5, 1.60, 2.275), (t, 0.90, 0.65), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=106)
+    _add_box_mesh(stage, "/World/Cabin/WallWest_NorthCorner", (-5.5, 2.275, wh * 0.5), (t, 0.45, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=107)
+    _add_window_assembly(
+        stage, prefix="WinWestS", glass_path="/World/Cabin/WindowWest_S_Glass",
+        axis="x", wall_coord=-5.5, u_center=-1.60, u_width=0.90, z_center=1.40, z_height=1.10,
+        trim_mat=wood_trim_mat, glass_mat=glass_mat, wall_thickness=t, n_vert_mullions=1,
+    )
+    _add_window_assembly(
+        stage, prefix="WinWestN", glass_path="/World/Cabin/WindowWest_N_Glass",
+        axis="x", wall_coord=-5.5, u_center=1.60, u_width=0.90, z_center=1.40, z_height=1.10,
+        trim_mat=wood_trim_mat, glass_mat=glass_mat, wall_thickness=t, n_vert_mullions=1,
+    )
+
+    # South wall (y = -2.5) with wide sunlit picture window (x in [-4.45, -2.55], z in [0.78, 1.98])
+    _add_box_mesh(stage, "/World/Cabin/WallSouth_West", (-4.975, -2.5, wh * 0.5), (1.05, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=110)
+    _add_box_mesh(stage, "/World/Cabin/WallSouth_WinSill", (-3.50, -2.5, 0.39), (1.90, t, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=111)
+    _add_box_mesh(stage, "/World/Cabin/WallSouth_WinHeader", (-3.50, -2.5, 2.29), (1.90, t, 0.62), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=112)
+    _add_box_mesh(stage, "/World/Cabin/WallSouth_East", (-2.025, -2.5, wh * 0.5), (1.05, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=113)
+    _add_window_assembly(
+        stage, prefix="WinSouth", glass_path="/World/Cabin/WindowSouth_Glass",
+        axis="y", wall_coord=-2.5, u_center=-3.50, u_width=1.90, z_center=1.38, z_height=1.20,
+        trim_mat=wood_trim_mat, glass_mat=glass_mat, wall_thickness=t, n_vert_mullions=2, horiz_mullion_z=1.50,
+    )
+
+    # North wall (y = +2.5) with matching wide sunlit window (x in [-4.45, -2.55], z in [0.78, 1.98])
+    _add_box_mesh(stage, "/World/Cabin/WallNorth_West", (-4.975, 2.5, wh * 0.5), (1.05, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=120)
+    _add_box_mesh(stage, "/World/Cabin/WallNorth_WinSill", (-3.50, 2.5, 0.39), (1.90, t, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=121)
+    _add_box_mesh(stage, "/World/Cabin/WallNorth_WinHeader", (-3.50, 2.5, 2.29), (1.90, t, 0.62), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=122)
+    _add_box_mesh(stage, "/World/Cabin/WallNorth_East", (-2.025, 2.5, wh * 0.5), (1.05, t, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=123)
+    _add_window_assembly(
+        stage, prefix="WinNorth", glass_path="/World/Cabin/WindowNorth_Glass",
+        axis="y", wall_coord=2.5, u_center=-3.50, u_width=1.90, z_center=1.38, z_height=1.20,
+        trim_mat=wood_trim_mat, glass_mat=glass_mat, wall_thickness=t, n_vert_mullions=2, horiz_mullion_z=1.50,
+    )
+
+    # East wall (x = -1.5) framed cleanly around:
+    #   Human Door (y in [-1.72, -0.82], z in [0.04, 2.12])
+    #   Pet Door   (y in [-0.30, +0.30], z in [0.04, 0.66])
+    #   East Win   (y in [+0.85, +1.95], z in [0.78, 1.98])
+    _add_box_mesh(stage, "/World/Cabin/WallEast_South", (-1.5, -2.11, wh * 0.5), (t, 0.78, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=201)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_HumanDoorHeader", (-1.5, -1.27, 2.36), (t, 0.90, 0.48), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=207)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_BetweenDoors", (-1.5, -0.56, wh * 0.5), (t, 0.52, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=208)
     _add_box_mesh(stage, "/World/Cabin/WallEast_DoorHeader", (-1.5, 0.0, 1.63), (t, 0.60, 1.94), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=202)
     _add_box_mesh(stage, "/World/Cabin/WallEast_Mid", (-1.5, 0.575, wh * 0.5), (t, 0.55, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=203)
     _add_box_mesh(stage, "/World/Cabin/WallEast_WinSill", (-1.5, 1.40, 0.39), (t, 1.10, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=204)
-    _add_box_mesh(stage, "/World/Cabin/WallEast_WinHeader", (-1.5, 1.40, 2.21), (t, 1.10, 0.78), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=205)
+    _add_box_mesh(stage, "/World/Cabin/WallEast_WinHeader", (-1.5, 1.40, 2.29), (t, 1.10, 0.62), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=205)
     _add_box_mesh(stage, "/World/Cabin/WallEast_North", (-1.5, 2.225, wh * 0.5), (t, 0.55, wh), wood_siding_mat, uv_per_meter=0.36, uv_rotate_90=True, jitter_seed=206)
 
-    # Dark timber corner posts, top/bottom fascia beams, window frame + mullions & pet-door frame
+    # Dark timber corner posts, top fascia beams & split bottom east base-beam (clear of both doors)
     for i, (px, py) in enumerate(((-5.5, -2.5), (-5.5, 2.5), (-1.5, -2.5), (-1.5, 2.5))):
         _add_box_mesh(stage, f"/World/Cabin/CornerPost_{i}", (px, py, wh * 0.5), (0.24, 0.24, wh + 0.04), wood_trim_mat, uv_per_meter=0.5, jitter_seed=300 + i)
+    for b_idx, (by, blen) in enumerate(((-2.15, 0.86), (-0.56, 0.52), (1.44, 2.28))):
+        _add_box_mesh(stage, f"/World/Cabin/BeamEast_0_{b_idx}", (-1.42, by, 0.08), (0.08, blen, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=310 + b_idx)
+    _add_box_mesh(stage, "/World/Cabin/BeamEast_1", (-1.42, 0.0, 2.54), (0.08, 5.16, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=315)
     for i, zbeam in enumerate((0.08, 2.54)):
-        _add_box_mesh(stage, f"/World/Cabin/BeamEast_{i}", (-1.42, 0.0, zbeam), (0.08, 5.16, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=310 + i)
         _add_box_mesh(stage, f"/World/Cabin/BeamSouth_{i}", (-3.5, -2.58, zbeam), (4.16, 0.08, 0.14), wood_trim_mat, uv_per_meter=0.45, uv_rotate_90=True, collide=False, jitter_seed=320 + i)
-    # Window outer frame + cross mullions
-    for wname, wc, ws in (
-        ("WinTrim_B", (-1.40, 1.40, 0.77), (0.09, 1.22, 0.08)),
-        ("WinTrim_T", (-1.40, 1.40, 1.83), (0.09, 1.22, 0.08)),
-        ("WinTrim_S", (-1.40, 0.84, 1.30), (0.09, 0.08, 1.12)),
-        ("WinTrim_N", (-1.40, 1.96, 1.30), (0.09, 0.08, 1.12)),
-        ("WinMull_V", (-1.43, 1.40, 1.30), (0.05, 0.05, 1.04)),
-        ("WinMull_H", (-1.43, 1.40, 1.30), (0.05, 1.10, 0.05)),
+
+    # East window (taller 1.10 x 1.20 m) keeping canonical /World/Cabin/WindowGlass path
+    _add_window_assembly(
+        stage, prefix="Win", glass_path="/World/Cabin/WindowGlass",
+        axis="x", wall_coord=-1.5, u_center=1.40, u_width=1.10, z_center=1.38, z_height=1.20,
+        trim_mat=wood_trim_mat, glass_mat=glass_mat, wall_thickness=t, n_vert_mullions=1,
+    )
+
+    # Human door outer trim & threshold sill
+    for dname, dc, ds, col in (
+        ("HumanDoorTrim_T", (-1.50, -1.27, 2.14), (0.26, 1.02, 0.09), False),
+        ("HumanDoorTrim_S", (-1.50, -1.75, 1.08), (0.26, 0.09, 2.12), False),
+        ("HumanDoorTrim_N", (-1.50, -0.79, 1.08), (0.26, 0.09, 2.12), False),
+        ("HumanDoorSill", (-1.50, -1.27, 0.03), (0.26, 0.94, 0.04), True),
     ):
-        _add_box_mesh(stage, f"/World/Cabin/{wname}", wc, ws, wood_trim_mat, uv_per_meter=0.6, collide=False, jitter_seed=hash(wname) & 0xFFFF)
+        _add_box_mesh(stage, f"/World/Cabin/{dname}", dc, ds, wood_trim_mat, uv_per_meter=0.6, collide=col, jitter_seed=hash(dname) & 0xFFFF)
+
+    # Hinged Half-Lite Cottage Human Door (rigid body leaf pivoted around Z at (-1.50, -1.70, 0.04))
+    hleaf = UsdGeom.Xform.Define(stage, "/World/Cabin/HumanDoorLeaf")
+    UsdGeom.Xformable(hleaf.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-1.50, -1.70, 0.04))
+    UsdPhysics.RigidBodyAPI.Apply(hleaf.GetPrim())
+    UsdPhysics.MassAPI.Apply(hleaf.GetPrim()).CreateMassAttr(18.0)
+
+    leaf_col = _add_box_mesh(
+        stage, "/World/Cabin/HumanDoorLeaf/Collider", (0.0, 0.43, 1.02), (0.06, 0.86, 2.04),
+        None, collide=True,
+    )
+    leaf_col.CreatePurposeAttr(UsdGeom.Tokens.guide)
+    UsdPhysics.MeshCollisionAPI.Apply(leaf_col.GetPrim()).CreateApproximationAttr("boundingCube")
+
+    # Wood stiles, rails & warm recessed lower panel (local coordinates)
+    for lname, lc, ls, lmat in (
+        ("PanelLower", (0.0, 0.43, 0.48), (0.045, 0.70, 0.82), wood_floor_mat),
+        ("Stile_S", (0.0, 0.055, 1.02), (0.06, 0.11, 2.04), wood_trim_mat),
+        ("Stile_N", (0.0, 0.805, 1.02), (0.06, 0.11, 2.04), wood_trim_mat),
+        ("Rail_Bottom", (0.0, 0.43, 0.07), (0.06, 0.86, 0.14), wood_trim_mat),
+        ("Rail_Mid", (0.0, 0.43, 0.96), (0.06, 0.86, 0.14), wood_trim_mat),
+        ("Rail_Top", (0.0, 0.43, 1.98), (0.06, 0.86, 0.12), wood_trim_mat),
+        ("DoorMullion_V", (0.0, 0.43, 1.475), (0.045, 0.035, 0.89), wood_trim_mat),
+        ("DoorMullion_H", (0.0, 0.43, 1.475), (0.045, 0.64, 0.035), wood_trim_mat),
+    ):
+        _add_box_mesh(
+            stage, f"/World/Cabin/HumanDoorLeaf/{lname}", lc, ls, lmat,
+            uv_per_meter=0.75, collide=False, jitter_seed=hash(lname) & 0xFFFF,
+        )
+    door_glass = _add_box_mesh(
+        stage, "/World/Cabin/HumanDoorLeaf/DoorGlass", (0.0, 0.43, 1.475), (0.015, 0.64, 0.89),
+        glass_mat, collide=False,
+    )
+    door_glass.GetPrim().CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+
+    # Brass backplates & doorknobs (exterior +X and interior -X)
+    for side_tag, sx_sign in (("Ext", 1.0), ("Int", -1.0)):
+        _add_box_mesh(
+            stage, f"/World/Cabin/HumanDoorLeaf/KnobPlate_{side_tag}",
+            (sx_sign * 0.035, 0.76, 0.96), (0.012, 0.055, 0.16),
+            brass_mat, collide=False,
+        )
+        knob = UsdGeom.Sphere.Define(stage, f"/World/Cabin/HumanDoorLeaf/Knob_{side_tag}")
+        knob.CreateRadiusAttr(0.032)
+        UsdGeom.Xformable(knob.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(sx_sign * 0.065, 0.76, 0.96))
+        _bind_mat(knob.GetPrim(), brass_mat)
+
+    # Z-axis RevoluteJoint hinge for the human door
+    h_hinge = UsdPhysics.RevoluteJoint.Define(stage, "/World/Cabin/HumanDoorHinge")
+    h_hinge.CreateBody0Rel().SetTargets([Sdf.Path("/World/Cabin/WallEast_South")])
+    h_hinge.CreateBody1Rel().SetTargets([Sdf.Path("/World/Cabin/HumanDoorLeaf")])
+    h_hinge.CreateAxisAttr(UsdGeom.Tokens.z)
+    h_hinge.CreateLocalPos0Attr(Gf.Vec3f(-1.50, -1.70, 1.06))
+    h_hinge.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 1.02))
+    h_hinge.CreateLowerLimitAttr(-90.0)
+    h_hinge.CreateUpperLimitAttr(90.0)
+    h_drive = UsdPhysics.DriveAPI.Apply(h_hinge.GetPrim(), "angular")
+    h_drive.CreateTypeAttr("force")
+    h_drive.CreateStiffnessAttr(4.0)
+    h_drive.CreateDampingAttr(1.2)
+    h_drive.CreateTargetPositionAttr(0.0)
+
     # Pet-door frame
     for dname, dc, ds in (
         ("DoorTrim_T", (-1.40, 0.0, 0.68), (0.08, 0.74, 0.07)),
@@ -425,9 +600,6 @@ def _build_cabin(
         ("DoorTrim_N", (-1.40, 0.33, 0.35), (0.08, 0.07, 0.66)),
     ):
         _add_box_mesh(stage, f"/World/Cabin/{dname}", dc, ds, wood_trim_mat, uv_per_meter=0.6, collide=False, jitter_seed=hash(dname) & 0xFFFF)
-
-    # Transmissive cabin window pane
-    _add_box_mesh(stage, "/World/Cabin/WindowGlass", (-1.5, 1.40, 1.30), (0.02, 1.08, 1.02), glass_mat, collide=False)
 
     # Hinged Pet-Flap Door (dynamic rigid body hung on top Y-axis RevoluteJoint at z=0.64)
     flap = _add_box_mesh(stage, "/World/Cabin/PetDoorFlap", (-1.5, 0.0, 0.35), (0.035, 0.56, 0.58), wood_trim_mat, collide=True, uv_per_meter=0.75, jitter_seed=404)
@@ -518,12 +690,15 @@ def _build_cabin(
 
     light = UsdLux.SphereLight.Define(stage, "/World/Cabin/Hearth/HearthLight")
     light.CreateRadiusAttr(0.22)
+    light.CreateTreatAsPointAttr(True)
     light.CreateColorAttr(Gf.Vec3f(1.0, 0.56, 0.20))
-    light.CreateIntensityAttr(28000.0)
+    light.CreateIntensityAttr(26000.0)
+    light.CreateSpecularAttr(0.45)
     light.CreateEnableColorTemperatureAttr(True)
     light.CreateColorTemperatureAttr(2000.0)
+    light.GetPrim().CreateAttribute("visibleInPrimaryRay", Sdf.ValueTypeNames.Bool).Set(False)
     lxf = UsdGeom.Xformable(light.GetPrim())
-    lxf.AddTranslateOp().Set(Gf.Vec3d(-4.68, 0.0, 0.54))
+    lxf.AddTranslateOp().Set(Gf.Vec3d(-4.72, 0.0, 0.48))
 
     # Glowing airborne hearth embers inside firebox
     ember_mat = create_pbr_material(stage, "/World/Looks/HearthEmber", base_color=(1.0, 0.35, 0.05), roughness=0.4, emissive=(10.0, 2.8, 0.2))
@@ -547,14 +722,19 @@ def _build_cabin(
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_S", (-1.72, 0.92, 0.56), (0.30, 0.06, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=602)
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_N", (-1.72, 1.88, 0.56), (0.30, 0.06, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=603)
 
-    # Porch Lantern beside the doorway (glows warmly at dusk/night)
-    lantern_root = UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern")
+    # Sunny south window interior lookout perch
+    _add_box_mesh(stage, "/World/Cabin/SouthWindowPerch", (-3.50, -2.20, 0.72), (1.96, 0.36, 0.05), wood_floor_mat, uv_per_meter=0.7, jitter_seed=604)
+    _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_W", (-4.18, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=605)
+    _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_E", (-2.82, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_mat, uv_per_meter=0.7, jitter_seed=606)
+
+    # Porch Lantern mounted between Human Door and Pet Door (glows warmly at dusk/night)
+    UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern")
     l_src = PROPS_DIR / "wooden_lantern_01.usdc"
     if l_src.exists():
         lm = UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern/Model")
         lm.GetPrim().GetReferences().AddReference(str(l_src))
         lmxf = UsdGeom.Xformable(lm.GetPrim())
-        lmxf.AddTranslateOp().Set(Gf.Vec3d(-1.26, -0.58, 1.25))
+        lmxf.AddTranslateOp().Set(Gf.Vec3d(-1.26, -0.56, 1.32))
         lmxf.AddRotateZOp().Set(20.0)
         lmxf.AddScaleOp().Set(Gf.Vec3f(1.15, 1.15, 1.15))
     ll = UsdLux.SphereLight.Define(stage, "/World/Cabin/PorchLantern/LanternLight")
@@ -563,7 +743,26 @@ def _build_cabin(
     ll.CreateIntensityAttr(400.0)
     ll.CreateEnableColorTemperatureAttr(True)
     ll.CreateColorTemperatureAttr(2200.0)
-    UsdGeom.Xformable(ll.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-1.08, -0.58, 1.38))
+    UsdGeom.Xformable(ll.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-1.08, -0.56, 1.44))
+
+    # Daytime natural-light sky-bounce RectLights tucked above window lintels (z=2.46)
+    UsdGeom.Xform.Define(stage, "/World/Cabin/DaylightFill")
+    fill_specs = (
+        ("SouthFill", Gf.Vec3d(-3.50, -1.95, 2.46), Gf.Vec3d(-3.50, 0.20, 0.20), 1.75, 0.80, 4200.0),
+        ("NorthFill", Gf.Vec3d(-3.50, 1.95, 2.46), Gf.Vec3d(-3.50, -0.20, 0.20), 1.75, 0.80, 3200.0),
+        ("EastFill", Gf.Vec3d(-1.95, 1.25, 2.46), Gf.Vec3d(-3.80, 0.20, 0.20), 1.00, 0.80, 3000.0),
+    )
+    for fname, fpos, ftgt, fw, fh, fint in fill_specs:
+        rl = UsdLux.RectLight.Define(stage, f"/World/Cabin/DaylightFill/{fname}")
+        rl.CreateWidthAttr(fw)
+        rl.CreateHeightAttr(fh)
+        rl.CreateIntensityAttr(fint)
+        rl.CreateSpecularAttr(0.0)
+        rl.CreateColorAttr(Gf.Vec3f(1.0, 0.97, 0.90))
+        rl.GetPrim().CreateAttribute("visibleInPrimaryRay", Sdf.ValueTypeNames.Bool).Set(False)
+        rxf = UsdGeom.Xformable(rl.GetPrim())
+        rxf.AddTranslateOp().Set(fpos)
+        rxf.AddOrientOp().Set(_look_at_quat(fpos, ftgt))
 
 
 def _build_fence(stage: Usd.Stage, fence_mat: UsdShade.Material, post_mat: UsdShade.Material) -> None:
@@ -711,7 +910,7 @@ def _build_trees_and_props(
         ("Shrub_2", "shrub_01.usdc", (5.55, 2.25, _terrain_height(5.55, 2.25)), 1.10, 140.0),
         ("Rocks_0", "rock_moss_set_01.usdc", (4.55, -1.95, _terrain_height(4.55, -1.95)), 0.55, 15.0),
         ("Rocks_1", "rock_moss_set_01.usdc", (4.85, 3.85, _terrain_height(4.85, 3.85)), 0.65, 110.0),
-        ("Bucket_0", "wooden_bucket_01.usdc", (-0.65, -0.92, 0.03), 1.0, 35.0),
+        ("Bucket_0", "wooden_bucket_01.usdc", (-0.65, -1.96, 0.03), 1.0, 35.0),
         ("Branch_0", "dry_branches_medium_01.usdc", (2.15, -2.55, _terrain_height(2.15, -2.55)), 1.15, 22.0),
         ("Branch_1", "dry_branches_medium_01.usdc", (-2.15, 3.45, _terrain_height(-2.15, 3.45)), 1.05, 118.0),
         ("Branch_2", "dry_branches_medium_01.usdc", (4.75, 0.85, _terrain_height(4.75, 0.85)), 0.95, 210.0),
@@ -1007,7 +1206,11 @@ def build_sanctuary_stage(out_path: Path) -> Path:
     mat_glass = create_pbr_material(
         stage, "/World/Looks/CabinGlass",
         base_color=(0.82, 0.90, 0.95), roughness=0.03, clearcoat=1.0, clearcoat_roughness=0.02,
-        opacity=0.18, ior=1.52,
+        opacity=0.12, ior=1.52,
+    )
+    mat_brass = create_pbr_material(
+        stage, "/World/Looks/BrassHardware",
+        base_color=(0.82, 0.66, 0.28), roughness=0.22, metallic=0.90,
     )
     mat_fire = create_pbr_material(
         stage, "/World/Looks/HearthFire", base_color=(1.0, 0.48, 0.10), roughness=0.40, emissive=(6.5, 2.2, 0.35)
@@ -1025,7 +1228,7 @@ def build_sanctuary_stage(out_path: Path) -> Path:
     _build_terrain(stage, mat_forest)
     _build_stream(stage, mat_pebbles, mat_water)
     _build_fence(stage, mat_fence, mat_wood_trim)
-    _build_cabin(stage, mat_wood_in, mat_wood_siding, mat_wood_trim, mat_stone, mat_glass, mat_fire, mat_roof)
+    _build_cabin(stage, mat_wood_in, mat_wood_siding, mat_wood_trim, mat_stone, mat_glass, mat_fire, mat_roof, mat_brass)
     _build_trees_and_props(stage, mat_bark, mat_moss, mat_leaf)
     _build_harvestable_fruits(stage)
     _build_sky(stage)

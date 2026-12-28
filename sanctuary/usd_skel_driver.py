@@ -175,7 +175,7 @@ class UsdSkelTroopDriver:
     def _ground_z(self, x: float, y: float) -> float:
         if -5.45 <= x <= -1.55 and -2.45 <= y <= 2.45:
             return 0.04
-        if -1.55 < x <= -0.45 and -1.20 <= y <= 1.20:
+        if -1.55 < x <= -0.45 and -2.10 <= y <= 0.90:
             return 0.03
         return _terrain_height(x, y)
 
