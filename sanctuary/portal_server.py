@@ -1,0 +1,574 @@
+"""Pure-stdlib HTTP live browser portal for Holofield-Sanctuary (Stage S5 / v0.5.0).
+
+Zero `pxr` / `isaacsim` imports so unit tests run directly inside `.venv-sanctuary`.
+Features:
+  - Thread-safe `PortalBridge` exchanging JPEG frames, stereo retina strips,
+    telemetry, and live camera/weather/time/door/pause controls.
+  - Responsive dark-glass UI with **`setPointerCapture` drag-to-orbit**
+    (`touch-action: none`, `user-select: none`, `draggable="false"`), scroll zoom,
+    WASD/QE camera pan, camera preset pills, weather & time controls, human door
+    toggle, live 4x2 stereo retina strip, and 4-marmoset telemetry cards.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+# Tiny 1x1 dark JPEG placeholder served before the first Isaac Sim frame arrives
+_FALLBACK_JPEG = bytes.fromhex(
+    "ffd8ffe000104a46494600010101004800480000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffc9000b080001000101011100ffcc000600101005ffda0008010100003f00d2cf20ffd9"
+)
+
+_ALLOWED_CAMERAS = {"visitor", "cabin", "stream", "momo", "pip", "kiki", "luna", "orbit"}
+_ALLOWED_WEATHER = {"auto", "clear", "rain", "snow"}
+_ALLOWED_TOD = {"auto", "day", "sunset", "night", "manual"}
+
+
+class PortalBridge:
+    """Thread-safe shared state between the HTTP server and Isaac Sim 6.3 render loop."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frame_jpg: bytes = _FALLBACK_JPEG
+        self._eyes_jpg: bytes = _FALLBACK_JPEG
+        self._telemetry: dict[str, Any] = {
+            "engine": "NVIDIA Isaac Sim 6.3",
+            "tick": 0,
+            "fps": 0.0,
+            "vram_used_mb": 0.0,
+            "brains_connected": False,
+            "weather": {"phase": 0.45, "weather": "clear", "outdoor_temp_c": 21.0, "cct_kelvin": 5600},
+            "agents": [],
+        }
+        self._controls: dict[str, Any] = {
+            "camera_mode": "visitor",
+            "orbit_yaw": -0.65,
+            "orbit_pitch": 0.34,
+            "orbit_dist": 5.4,
+            "orbit_dirty": False,
+            "target_xyz": [-0.95, 0.35, 0.80],
+            "weather_mode": "auto",
+            "time_of_day": "auto",
+            "time_phase": 0.48,
+            "human_door_open": False,
+            "paused": False,
+        }
+        self._move_delta = [0.0, 0.0, 0.0]
+
+    def update_media(
+        self,
+        *,
+        frame_jpg: bytes | None = None,
+        eyes_jpg: bytes | None = None,
+        telemetry: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            if frame_jpg:
+                self._frame_jpg = frame_jpg
+            if eyes_jpg:
+                self._eyes_jpg = eyes_jpg
+            if telemetry is not None:
+                self._telemetry = dict(telemetry)
+
+    def get_frame_jpg(self) -> bytes:
+        with self._lock:
+            return self._frame_jpg
+
+    def get_eyes_jpg(self) -> bytes:
+        with self._lock:
+            return self._eyes_jpg
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._telemetry,
+                "controls": {
+                    **self._controls,
+                    "target_xyz": list(self._controls["target_xyz"]),
+                },
+            }
+
+    def get_controls(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._controls,
+                "target_xyz": list(self._controls["target_xyz"]),
+            }
+
+    def set_target(self, xyz: tuple[float, float, float]) -> None:
+        with self._lock:
+            self._controls["target_xyz"] = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+
+    def consume_move_delta(self) -> tuple[float, float, float]:
+        with self._lock:
+            out = (self._move_delta[0], self._move_delta[1], self._move_delta[2])
+            self._move_delta = [0.0, 0.0, 0.0]
+            return out
+
+    def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cam = payload.get("camera_mode")
+            if isinstance(cam, str) and cam in _ALLOWED_CAMERAS:
+                self._controls["camera_mode"] = cam
+                if cam == "visitor":
+                    self._controls["orbit_yaw"] = -0.65
+                    self._controls["orbit_pitch"] = 0.34
+                    self._controls["orbit_dist"] = 5.4
+                    self._controls["target_xyz"] = [-0.95, 0.35, 0.80]
+                    self._controls["orbit_dirty"] = False
+                elif cam == "orbit":
+                    self._controls["orbit_dirty"] = True
+
+            if "orbit_dyaw" in payload:
+                self._controls["orbit_yaw"] = float(self._controls["orbit_yaw"]) + float(payload["orbit_dyaw"])
+                self._controls["orbit_dirty"] = True
+                if self._controls["camera_mode"] == "visitor":
+                    self._controls["camera_mode"] = "orbit"
+            if "orbit_dpitch" in payload:
+                p = float(self._controls["orbit_pitch"]) + float(payload["orbit_dpitch"])
+                self._controls["orbit_pitch"] = max(0.08, min(1.38, p))
+                self._controls["orbit_dirty"] = True
+                if self._controls["camera_mode"] == "visitor":
+                    self._controls["camera_mode"] = "orbit"
+            if "orbit_ddist" in payload:
+                d = float(self._controls["orbit_dist"]) + float(payload["orbit_ddist"])
+                self._controls["orbit_dist"] = max(0.85, min(18.0, d))
+                self._controls["orbit_dirty"] = True
+                if self._controls["camera_mode"] == "visitor":
+                    self._controls["camera_mode"] = "orbit"
+
+            if "move" in payload and isinstance(payload["move"], (list, tuple)) and len(payload["move"]) == 3:
+                for i in range(3):
+                    self._move_delta[i] += max(-1.5, min(1.5, float(payload["move"][i])))
+                self._controls["orbit_dirty"] = True
+                if self._controls["camera_mode"] == "visitor":
+                    self._controls["camera_mode"] = "orbit"
+
+            wm = payload.get("weather_mode")
+            if isinstance(wm, str) and wm in _ALLOWED_WEATHER:
+                self._controls["weather_mode"] = wm
+
+            tod = payload.get("time_of_day")
+            if isinstance(tod, str) and tod in _ALLOWED_TOD:
+                self._controls["time_of_day"] = tod
+
+            if "time_phase" in payload:
+                self._controls["time_phase"] = max(0.0, min(1.0, float(payload["time_phase"])))
+                self._controls["time_of_day"] = "manual"
+
+            if "human_door_open" in payload:
+                self._controls["human_door_open"] = bool(payload["human_door_open"])
+
+            if "paused" in payload:
+                self._controls["paused"] = bool(payload["paused"])
+
+            return {
+                **self._controls,
+                "target_xyz": list(self._controls["target_xyz"]),
+            }
+
+
+_INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Holofield Sanctuary — Live Isaac Sim 6.3 Portal</title>
+<style>
+  :root {
+    --bg: #0c1015;
+    --panel: rgba(20, 26, 34, 0.86);
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #e8eef5;
+    --muted: #93a3b8;
+    --accent: #38bdf8;
+    --accent-2: #34d399;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: radial-gradient(circle at top right, #162231 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 14px 16px 28px; display: flex; flex-direction: column; gap: 12px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 14px; backdrop-filter: blur(12px);
+  }
+  .brand { font-weight: 700; letter-spacing: -0.01em; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+  .badge {
+    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.65); color: var(--muted); white-space: nowrap;
+  }
+  .badge.live { color: #10b981; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.12); }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+  .grid { display: grid; grid-template-columns: 1fr 310px; gap: 12px; align-items: start; }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px; backdrop-filter: blur(12px);
+  }
+  .viewport-box {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden;
+    background: #070a0e; border: 1px solid rgba(255,255,255,0.08);
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .viewport-box.dragging { cursor: grabbing; }
+  .viewport-box img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    pointer-events: none; user-select: none; -webkit-user-drag: none;
+  }
+  .vp-hint {
+    position: absolute; right: 10px; bottom: 8px; font-size: 11px; color: rgba(232,238,245,0.75);
+    background: rgba(7,10,14,0.58); padding: 3px 8px; border-radius: 6px; pointer-events: none;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+  .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; }
+  button {
+    background: rgba(30, 41, 59, 0.85); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  button:hover { background: rgba(51, 65, 85, 0.95); }
+  button.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #e0f2fe; }
+  button.door-open { background: rgba(52, 211, 153, 0.2); border-color: var(--accent-2); color: #d1fae5; }
+  input[type="range"] { accent-color: var(--accent); width: 150px; }
+  .eyes-wrap { margin-top: 10px; }
+  .eyes-strip {
+    width: 100%; border-radius: 8px; border: 1px solid rgba(255,255,255,0.08);
+    image-rendering: pixelated; display: block; background: #070a0e;
+  }
+  .eyes-labels {
+    display: grid; grid-template-columns: repeat(4, 1fr); text-align: center;
+    font-size: 11px; color: var(--muted); margin-top: 4px;
+  }
+  .agent-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .agent-card {
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+    background: rgba(12, 18, 26, 0.72); font-size: 12px;
+  }
+  .agent-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 4px; }
+  .agent-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; color: var(--muted); font-size: 11px; }
+  .agent-meta b { color: var(--text); font-weight: 500; }
+  .tag { font-size: 10px; padding: 2px 6px; border-radius: 999px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.0</span></div>
+    <div class="pills">
+      <span id="b-engine" class="badge">Isaac Sim 6.3</span>
+      <span id="b-fps" class="badge">0.0 FPS</span>
+      <span id="b-vram" class="badge">VRAM -- MiB</span>
+      <span id="b-weather" class="badge">Clear · 21°C</span>
+      <span id="b-brains" class="badge warn">Brains: Standby</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div id="vp" class="viewport-box" draggable="false">
+        <img id="vp-img" src="/frame.jpg" alt="Live Sanctuary Viewport" draggable="false" />
+        <div class="vp-hint">Drag to orbit · Scroll to zoom · WASD/QE to pan</div>
+      </div>
+
+      <div class="row" id="cam-row">
+        <span class="label">Camera</span>
+        <button data-cam="visitor" class="active">Visitor</button>
+        <button data-cam="cabin">Cabin Hearth</button>
+        <button data-cam="stream">Stream</button>
+        <button data-cam="momo">Momo</button>
+        <button data-cam="pip">Pip</button>
+        <button data-cam="kiki">Kiki</button>
+        <button data-cam="luna">Luna</button>
+        <button data-cam="orbit">Free Cam</button>
+      </div>
+
+      <div class="row" id="env-row">
+        <span class="label">Time</span>
+        <button data-tod="auto" class="active">Auto</button>
+        <button data-tod="day">Day</button>
+        <button data-tod="sunset">Sunset</button>
+        <button data-tod="night">Night</button>
+        <input id="tod-slider" type="range" min="0" max="1" step="0.01" value="0.48" title="Time of Day Phase" />
+      </div>
+
+      <div class="row" id="wx-row">
+        <span class="label">Weather</span>
+        <button data-wx="auto" class="active">Auto</button>
+        <button data-wx="clear">Clear</button>
+        <button data-wx="rain">Rain</button>
+        <button data-wx="snow">Snow</button>
+        <button id="btn-door">Human Door: Closed</button>
+        <button id="btn-pause">Pause</button>
+      </div>
+
+      <div class="eyes-wrap">
+        <div class="label" style="margin-bottom:4px;">Live 4×2 Stereo Retina Strip (Lossless 64×64 Foveated Feed)</div>
+        <img id="eyes-img" class="eyes-strip" src="/eyes.jpg" alt="Stereo Retina Strip" draggable="false" />
+        <div class="eyes-labels">
+          <span>Momo (L | R)</span><span>Pip (L | R)</span><span>Kiki (L | R)</span><span>Luna (L | R)</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Troop Telemetry (4 Embodied Brains)</div>
+      <div id="agent-list" class="agent-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const vp = document.getElementById('vp');
+  const vpImg = document.getElementById('vp-img');
+  const eyesImg = document.getElementById('eyes-img');
+  const todSlider = document.getElementById('tod-slider');
+  const btnDoor = document.getElementById('btn-door');
+  const btnPause = document.getElementById('btn-pause');
+
+  let stateDoorOpen = false;
+  let statePaused = false;
+  let dragging = false;
+  let lastX = 0, lastY = 0;
+  let pendingYaw = 0, pendingPitch = 0, pendingDist = 0;
+  let ctrlFlushTimer = null;
+
+  function sendControl(payload) {
+    return fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }
+
+  function flushOrbit() {
+    ctrlFlushTimer = null;
+    if (Math.abs(pendingYaw) > 1e-4 || Math.abs(pendingPitch) > 1e-4 || Math.abs(pendingDist) > 1e-4) {
+      const payload = {};
+      if (Math.abs(pendingYaw) > 1e-4) payload.orbit_dyaw = pendingYaw;
+      if (Math.abs(pendingPitch) > 1e-4) payload.orbit_dpitch = pendingPitch;
+      if (Math.abs(pendingDist) > 1e-4) payload.orbit_ddist = pendingDist;
+      pendingYaw = 0; pendingPitch = 0; pendingDist = 0;
+      sendControl(payload);
+    }
+  }
+
+  function queueOrbit(dy, dp, dd) {
+    pendingYaw += dy; pendingPitch += dp; pendingDist += dd;
+    if (!ctrlFlushTimer) ctrlFlushTimer = setTimeout(flushOrbit, 45);
+  }
+
+  // Pointer-capture drag-to-orbit (prevents accidental browser pane/image dragging!)
+  vp.addEventListener('dragstart', (e) => e.preventDefault());
+  vp.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    dragging = true;
+    lastX = e.clientX; lastY = e.clientY;
+    vp.classList.add('dragging');
+    try { vp.setPointerCapture(e.pointerId); } catch (_) {}
+    e.preventDefault();
+  });
+  vp.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    queueOrbit(-dx * 0.0065, dy * 0.0055, 0);
+    e.preventDefault();
+  });
+  function endDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    vp.classList.remove('dragging');
+    try { vp.releasePointerCapture(e.pointerId); } catch (_) {}
+  }
+  vp.addEventListener('pointerup', endDrag);
+  vp.addEventListener('pointercancel', endDrag);
+  vp.addEventListener('wheel', (e) => {
+    queueOrbit(0, 0, Math.sign(e.deltaY) * 0.45);
+    e.preventDefault();
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') return;
+    const k = e.key.toLowerCase();
+    const mv = { w: [0, 0.35, 0], s: [0, -0.35, 0], a: [-0.35, 0, 0], d: [0.35, 0, 0], q: [0, 0, -0.25], e: [0, 0, 0.25] }[k];
+    if (mv) { sendControl({ move: mv }); e.preventDefault(); }
+  });
+
+  document.querySelectorAll('#cam-row button[data-cam]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#cam-row button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sendControl({ camera_mode: btn.dataset.cam });
+    });
+  });
+  document.querySelectorAll('#env-row button[data-tod]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#env-row button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sendControl({ time_of_day: btn.dataset.tod });
+    });
+  });
+  todSlider.addEventListener('input', () => {
+    document.querySelectorAll('#env-row button').forEach(b => b.classList.remove('active'));
+    sendControl({ time_phase: parseFloat(todSlider.value) });
+  });
+  document.querySelectorAll('#wx-row button[data-wx]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#wx-row button[data-wx]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sendControl({ weather_mode: btn.dataset.wx });
+    });
+  });
+  btnDoor.addEventListener('click', () => {
+    stateDoorOpen = !stateDoorOpen;
+    sendControl({ human_door_open: stateDoorOpen });
+  });
+  btnPause.addEventListener('click', () => {
+    statePaused = !statePaused;
+    sendControl({ paused: statePaused });
+  });
+
+  // Smooth non-overlapping double-buffered frame loop
+  function pumpFrame(imgEl, url, delayMs) {
+    const loader = new Image();
+    loader.onload = () => {
+      imgEl.src = loader.src;
+      setTimeout(() => pumpFrame(imgEl, url, delayMs), delayMs);
+    };
+    loader.onerror = () => setTimeout(() => pumpFrame(imgEl, url, 250), 250);
+    loader.src = url + '?t=' + Date.now();
+  }
+  pumpFrame(vpImg, '/frame.jpg', 55);
+  pumpFrame(eyesImg, '/eyes.jpg', 120);
+
+  async function pollState() {
+    try {
+      const res = await fetch('/api/state', { cache: 'no-store' });
+      const s = await res.json();
+      document.getElementById('b-engine').textContent = s.engine || 'Isaac Sim 6.3';
+      document.getElementById('b-fps').textContent = (s.fps ?? 0).toFixed(1) + ' FPS';
+      document.getElementById('b-vram').textContent = 'VRAM ' + Math.round(s.vram_used_mb || 0) + ' MiB';
+      const wx = s.weather || {};
+      document.getElementById('b-weather').textContent =
+        (wx.weather || 'clear').toUpperCase() + ' · ' + (wx.outdoor_temp_c ?? 21) + '°C';
+      const bb = document.getElementById('b-brains');
+      bb.textContent = s.brains_connected ? '4 Brains Live' : 'Brains: Standby';
+      bb.className = s.brains_connected ? 'badge live' : 'badge warn';
+
+      if (s.controls) {
+        stateDoorOpen = !!s.controls.human_door_open;
+        btnDoor.textContent = stateDoorOpen ? 'Human Door: Open' : 'Human Door: Closed';
+        btnDoor.className = stateDoorOpen ? 'door-open' : '';
+        statePaused = !!s.controls.paused;
+        btnPause.textContent = statePaused ? 'Resume' : 'Pause';
+        btnPause.className = statePaused ? 'active' : '';
+        if (s.controls.time_of_day !== 'manual' && wx.phase !== undefined) {
+          todSlider.value = wx.phase;
+        }
+      }
+
+      const al = document.getElementById('agent-list');
+      al.innerHTML = (s.agents || []).map(a => `
+        <div class="agent-card">
+          <div class="agent-head"><span>${a.name}</span><span class="tag">${a.action}</span></div>
+          <div class="agent-meta">
+            <span>Temp: <b>${a.ambient_temp_c}°C</b></span>
+            <span>Shelter: <b>${a.under_roof ? 'Inside' : 'Outside'}</b></span>
+            <span>Wetness: <b>${Math.round((a.coat_wetness || 0) * 100)}%</b></span>
+            <span>Fruits: <b>${a.fruits_eaten}</b></span>
+            <span>Drinks: <b>${a.drinks}</b></span>
+            <span>Dist: <b>${a.distance_m} m</b></span>
+          </div>
+        </div>
+      `).join('');
+    } catch (_) {}
+    setTimeout(pollState, 350);
+  }
+  pollState();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class _PortalHTTPHandler(BaseHTTPRequestHandler):
+    bridge: PortalBridge
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/" or path == "/index.html":
+            self._send_bytes(_INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/frame.jpg":
+            self._send_bytes(self.bridge.get_frame_jpg(), "image/jpeg")
+        elif path == "/eyes.jpg":
+            self._send_bytes(self.bridge.get_eyes_jpg(), "image/jpeg")
+        elif path == "/api/state":
+            raw = json.dumps(self.bridge.get_state()).encode("utf-8")
+            self._send_bytes(raw, "application/json")
+        else:
+            self._send_bytes(b"not found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path != "/api/control":
+            self._send_bytes(b"not found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 16_384))
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(payload, dict):
+                raise ValueError("expected JSON object")
+            updated = self.bridge.apply_control(payload)
+            self._send_bytes(json.dumps({"ok": True, "controls": updated}).encode("utf-8"), "application/json")
+        except Exception as exc:
+            err = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+            self._send_bytes(err, "application/json", HTTPStatus.BAD_REQUEST)
+
+
+class SanctuaryPortalHTTPServer:
+    """Threaded stdlib HTTP server exposing the live Isaac Sim 6.3 Sanctuary UI."""
+
+    def __init__(self, bridge: PortalBridge, *, host: str = "0.0.0.0", port: int = 8767) -> None:
+        self.bridge = bridge
+
+        class _BoundHandler(_PortalHTTPHandler):
+            pass
+
+        _BoundHandler.bridge = bridge
+        self._httpd = ThreadingHTTPServer((host, port), _BoundHandler)
+        self._httpd.daemon_threads = True
+        self.host = str(host)
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2.0)

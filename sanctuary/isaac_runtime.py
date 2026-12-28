@@ -112,6 +112,8 @@ class _EnvironmentRig:
         self.water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
         self.snow_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
         self.rain_prim = stage.GetPrimAtPath("/World/Sky/RainCurves")
+        self.eave_drips_prim = stage.GetPrimAtPath("/World/Sky/EaveDrips")
+        self.human_door_hinge = stage.GetPrimAtPath("/World/Cabin/HumanDoorHinge")
 
         self.daylight_fills = [
             (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 5400.0, "south"),
@@ -124,6 +126,91 @@ class _EnvironmentRig:
         self._moon_ops = UsdGeom.Xformable(self.moon_prim).GetOrderedXformOps() if self.moon_prim.IsValid() else []
         self._dome_ops = UsdGeom.Xformable(self.dome_prim).GetOrderedXformOps() if self.dome_prim.IsValid() else []
         self._orb_ops = UsdGeom.Xformable(self.moon_orb).GetOrderedXformOps() if self.moon_orb.IsValid() else []
+
+        # Living hearth flames & rising sparks
+        self.fire_cards = []
+        for fi in range(6):
+            fp = stage.GetPrimAtPath(f"/World/Cabin/Hearth/FireCard_{fi}")
+            if fp.IsValid():
+                ops = UsdGeom.Xformable(fp).GetOrderedXformOps()
+                rot_op = ops[1] if len(ops) >= 2 else None
+                sc_op = ops[2] if len(ops) >= 3 else None
+                base_yaw = float(rot_op.Get()) if (rot_op and rot_op.Get() is not None) else 0.0
+                self.fire_cards.append((rot_op, sc_op, base_yaw))
+
+        self.embers = []
+        for ei in range(10):
+            ep = stage.GetPrimAtPath(f"/World/Cabin/Hearth/Ember_{ei}")
+            if ep.IsValid():
+                ops = UsdGeom.Xformable(ep).GetOrderedXformOps()
+                if ops:
+                    bp = ops[0].Get()
+                    self.embers.append((ops[0], (float(bp[0]), float(bp[1]), float(bp[2]))))
+
+        # Delicate rising chimney smoke puffs
+        self.smoke_puffs = []
+        for pi in range(6):
+            sp = stage.GetPrimAtPath(f"/World/Cabin/Hearth/ChimneySmoke/Puff_{pi}")
+            if sp.IsValid():
+                ops = UsdGeom.Xformable(sp).GetOrderedXformOps()
+                if len(ops) >= 2:
+                    self.smoke_puffs.append((ops[0], ops[1]))
+
+        # Micro-fauna handles
+        self.butterflies = []
+        for bi in range(5):
+            bp = stage.GetPrimAtPath(f"/World/Fauna/Butterfly_{bi}")
+            if bp.IsValid():
+                ops = UsdGeom.Xformable(bp).GetOrderedXformOps()
+                lp = stage.GetPrimAtPath(f"/World/Fauna/Butterfly_{bi}/Wing_L")
+                rp = stage.GetPrimAtPath(f"/World/Fauna/Butterfly_{bi}/Wing_R")
+                l_rot = UsdGeom.Xformable(lp).GetOrderedXformOps()[0] if lp.IsValid() else None
+                r_rot = UsdGeom.Xformable(rp).GetOrderedXformOps()[0] if rp.IsValid() else None
+                if len(ops) >= 2:
+                    bpos = ops[0].Get()
+                    self.butterflies.append((bp, ops[0], ops[1], l_rot, r_rot, (float(bpos[0]), float(bpos[1]), float(bpos[2]))))
+
+        self.dragonflies = []
+        for di in range(2):
+            dp = stage.GetPrimAtPath(f"/World/Fauna/Dragonfly_{di}")
+            if dp.IsValid():
+                ops = UsdGeom.Xformable(dp).GetOrderedXformOps()
+                if len(ops) >= 2:
+                    dpos = ops[0].Get()
+                    self.dragonflies.append((dp, ops[0], ops[1], float(dpos[1])))
+
+        self.beetles = []
+        for bi in range(6):
+            btp = stage.GetPrimAtPath(f"/World/Fauna/BarkBeetle_{bi}")
+            if btp.IsValid():
+                ops = UsdGeom.Xformable(btp).GetOrderedXformOps()
+                if ops:
+                    bpos = ops[0].Get()
+                    self.beetles.append((btp, ops[0], (float(bpos[0]), float(bpos[1]), float(bpos[2]))))
+
+        self.fireflies_prim = stage.GetPrimAtPath("/World/Fauna/Fireflies")
+        self._firefly_base = [
+            (
+                1.6 + 2.8 * math.cos(k * 2.399),
+                0.2 + 3.2 * math.sin(k * 1.713),
+                0.55 + 1.35 * ((k * 37) % 13) / 12.0,
+            )
+            for k in range(24)
+        ]
+
+        # Phased canopy wind-sway (cache RotateX ops on boughs & crowns)
+        self.canopy_sway = []
+        for prim in stage.Traverse():
+            pstr = str(prim.GetPath())
+            if not pstr.startswith("/World/Trees/"):
+                continue
+            pname = prim.GetName()
+            if pname.startswith("CanopyBough_") or pname.startswith("CanopyCrown_"):
+                for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
+                    if op.GetOpType() == UsdGeom.XformOp.TypeRotateX:
+                        base_rx = float(op.Get()) if op.Get() is not None else 0.0
+                        self.canopy_sway.append((op, base_rx))
+                        break
 
         # Pre-cache wettable materials (supports BOTH textured UsdUVTexture.scale & untextured fallback!)
         self.wet_entries = []
@@ -274,41 +361,202 @@ class _EnvironmentRig:
                     rl.GetIntensityAttr().Set(180.0)
                     rl.GetColorAttr().Set(Gf.Vec3f(0.48, 0.68, 1.0))
 
-        # Stream normal scroll
+        # Dual-phase stream ripple normal scroll
         if self.water_xform_prim.IsValid():
             tx = UsdShade.Shader(self.water_xform_prim).GetInput("translation")
             if tx:
-                tx.Set(Gf.Vec2f(0.02 * math.sin(tick * 0.15), -0.035 * tick))
+                tx.Set(Gf.Vec2f(0.03 * math.sin(tick * 0.18), -0.042 * tick))
 
-        # REAL Lagarde porous wetness modulation (works on BOTH textured & untextured materials!)
-        w_clamped = max(0.0, min(1.0, float(outdoor_wetness)))
-        alb_m, rgh_m = lagarde_wetness_factors(w_clamped)
-        cc_val = 0.78 * (w_clamped ** 1.3)
-        cc_rgh = 0.04 + 0.12 * (1.0 - w_clamped)
-        for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
-            if alb_sh is not None:
-                sc_in = alb_sh.GetInput("scale")
-                if sc_in:
-                    sc_in.Set(Gf.Vec4f(base_a[0] * alb_m, base_a[1] * alb_m, base_a[2] * alb_m, 1.0))
+        # Living hearth flames & rising embers
+        for fi, (rot_op, sc_op, base_yaw) in enumerate(self.fire_cards):
+            t_f = tick * 0.24 + fi * 1.17
+            if sc_op is not None:
+                sx = 1.0 + 0.07 * math.sin(t_f * 1.3)
+                sz = 1.0 + 0.16 * math.sin(t_f * 1.7 + 0.5) - 0.04 * math.cos(t_f * 2.9)
+                sc_op.Set(Gf.Vec3f(1.0, max(0.90, min(1.12, sx)), max(0.84, min(1.20, sz))))
+            if rot_op is not None:
+                rot_op.Set(float(base_yaw + 4.5 * math.sin(t_f * 0.9)))
+
+        for ei, (t_op, (ex, ey, ez)) in enumerate(self.embers):
+            cycle = ((ez - 0.46) + tick * (0.012 + (ei % 3) * 0.004)) % 0.44
+            z_now = 0.46 + cycle
+            swirl = 0.025 * math.sin(tick * 0.18 + ei * 1.7)
+            t_op.Set(Gf.Vec3d(ex + swirl, ey + 0.022 * math.cos(tick * 0.15 + ei * 1.3), z_now))
+
+        # Subtle rising chimney smoke wisps downwind (+x, +y)
+        wind_drift = 0.16 + 0.14 * float(weather.wind_speed)
+        for pi, (t_op, s_op) in enumerate(self.smoke_puffs):
+            u = ((pi / 6.0) + tick * 0.012) % 1.0
+            z_sm = 4.70 + u * 1.50
+            x_sm = -5.12 + u * wind_drift * 1.8 + 0.04 * math.sin(tick * 0.09 + pi)
+            y_sm = u * wind_drift * 0.9 + 0.04 * math.cos(tick * 0.08 + pi * 1.3)
+            sc_sm = 0.80 + u * 1.05
+            t_op.Set(Gf.Vec3d(x_sm, y_sm, z_sm))
+            s_op.Set(Gf.Vec3f(sc_sm, sc_sm, sc_sm * 0.85))
+
+        # Phased canopy wind-sway
+        sway_amp = 1.2 + 2.6 * float(weather.wind_speed)
+        for idx_c, (rx_op, base_rx) in enumerate(self.canopy_sway):
+            rx_op.Set(float(base_rx + sway_amp * math.sin(tick * 0.11 + idx_c * 0.85)))
+
+        # Micro-fauna: day butterflies/dragonflies/beetles vs. dusk/night fireflies
+        from sanctuary.scene_builder import _stream_x
+        is_day_fauna = (weather.sun_elev > 0.05) and (weather.weather != "snow")
+        for bi, (bp, t_op, r_op, l_rot, r_rot, (hx, hy, hz)) in enumerate(self.butterflies):
+            if is_day_fauna:
+                tt = tick * 0.065 + bi * 1.35
+                bx = hx + 0.52 * math.sin(tt)
+                by = hy + 0.44 * math.sin(2.0 * tt) * 0.5
+                bz = hz + 0.16 * math.sin(tt * 2.4 + bi)
+                vx = 0.52 * math.cos(tt)
+                vy = 0.44 * math.cos(2.0 * tt)
+                t_op.Set(Gf.Vec3d(bx, by, bz))
+                r_op.Set(float(math.degrees(math.atan2(vy, vx)) - 90.0))
+                flap = 46.0 * math.sin(tick * 1.15 + bi * 0.9)
+                if l_rot is not None:
+                    l_rot.Set(float(-flap))
+                if r_rot is not None:
+                    r_rot.Set(float(flap))
+                UsdGeom.Imageable(bp).MakeVisible()
             else:
-                d_in = pbr_sh.GetInput("diffuseColor")
-                if d_in and not d_in.HasConnectedSource():
-                    d_in.Set(Gf.Vec3f(0.20 * alb_m, 0.24 * alb_m, 0.14 * alb_m))
-            if rgh_sh is not None:
-                rs_in = rgh_sh.GetInput("scale")
-                if rs_in:
-                    r_eff = max(0.22, base_r * (1.0 - 0.68 * w_clamped))
-                    rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+                UsdGeom.Imageable(bp).MakeInvisible()
+
+        for di, (dp, t_op, r_op, base_y) in enumerate(self.dragonflies):
+            if is_day_fauna:
+                tt = tick * 0.09 + di * 2.2
+                dy = base_y + 0.85 * math.sin(tt)
+                dx = _stream_x(dy) + 0.24 * math.sin(tt * 2.1)
+                dz = 0.42 + di * 0.12 + 0.08 * math.cos(tt * 3.0)
+                t_op.Set(Gf.Vec3d(dx, dy, dz))
+                r_op.Set(float(180.0 if math.cos(tt) < 0 else 0.0))
+                UsdGeom.Imageable(dp).MakeVisible()
             else:
-                r_in = pbr_sh.GetInput("roughness")
-                if r_in and not r_in.HasConnectedSource():
-                    r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
-            cc_in = pbr_sh.GetInput("clearcoat")
-            if cc_in:
-                cc_in.Set(float(cc_val))
-            ccr_in = pbr_sh.GetInput("clearcoatRoughness")
-            if ccr_in:
-                ccr_in.Set(float(cc_rgh))
+                UsdGeom.Imageable(dp).MakeInvisible()
+
+        for bi, (btp, t_op, (bx, by, bz)) in enumerate(self.beetles):
+            if is_day_fauna:
+                crawl = 0.025 * math.sin(tick * 0.04 + bi * 1.1)
+                t_op.Set(Gf.Vec3d(bx, by, bz + crawl))
+                UsdGeom.Imageable(btp).MakeVisible()
+            else:
+                UsdGeom.Imageable(btp).MakeInvisible()
+
+        if self.fireflies_prim.IsValid():
+            is_fireflies = (weather.sun_elev < 0.08) and (weather.weather != "snow")
+            if is_fireflies:
+                ff_now = [
+                    Gf.Vec3f(
+                        fx + 0.28 * math.sin(tick * 0.07 + k * 0.9),
+                        fy + 0.28 * math.cos(tick * 0.06 + k * 1.1),
+                        fz + 0.14 * math.sin(tick * 0.11 + k * 1.7),
+                    )
+                    for k, (fx, fy, fz) in enumerate(self._firefly_base)
+                ]
+                UsdGeom.Points(self.fireflies_prim).GetPointsAttr().Set(ff_now)
+                UsdGeom.Imageable(self.fireflies_prim).MakeVisible()
+            else:
+                UsdGeom.Imageable(self.fireflies_prim).MakeInvisible()
+
+        # Snow-cover frost tint vs. REAL Lagarde porous rain wetness
+        if weather.weather == "snow" and weather.precip_intensity > 0.01:
+            frost = min(1.0, float(weather.precip_intensity) * 0.85)
+            for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
+                if alb_sh is not None:
+                    sc_in = alb_sh.GetInput("scale")
+                    if sc_in:
+                        fa = 1.0 + 0.12 * frost
+                        fb = 1.0 + 0.15 * frost
+                        fc = 1.0 + 0.22 * frost
+                        sc_in.Set(Gf.Vec4f(
+                            min(1.45, base_a[0] * fa),
+                            min(1.45, base_a[1] * fb),
+                            min(1.45, base_a[2] * fc),
+                            1.0,
+                        ))
+                if rgh_sh is not None:
+                    rs_in = rgh_sh.GetInput("scale")
+                    if rs_in:
+                        r_eff = max(base_r, 0.88)
+                        rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+                cc_in = pbr_sh.GetInput("clearcoat")
+                if cc_in:
+                    cc_in.Set(0.0)
+        else:
+            w_clamped = max(0.0, min(1.0, float(outdoor_wetness)))
+            alb_m, rgh_m = lagarde_wetness_factors(w_clamped)
+            cc_val = 0.78 * (w_clamped ** 1.3)
+            cc_rgh = 0.04 + 0.12 * (1.0 - w_clamped)
+            for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
+                if alb_sh is not None:
+                    sc_in = alb_sh.GetInput("scale")
+                    if sc_in:
+                        sc_in.Set(Gf.Vec4f(base_a[0] * alb_m, base_a[1] * alb_m, base_a[2] * alb_m, 1.0))
+                else:
+                    d_in = pbr_sh.GetInput("diffuseColor")
+                    if d_in and not d_in.HasConnectedSource():
+                        d_in.Set(Gf.Vec3f(0.20 * alb_m, 0.24 * alb_m, 0.14 * alb_m))
+                if rgh_sh is not None:
+                    rs_in = rgh_sh.GetInput("scale")
+                    if rs_in:
+                        r_eff = max(0.22, base_r * (1.0 - 0.68 * w_clamped))
+                        rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+                else:
+                    r_in = pbr_sh.GetInput("roughness")
+                    if r_in and not r_in.HasConnectedSource():
+                        r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
+                cc_in = pbr_sh.GetInput("clearcoat")
+                if cc_in:
+                    cc_in.Set(float(cc_val))
+                ccr_in = pbr_sh.GetInput("clearcoatRoughness")
+                if ccr_in:
+                    ccr_in.Set(float(cc_rgh))
+
+        # Eave rain drips & downspout stream into Bucket_0 (UsdGeom.Mesh thin quads!)
+        if self.eave_drips_prim.IsValid():
+            if weather.weather == "rain" and weather.precip_intensity > 0.05:
+                d_verts = []
+                d_counts = []
+                d_indices = []
+                hw = 0.0024
+                idx_d = 0
+                for eave_x in (-1.02, -5.96):
+                    for k in range(22):
+                        y_d = -2.80 + 5.60 * (k / 21.0)
+                        phase_d = ((k * 0.37) + tick * 0.19) % 1.0
+                        z_top = 2.40 - phase_d * 2.15
+                        z_bot = max(0.05, z_top - 0.18)
+                        base_i = idx_d * 4
+                        d_verts.extend([
+                            Gf.Vec3f(eave_x - hw, y_d, z_bot),
+                            Gf.Vec3f(eave_x + hw, y_d, z_bot),
+                            Gf.Vec3f(eave_x + hw, y_d, z_top),
+                            Gf.Vec3f(eave_x - hw, y_d, z_top),
+                        ])
+                        d_counts.append(4)
+                        d_indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
+                        idx_d += 1
+                # Thin steady trickle from Downspout directly into Bucket_0
+                for k in range(4):
+                    phase_d = ((k * 0.25) + tick * 0.28) % 1.0
+                    z_top = 0.40 - phase_d * 0.20
+                    z_bot = max(0.14, z_top - 0.12)
+                    base_i = idx_d * 4
+                    d_verts.extend([
+                        Gf.Vec3f(-0.85 - 0.004, -1.88, z_bot),
+                        Gf.Vec3f(-0.85 + 0.004, -1.88, z_bot),
+                        Gf.Vec3f(-0.85 + 0.004, -1.88, z_top),
+                        Gf.Vec3f(-0.85 - 0.004, -1.88, z_top),
+                    ])
+                    d_counts.append(4)
+                    d_indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
+                    idx_d += 1
+                dm = UsdGeom.Mesh(self.eave_drips_prim)
+                dm.GetPointsAttr().Set(d_verts)
+                dm.GetFaceVertexCountsAttr().Set(d_counts)
+                dm.GetFaceVertexIndicesAttr().Set(d_indices)
+                UsdGeom.Imageable(self.eave_drips_prim).MakeVisible()
+            else:
+                UsdGeom.Imageable(self.eave_drips_prim).MakeInvisible()
 
         # Precipitation: BasisCurves velocity-aligned rain streaks vs. low-emissive fluttering snow
         if weather.weather == "rain" and weather.precip_intensity > 0.01:
@@ -358,6 +606,14 @@ class _EnvironmentRig:
                 UsdGeom.Imageable(self.snow_prim).MakeInvisible()
             if self.rain_prim.IsValid():
                 UsdGeom.Imageable(self.rain_prim).MakeInvisible()
+
+
+    def set_human_door(self, open_frac: float) -> None:
+        if not self.human_door_hinge.IsValid():
+            return
+        attr = self.human_door_hinge.GetAttribute("drive:angular:physics:targetPosition")
+        if attr:
+            attr.Set(float(max(0.0, min(1.0, open_frac)) * 72.0))
 
 
 def run_s3(
@@ -421,6 +677,10 @@ def run_s3(
     cabin_rp = rep.create.render_product("/World/Cameras/CabinHearthCam", (960, 540))
     cabin_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     cabin_annot.attach([cabin_rp])
+
+    stream_rp = rep.create.render_product("/World/Cameras/StreamShowcaseCam", (960, 540))
+    stream_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    stream_annot.attach([stream_rp])
 
     def read_rgb(annot) -> np.ndarray:
         arr = annot.get_data()
@@ -509,6 +769,13 @@ def run_s3(
                     "shape": list(cabin_day.shape),
                     "mean": round(float(cabin_day.mean()), 2),
                     "std": round(float(cabin_day.std()), 2),
+                }
+                stream_img = read_rgb(stream_annot)
+                Image.fromarray(stream_img).save(snapshot_dir / "sanctuary_stream.png")
+                summary["renders"]["sanctuary_stream.png"] = {
+                    "shape": list(stream_img.shape),
+                    "mean": round(float(stream_img.mean()), 2),
+                    "std": round(float(stream_img.std()), 2),
                 }
             if fname == "sanctuary_night_hearth.png":
                 cabin_img = read_rgb(cabin_annot)
@@ -876,3 +1143,424 @@ def run_s4_tcp_server(
         print(f"[s4-server] DONE: {json.dumps(stats)}", flush=True)
         app.close()
         return stats
+
+
+def _encode_jpeg_bytes(arr: np.ndarray, quality: int = 82) -> bytes:
+    import io
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _stitch_eyes_strip(eyes: np.ndarray) -> np.ndarray:
+    """Upscale 4x(L|R) 64x64 stereo eyes into a crisp 512x128 horizontal retina strip."""
+    # Shape: (4, 2, 64, 64, 3) -> (64, 512, 3) -> nearest upscale 2x -> (128, 1024, 3)
+    tiles = []
+    for i in range(4):
+        tiles.append(eyes[i, 0])
+        tiles.append(eyes[i, 1])
+    strip = np.concatenate(tiles, axis=1)
+    return np.repeat(np.repeat(strip, 2, axis=0), 2, axis=1)
+
+
+def run_s5_portal(
+    usdc_path: Path,
+    *,
+    http_host: str = "0.0.0.0",
+    http_port: int = 8767,
+    tcp_host: str = "0.0.0.0",
+    tcp_port: int = 9876,
+    ready_file: Path | None = None,
+) -> None:
+    """Live interactive NVIDIA Isaac Sim 6.3 browser portal + concurrent TCP brain server."""
+    from isaacsim import SimulationApp  # type: ignore[import-not-found]
+
+    app = SimulationApp(
+        {
+            "headless": True,
+            "renderer": "RayTracedLighting",
+            "anti_aliasing": 1,
+            "multi_gpu": False,
+        }
+    )
+
+    import carb.settings  # type: ignore[import-not-found]
+    import omni.replicator.core as rep  # type: ignore[import-not-found]
+    import omni.timeline  # type: ignore[import-not-found]
+    import omni.usd  # type: ignore[import-not-found]
+    from pxr import Gf, UsdGeom  # type: ignore[import-not-found]
+
+    from sanctuary.env_sensors import SanctuaryEnvSensors, circadian_weather_state
+    from sanctuary.portal_server import PortalBridge, SanctuaryPortalHTTPServer
+    from sanctuary.primate_motor import PrimateMotorController, neuromod_to_expression
+    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+
+    settings = carb.settings.get_settings()
+    _configure_rtx_settings(settings)
+
+    t_boot = time.perf_counter()
+    usd_ctx = omni.usd.get_context()
+    usd_ctx.open_stage(str(usdc_path))
+    for _ in range(10):
+        app.update()
+    stage = usd_ctx.get_stage()
+
+    sensors = SanctuaryEnvSensors(usdc_path)
+    env_rig = _EnvironmentRig(stage, sensors, settings)
+    driver = UsdSkelTroopDriver(stage)
+    controllers = {
+        name: PrimateMotorController(phase_offset=0.25 * idx)
+        for idx, name in enumerate(TROOP_NAMES)
+    }
+
+    # Strictly 2 RenderProducts for lean VRAM & crisp live FPS!
+    eye_cam_paths = [
+        f"/World/Troop/{name}/eye_{side}_cam"
+        for name in TROOP_NAMES
+        for side in ("L", "R")
+    ]
+    eyes_rp = rep.create.render_product_tiled(
+        cameras=eye_cam_paths,
+        tile_resolution=(EYE_RES, EYE_RES),
+    )
+    eyes_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    eyes_annot.attach([eyes_rp])
+
+    p_cam = UsdGeom.Camera.Define(stage, "/World/Cameras/PortalCam")
+    p_cam.CreateFocalLengthAttr(22.0)
+    p_cam.CreateHorizontalApertureAttr(36.0)
+    p_cam.CreateVerticalApertureAttr(20.25)
+    p_cam.CreateClippingRangeAttr(Gf.Vec2f(0.08, 140.0))
+    p_xf = UsdGeom.Xformable(p_cam.GetPrim())
+    p_t = p_xf.AddTranslateOp()
+    p_o = p_xf.AddOrientOp()
+
+    portal_rp = rep.create.render_product("/World/Cameras/PortalCam", (1024, 576))
+    portal_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    portal_annot.attach([portal_rp])
+
+    def read_rgb(annot) -> np.ndarray:
+        arr = annot.get_data()
+        if arr is None or arr.size == 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+        arr = np.asarray(arr, dtype=np.uint8)
+        return arr[:, :, :3].copy() if arr.ndim == 3 and arr.shape[2] >= 3 else arr
+
+    def read_tiled_eyes() -> np.ndarray:
+        mega = read_rgb(eyes_annot)
+        h, w = mega.shape[:2]
+        eyes = np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
+        cols = max(1, w // EYE_RES)
+        for idx in range(8):
+            sr, sc = idx // cols, idx % cols
+            if (sr + 1) * EYE_RES <= h and (sc + 1) * EYE_RES <= w:
+                eyes[idx // 2, idx % 2] = mega[sr * EYE_RES : (sr + 1) * EYE_RES, sc * EYE_RES : (sc + 1) * EYE_RES]
+        return eyes
+
+    def _aim_portal_cam(cam_p: Gf.Vec3d, tgt: Gf.Vec3d) -> None:
+        fwd = (tgt - cam_p).GetNormalized()
+        right = (fwd ^ Gf.Vec3d(0, 0, 1)).GetNormalized()
+        up = (right ^ fwd).GetNormalized()
+        mat = Gf.Matrix4d(
+            right[0], right[1], right[2], 0.0,
+            up[0], up[1], up[2], 0.0,
+            -fwd[0], -fwd[1], -fwd[2], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        q = mat.ExtractRotationQuat()
+        p_t.Set(cam_p)
+        p_o.Set(Gf.Quatf(float(q.GetReal()), *(float(c) for c in q.GetImaginary())))
+
+    def _update_portal_cam(controls: dict, move_delta: tuple[float, float, float]) -> None:
+        mode = str(controls.get("camera_mode", "visitor"))
+        yaw = float(controls.get("orbit_yaw", -0.65))
+        pitch = max(0.08, min(1.38, float(controls.get("orbit_pitch", 0.34))))
+        dist = max(0.85, min(18.0, float(controls.get("orbit_dist", 5.4))))
+        tx, ty, tz = [float(c) for c in controls.get("target_xyz", [-0.95, 0.35, 0.80])]
+
+        if mode in ("visitor", "orbit"):
+            if mode == "visitor" and all(abs(m) < 1e-6 for m in move_delta) and controls.get("orbit_dirty", False) is False:
+                _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
+                return
+            mx, my, mz = move_delta
+            if abs(mx) > 1e-6 or abs(my) > 1e-6 or abs(mz) > 1e-6:
+                fwd_x, fwd_y = -math.cos(yaw), -math.sin(yaw)
+                rt_x, rt_y = -math.sin(yaw), math.cos(yaw)
+                tx += fwd_x * my + rt_x * mx
+                ty += fwd_y * my + rt_y * mx
+                tz = max(0.15, min(6.0, tz + mz))
+                bridge.set_target((tx, ty, tz))
+            cx = tx + dist * math.cos(pitch) * math.cos(yaw)
+            cy = ty + dist * math.cos(pitch) * math.sin(yaw)
+            cz = max(0.25, tz + dist * math.sin(pitch))
+            _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(tx, ty, tz))
+        elif mode == "cabin":
+            _aim_portal_cam(Gf.Vec3d(-1.95, 1.55, 1.35), Gf.Vec3d(-4.75, -0.05, 0.45))
+        elif mode == "stream":
+            _aim_portal_cam(Gf.Vec3d(5.45, -2.10, 1.42), Gf.Vec3d(3.65, 0.85, -0.05))
+        elif mode in driver.agents:
+            ag = driver.agents[mode]
+            fd = max(0.75, min(4.0, dist * 0.28))
+            cx = ag.x + fd * math.cos(pitch) * math.cos(yaw)
+            cy = ag.y + fd * math.cos(pitch) * math.sin(yaw)
+            cz = max(0.25, ag.z + 0.26 + fd * math.sin(pitch))
+            _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(ag.x, ag.y, ag.z + 0.22))
+        else:
+            _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
+
+    timeline = omni.timeline.get_timeline_interface()
+    timeline.play()
+    for _ in range(12):
+        app.update()
+    boot_s = round(time.perf_counter() - t_boot, 2)
+
+    try:
+        isaac_ver = importlib.metadata.version("isaacsim")
+    except Exception:
+        isaac_ver = "unknown"
+
+    bridge = PortalBridge()
+    http_server = SanctuaryPortalHTTPServer(bridge, host=http_host, port=http_port)
+
+    req_q: queue.Queue = queue.Queue()
+
+    def _enqueue(pkt: SanctuaryMotorPacket) -> SanctuaryObservation:
+        res_q: queue.Queue = queue.Queue(maxsize=1)
+        req_q.put((pkt, res_q))
+        return res_q.get(timeout=30.0)
+
+    tcp_server = TcpSanctuaryServer(_enqueue, host=tcp_host, port=tcp_port)
+
+    if ready_file is not None:
+        ready_file.parent.mkdir(parents=True, exist_ok=True)
+        ready_file.write_text(
+            json.dumps(
+                {
+                    "http_host": http_host,
+                    "http_port": http_server.port,
+                    "tcp_host": tcp_host,
+                    "tcp_port": tcp_server.port,
+                    "boot_seconds": boot_s,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    print(
+        f"[s5-portal] READY HTTP={http_host}:{http_server.port} TCP={tcp_host}:{tcp_server.port} (boot={boot_s}s)",
+        flush=True,
+    )
+
+    coat_wet = np.zeros(4, dtype=np.float32)
+    body_temp = np.full(4, 38.0, dtype=np.float32)
+    outdoor_wet = 0.0
+    dt = 0.06
+    tick = 0
+    phase = 0.45
+    last_brain_ts = 0.0
+    last_fps_ts = time.perf_counter()
+    fps_count = 0
+    fps_ema = 0.0
+    vram_mb = _gpu_vram_used_mb()
+    last_env = sensors.step(
+        driver.positions_array(),
+        driver.down_speeds_array(),
+        coat_wet,
+        body_temp,
+        circadian_weather_state(phase, weather_override="clear"),
+        dt=0.05,
+    )
+    last_actions = {n: "IDLE" for n in TROOP_NAMES}
+
+    try:
+        while True:
+            t_loop = time.perf_counter()
+            controls = bridge.get_controls()
+            move_delta = bridge.consume_move_delta()
+            paused = bool(controls.get("paused", False))
+
+            # Time of day & weather overrides from browser UI
+            tod_mode = str(controls.get("time_of_day", "auto"))
+            if tod_mode == "day":
+                phase = 0.48
+            elif tod_mode == "sunset":
+                phase = 0.72
+            elif tod_mode == "night":
+                phase = 0.03
+            elif tod_mode == "manual":
+                phase = float(controls.get("time_phase", phase)) % 1.0
+            elif not paused:
+                phase = (phase + 0.00028) % 1.0
+
+            w_mode = str(controls.get("weather_mode", "auto"))
+            w_override = None if w_mode == "auto" else w_mode
+            p_override = 0.85 if w_mode in ("rain", "snow") else (0.0 if w_mode == "clear" else None)
+            w = circadian_weather_state(phase, weather_override=w_override, precip_override=p_override)
+
+            if not paused:
+                if w.weather == "rain":
+                    outdoor_wet = min(1.0, outdoor_wet + 0.03)
+                else:
+                    outdoor_wet = max(0.0, outdoor_wet - 0.015)
+
+            env_rig.set_human_door(1.0 if controls.get("human_door_open", False) else 0.0)
+            env_rig.apply(w, outdoor_wet, tick=tick, step_precip=not paused)
+            _update_portal_cam(controls, move_delta)
+
+            # Non-blocking brain TCP request servicing
+            pkt = None
+            res_q = None
+            try:
+                pkt, res_q = req_q.get_nowait()
+                last_brain_ts = time.perf_counter()
+            except queue.Empty:
+                pass
+
+            if pkt is not None and not paused:
+                cmds = list(pkt.commands)
+                for idx, name in enumerate(TROOP_NAMES):
+                    cmd = cmds[idx] if idx < len(cmds) else {}
+                    fwd = float(cmd.get("fwd", 0.0))
+                    strafe = float(cmd.get("strafe", 0.0))
+                    b_dyaw = float(cmd.get("body_dyaw", 0.0))
+                    h_dyaw = float(cmd.get("head_dyaw", 0.0))
+                    h_pitch = float(cmd.get("head_pitch", 0.0))
+                    z_fix = float(cmd.get("z_fix", 1.2))
+                    ne = float(cmd.get("ne", 0.25))
+                    da = float(cmd.get("da", 0.0))
+                    sero = float(cmd.get("serotonin", 0.3))
+                    pain = float(cmd.get("pain", 0.0))
+                    hunger = float(cmd.get("hunger", 0.3))
+                    ag_prev = driver.agents[name]
+
+                    deltas = controllers[name].step(
+                        fwd_speed=fwd,
+                        strafe_speed=strafe,
+                        body_dyaw=b_dyaw,
+                        head_dyaw=h_dyaw,
+                        head_pitch=h_pitch,
+                        z_fix_m=z_fix,
+                        arousal_ne=ne,
+                        eating=(ag_prev.eating_timer > 0.0),
+                        dt=dt,
+                    )
+                    driver.step_agent(
+                        name,
+                        fwd=fwd,
+                        strafe=strafe,
+                        body_dyaw=b_dyaw,
+                        head_yaw=controllers[name].state.head_yaw,
+                        head_pitch=controllers[name].state.head_pitch,
+                        vergence_rad=controllers[name].state.vergence_rad,
+                        joint_deltas=deltas,
+                        dt=dt,
+                    )
+                    expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
+                    apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
+                    last_actions[name] = str(cmd.get("action", "EXPLORE"))
+                driver.step_world_props(dt=dt)
+                last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
+                coat_wet = last_env["coat_wetness"]
+                body_temp = last_env["body_temp_c"]
+            elif not paused:
+                driver.step_world_props(dt=dt)
+                last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
+                coat_wet = last_env["coat_wetness"]
+                body_temp = last_env["body_temp_c"]
+
+            app.update()
+            eyes = read_tiled_eyes()
+            vis_rgb = read_rgb(portal_annot)
+
+            if res_q is not None:
+                obs = SanctuaryObservation(
+                    tick_id=tick,
+                    eyes_rgb=eyes,
+                    sensors=[
+                        {
+                            "name": name,
+                            "under_roof": int(last_env["under_roof"][i]),
+                            "ambient_temp_c": round(float(last_env["ambient_temp_c"][i]), 2),
+                            "coat_wetness": round(float(last_env["coat_wetness"][i]), 3),
+                            "body_temp_c": round(float(last_env["body_temp_c"][i]), 2),
+                            "pain_nociception": round(float(last_env["pain_nociception"][i]), 3),
+                            "bumped": bool(driver.agents[name].bumped),
+                            "reward": round(float(driver.agents[name].reward_pending), 3),
+                            "proprio_vel_3d": [round(float(v), 3) for v in driver.agents[name].vel_xyz],
+                            "distance_m": round(float(driver.agents[name].distance_m), 4),
+                            "max_joint_deg": round(float(driver.agents[name].max_joint_deg), 2),
+                            "fruits_eaten": int(driver.agents[name].fruits_eaten),
+                            "drinks": int(driver.agents[name].drinks),
+                            "head_yaw": round(float(driver.agents[name].head_yaw), 4),
+                            "head_pitch": round(float(driver.agents[name].head_pitch), 4),
+                        }
+                        for i, name in enumerate(TROOP_NAMES)
+                    ],
+                    weather={
+                        "phase": round(w.phase, 4),
+                        "sun_elev": round(w.sun_elev, 4),
+                        "outdoor_temp_c": round(w.outdoor_temp_c, 2),
+                        "weather": w.weather,
+                        "raining": w.weather == "rain",
+                        "snowing": w.weather == "snow",
+                    },
+                )
+                res_q.put(obs)
+
+            fps_count += 1
+            now = time.perf_counter()
+            if now - last_fps_ts >= 1.0:
+                fps_ema = round(fps_count / (now - last_fps_ts), 1)
+                fps_count = 0
+                last_fps_ts = now
+                if tick % 30 == 0 or vram_mb <= 0.0:
+                    vram_mb = _gpu_vram_used_mb()
+
+            brains_live = (now - last_brain_ts) < 3.0 if last_brain_ts > 0.0 else False
+            bridge.update_media(
+                frame_jpg=_encode_jpeg_bytes(vis_rgb, quality=82),
+                eyes_jpg=_encode_jpeg_bytes(_stitch_eyes_strip(eyes), quality=88),
+                telemetry={
+                    "engine": f"NVIDIA Isaac Sim {isaac_ver}",
+                    "tick": tick,
+                    "fps": fps_ema,
+                    "vram_used_mb": round(vram_mb, 1),
+                    "brains_connected": brains_live,
+                    "weather": {
+                        "phase": round(w.phase, 3),
+                        "sun_elev": round(w.sun_elev, 3),
+                        "weather": w.weather,
+                        "outdoor_temp_c": round(w.outdoor_temp_c, 1),
+                        "cct_kelvin": round(w.cct_kelvin, 0),
+                    },
+                    "agents": [
+                        {
+                            "name": name.title(),
+                            "key": name,
+                            "action": last_actions.get(name, "IDLE"),
+                            "under_roof": bool(int(last_env["under_roof"][i])),
+                            "ambient_temp_c": round(float(last_env["ambient_temp_c"][i]), 1),
+                            "coat_wetness": round(float(last_env["coat_wetness"][i]), 2),
+                            "fruits_eaten": int(driver.agents[name].fruits_eaten),
+                            "drinks": int(driver.agents[name].drinks),
+                            "distance_m": round(float(driver.agents[name].distance_m), 2),
+                        }
+                        for i, name in enumerate(TROOP_NAMES)
+                    ],
+                },
+            )
+            if not paused:
+                tick += 1
+
+            # Gentle pacing when idle (no brain) so GPU fans stay calm
+            if pkt is None:
+                rem = (1.0 / 16.0) - (time.perf_counter() - t_loop)
+                if rem > 0.002:
+                    time.sleep(rem)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        http_server.close()
+        tcp_server.close()
+        timeline.stop()
+        app.close()

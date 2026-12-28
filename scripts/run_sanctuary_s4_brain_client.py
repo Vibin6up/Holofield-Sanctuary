@@ -74,8 +74,8 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, required=True)
-    p.add_argument("--ticks", type=int, default=60)
-    p.add_argument("--out-json", type=Path, required=True)
+    p.add_argument("--ticks", type=int, default=60, help="0 = continuous mode until disconnect/SIGTERM")
+    p.add_argument("--out-json", type=Path, default=None)
     args = p.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -90,73 +90,82 @@ def main() -> int:
     last_sensors: list[dict] = []
     last_weather: dict = {}
 
-    for tick in range(args.ticks):
-        t0 = time.perf_counter()
-        obs = client.step(SanctuaryMotorPacket(tick_id=tick, commands=cmds))
-        rtt_ms.append((time.perf_counter() - t0) * 1000.0)
-        last_sensors = obs.sensors
-        last_weather = obs.weather
+    tick = 0
+    try:
+        while args.ticks == 0 or tick < args.ticks:
+            t0 = time.perf_counter()
+            obs = client.step(SanctuaryMotorPacket(tick_id=tick, commands=cmds))
+            if args.ticks != 0:
+                rtt_ms.append((time.perf_counter() - t0) * 1000.0)
+            last_sensors = obs.sensors
+            last_weather = obs.weather
 
-        next_cmds = []
-        for i, name in enumerate(NAMES):
-            s = obs.sensors[i] if i < len(obs.sensors) else {}
-            el = torch.from_numpy(obs.eyes_rgb[i, 0]).float().div_(255.0)
-            er = torch.from_numpy(obs.eyes_rgb[i, 1]).float().div_(255.0)
-            pv = s.get("proprio_vel_3d", [0.0, 0.0, 0.0])
-            telem = troop[i].perceive_and_act(
-                el,
-                er,
-                proprio_vel_3d=(float(pv[0]), float(pv[1]), float(pv[2])),
-                dt=0.06,
-                bumped=bool(s.get("bumped", False)),
-                reward_signal=float(s.get("reward", 0.0)),
-                head_yaw_curr=float(s.get("head_yaw", 0.0)),
-                head_pitch_curr=float(s.get("head_pitch", 0.0)),
-                ambient_temp_c=float(s.get("ambient_temp_c", 22.0)),
-                raining=bool(obs.weather.get("raining", False)),
-                snowing=bool(obs.weather.get("snowing", False)),
-                under_roof=bool(s.get("under_roof", 1)),
-                impact_impulse=float(s.get("pain_nociception", 0.0)),
-            )
-            act = str(telem["action"])
-            action_counts[name][act] = action_counts[name].get(act, 0) + 1
-            if telem.get("top_classes"):
-                detection_ticks[name] += 1
-            mot = telem["motor"]  # type: ignore[assignment]
-            next_cmds.append(
-                {
-                    "fwd": float(mot["fwd"]),
-                    "strafe": float(mot["strafe"]),
-                    "body_dyaw": float(mot["body_dyaw"]),
-                    "head_dyaw": float(mot["head_dyaw"]),
-                    "head_pitch": float(mot["head_dpitch"]),
-                    "z_fix": float(telem["z_fix"]),
-                    "ne": float(telem["ne"]),
-                    "da": float(telem["reward"]),
-                    "serotonin": float(telem["serotonin"]),
-                    "pain": float(telem["pain_nociception"]),
-                    "hunger": float(telem["hunger"]),
-                }
-            )
-        cmds = next_cmds
+            next_cmds = []
+            for i, name in enumerate(NAMES):
+                s = obs.sensors[i] if i < len(obs.sensors) else {}
+                el = torch.from_numpy(obs.eyes_rgb[i, 0]).float().div_(255.0)
+                er = torch.from_numpy(obs.eyes_rgb[i, 1]).float().div_(255.0)
+                pv = s.get("proprio_vel_3d", [0.0, 0.0, 0.0])
+                telem = troop[i].perceive_and_act(
+                    el,
+                    er,
+                    proprio_vel_3d=(float(pv[0]), float(pv[1]), float(pv[2])),
+                    dt=0.06,
+                    bumped=bool(s.get("bumped", False)),
+                    reward_signal=float(s.get("reward", 0.0)),
+                    head_yaw_curr=float(s.get("head_yaw", 0.0)),
+                    head_pitch_curr=float(s.get("head_pitch", 0.0)),
+                    ambient_temp_c=float(s.get("ambient_temp_c", 22.0)),
+                    raining=bool(obs.weather.get("raining", False)),
+                    snowing=bool(obs.weather.get("snowing", False)),
+                    under_roof=bool(s.get("under_roof", 1)),
+                    impact_impulse=float(s.get("pain_nociception", 0.0)),
+                )
+                act = str(telem["action"])
+                action_counts[name][act] = action_counts[name].get(act, 0) + 1
+                if telem.get("top_classes"):
+                    detection_ticks[name] += 1
+                mot = telem["motor"]  # type: ignore[assignment]
+                next_cmds.append(
+                    {
+                        "action": act,
+                        "fwd": float(mot["fwd"]),
+                        "strafe": float(mot["strafe"]),
+                        "body_dyaw": float(mot["body_dyaw"]),
+                        "head_dyaw": float(mot["head_dyaw"]),
+                        "head_pitch": float(mot["head_dpitch"]),
+                        "z_fix": float(telem["z_fix"]),
+                        "ne": float(telem["ne"]),
+                        "da": float(telem["reward"]),
+                        "serotonin": float(telem["serotonin"]),
+                        "pain": float(telem["pain_nociception"]),
+                        "hunger": float(telem["hunger"]),
+                    }
+                )
+            cmds = next_cmds
+            tick += 1
+    except (KeyboardInterrupt, EOFError, OSError):
+        pass
+    finally:
+        client.close()
 
-    client.close()
-    report = {
-        "ticks": int(args.ticks),
-        "device": device,
-        "mean_rtt_ms": round(float(np.mean(rtt_ms)), 2) if rtt_ms else 0.0,
-        "p95_rtt_ms": round(float(np.percentile(rtt_ms, 95)), 2) if rtt_ms else 0.0,
-        "action_counts": action_counts,
-        "detection_ticks": detection_ticks,
-        "final_weather": last_weather,
-        "final_sensors": last_sensors,
-        "total_distance_m": round(sum(float(s.get("distance_m", 0.0)) for s in last_sensors), 4),
-        "max_joint_deg": round(max((float(s.get("max_joint_deg", 0.0)) for s in last_sensors), default=0.0), 2),
-        "peak_torch_vram_mb": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0,
-    }
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"[s4-client] DONE: total_dist={report['total_distance_m']}m max_joint={report['max_joint_deg']}deg mean_rtt={report['mean_rtt_ms']}ms", flush=True)
+    if args.out_json is not None:
+        report = {
+            "ticks": int(tick),
+            "device": device,
+            "mean_rtt_ms": round(float(np.mean(rtt_ms)), 2) if rtt_ms else 0.0,
+            "p95_rtt_ms": round(float(np.percentile(rtt_ms, 95)), 2) if rtt_ms else 0.0,
+            "action_counts": action_counts,
+            "detection_ticks": detection_ticks,
+            "final_weather": last_weather,
+            "final_sensors": last_sensors,
+            "total_distance_m": round(sum(float(s.get("distance_m", 0.0)) for s in last_sensors), 4),
+            "max_joint_deg": round(max((float(s.get("max_joint_deg", 0.0)) for s in last_sensors), default=0.0), 2),
+            "peak_torch_vram_mb": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0,
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"[s4-client] DONE: total_dist={report['total_distance_m']}m max_joint={report['max_joint_deg']}deg mean_rtt={report['mean_rtt_ms']}ms", flush=True)
     return 0
 
 

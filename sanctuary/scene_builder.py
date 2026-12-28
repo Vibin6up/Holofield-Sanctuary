@@ -628,37 +628,251 @@ def _build_outer_horizon(stage: Usd.Stage, ground_mat: UsdShade.Material, bark_m
             hxf.AddScaleOp().Set(Gf.Vec3f(2.6, 2.4, 3.0))
 
 
-def _build_stream(stage: Usd.Stage, bed_mat: UsdShade.Material, water_mat: UsdShade.Material) -> None:
+def _add_catenary_tube(
+    stage: Usd.Stage,
+    path: str,
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    sag: float,
+    radius: float,
+    mat: UsdShade.Material,
+    *,
+    segs: int = 12,
+    sides: int = 6,
+) -> UsdGeom.Mesh:
+    """Smooth drooping catenary rope/liana tube mesh with cylindrical UVs (no collider)."""
+    a = Gf.Vec3f(*p0)
+    b = Gf.Vec3f(*p1)
+    chord = b - a
+    length = max(float(chord.GetLength()), 1e-4)
+
+    centers: list[Gf.Vec3f] = []
+    for s in range(segs + 1):
+        t = s / segs
+        drop = 4.0 * t * (1.0 - t) * sag
+        centers.append(a + chord * t + Gf.Vec3f(0.0, 0.0, -drop))
+
+    pts: list[Gf.Vec3f] = []
+    for s in range(segs + 1):
+        if s == 0:
+            tang = (centers[1] - centers[0]).GetNormalized()
+        elif s == segs:
+            tang = (centers[segs] - centers[segs - 1]).GetNormalized()
+        else:
+            tang = (centers[s + 1] - centers[s - 1]).GetNormalized()
+        ref = Gf.Vec3f(0.0, 0.0, 1.0) if abs(tang[2]) < 0.92 else Gf.Vec3f(1.0, 0.0, 0.0)
+        u = (ref ^ tang).GetNormalized()
+        v = (tang ^ u).GetNormalized()
+        ctr = centers[s]
+        for k in range(sides):
+            ang = 2.0 * math.pi * k / sides
+            pts.append(ctr + (u * math.cos(ang) + v * math.sin(ang)) * radius)
+
+    counts: list[int] = []
+    indices: list[int] = []
+    uvs: list[Gf.Vec2f] = []
+    for s in range(segs):
+        v0 = (s / segs) * length * 2.5
+        v1 = ((s + 1) / segs) * length * 2.5
+        row0 = s * sides
+        row1 = (s + 1) * sides
+        for k in range(sides):
+            kn = (k + 1) % sides
+            counts.append(4)
+            indices.extend([row0 + k, row0 + kn, row1 + kn, row1 + k])
+            u0 = k / sides
+            u1 = (k + 1) / sides
+            uvs.extend([Gf.Vec2f(u0, v0), Gf.Vec2f(u1, v0), Gf.Vec2f(u1, v1), Gf.Vec2f(u0, v1)])
+
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
+    pv.Set(uvs)
+    _bind_mat(mesh.GetPrim(), mat)
+    return mesh
+
+
+def _add_rug_box(
+    stage: Usd.Stage,
+    path: str,
+    center: tuple[float, float, float],
+    size: tuple[float, float, float],
+    mat: UsdShade.Material,
+) -> UsdGeom.Mesh:
+    """Thin flat rectangular rug box with exact 1:1 [0..1]x[0..1] UV mapping on the top face."""
+    cx, cy, cz = center
+    hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+    corners = [
+        (cx - hx, cy - hy, cz - hz),
+        (cx + hx, cy - hy, cz - hz),
+        (cx + hx, cy + hy, cz - hz),
+        (cx - hx, cy + hy, cz - hz),
+        (cx - hx, cy - hy, cz + hz),
+        (cx + hx, cy - hy, cz + hz),
+        (cx + hx, cy + hy, cz + hz),
+        (cx - hx, cy + hy, cz + hz),
+    ]
+    faces = [
+        (4, 5, 6, 7),  # top (exact 0..1 border UV)
+        (0, 3, 2, 1),  # bottom
+        (0, 1, 5, 4),  # south
+        (2, 3, 7, 6),  # north
+        (1, 2, 6, 5),  # east
+        (3, 0, 4, 7),  # west
+    ]
+    pts: list[Gf.Vec3f] = []
+    counts: list[int] = []
+    indices: list[int] = []
+    uvs: list[Gf.Vec2f] = []
+    for f_idx, f in enumerate(faces):
+        base = len(pts)
+        for vi in f:
+            pts.append(Gf.Vec3f(*corners[vi]))
+        counts.append(4)
+        indices.extend([base, base + 1, base + 2, base + 3])
+        if f_idx == 0:
+            uvs.extend([Gf.Vec2f(0.0, 0.0), Gf.Vec2f(1.0, 0.0), Gf.Vec2f(1.0, 1.0), Gf.Vec2f(0.0, 1.0)])
+        else:
+            uvs.extend([Gf.Vec2f(0.0, 0.0), Gf.Vec2f(1.0, 0.0), Gf.Vec2f(1.0, 0.02), Gf.Vec2f(0.0, 0.02)])
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
+    pv.Set(uvs)
+    _bind_mat(mesh.GetPrim(), mat)
+    return mesh
+
+
+def _build_stream(
+    stage: Usd.Stage,
+    bed_mat: UsdShade.Material,
+    water_mat: UsdShade.Material,
+    foam_mat: UsdShade.Material,
+    stone_mat: UsdShade.Material,
+) -> None:
+    """Watertight 6-vert U-shaped boulder-lined stream with shoreline foam & stepping stones."""
     UsdGeom.Xform.Define(stage, "/World/Environment/Stream")
-    segs = 48
-    y0, y1 = -7.35, 7.35
-    for name, w_half, z_off, mat in (("StreamBed", 0.96, -0.19, bed_mat), ("WaterSurface", 0.74, -0.045, water_mat)):
-        pts: list[Gf.Vec3f] = []
-        uvs: list[Gf.Vec2f] = []
-        counts: list[int] = []
-        indices: list[int] = []
+    segs = 56
+    y0, y1 = -7.38, 7.38
+
+    # 6-vertex U-shaped cross-section tucked tightly beneath terrain banks (zero floating seams!)
+    lat_offsets = (-1.08, -0.80, -0.50, 0.50, 0.80, 1.08)
+    target_z = (0.015, -0.10, -0.22, -0.22, -0.10, 0.015)
+    u_coords = (0.0, 0.22, 0.42, 0.58, 0.78, 1.0)
+    n_prof = len(lat_offsets)
+
+    bed_pts: list[Gf.Vec3f] = []
+    bed_uvs: list[Gf.Vec2f] = []
+    bed_counts: list[int] = []
+    bed_indices: list[int] = []
+    for i in range(segs + 1):
+        t = i / segs
+        y = y0 + (y1 - y0) * t
+        sx = _stream_x(y)
+        for j, (dx, zt, uc) in enumerate(zip(lat_offsets, target_z, u_coords)):
+            x = sx + dx
+            if j in (0, n_prof - 1):
+                z = min(_terrain_height(x, y) - 0.008, zt)
+            else:
+                z = zt + 0.012 * math.sin(1.9 * y + j * 1.1)
+            bed_pts.append(Gf.Vec3f(x, y, z))
+            bed_uvs.append(Gf.Vec2f(uc * 2.2, t * 8.0))
+    for i in range(segs):
+        r0 = i * n_prof
+        r1 = (i + 1) * n_prof
+        for j in range(n_prof - 1):
+            bed_counts.append(4)
+            bed_indices.extend([r0 + j, r0 + j + 1, r1 + j + 1, r1 + j])
+
+    bed = UsdGeom.Mesh.Define(stage, "/World/Environment/Stream/StreamBed")
+    bed.CreatePointsAttr(bed_pts)
+    bed.CreateFaceVertexCountsAttr(bed_counts)
+    bed.CreateFaceVertexIndicesAttr(bed_indices)
+    bed.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    bpv = UsdGeom.PrimvarsAPI(bed).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    bpv.Set(bed_uvs)
+    _bind_mat(bed.GetPrim(), bed_mat)
+
+    # Smooth water surface plane (keeps canonical path + holofield:waterZone=True)
+    w_pts: list[Gf.Vec3f] = []
+    w_uvs: list[Gf.Vec2f] = []
+    w_counts: list[int] = []
+    w_indices: list[int] = []
+    w_half = 0.76
+    for i in range(segs + 1):
+        t = i / segs
+        y = y0 + (y1 - y0) * t
+        sx = _stream_x(y)
+        w_pts.append(Gf.Vec3f(sx - w_half, y, -0.045))
+        w_pts.append(Gf.Vec3f(sx + w_half, y, -0.045))
+        w_uvs.append(Gf.Vec2f(0.0, t * 7.0))
+        w_uvs.append(Gf.Vec2f(1.0, t * 7.0))
+    for i in range(segs):
+        a = 2 * i
+        w_counts.append(4)
+        w_indices.extend([a, a + 1, a + 3, a + 2])
+    water = UsdGeom.Mesh.Define(stage, "/World/Environment/Stream/WaterSurface")
+    water.CreatePointsAttr(w_pts)
+    water.CreateFaceVertexCountsAttr(w_counts)
+    water.CreateFaceVertexIndicesAttr(w_indices)
+    water.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    wpv = UsdGeom.PrimvarsAPI(water).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    wpv.Set(w_uvs)
+    _bind_mat(water.GetPrim(), water_mat)
+    water.GetPrim().CreateAttribute("holofield:waterZone", Sdf.ValueTypeNames.Bool).Set(True)
+
+    # Narrow undulating shoreline foam ribbons hugging both stream edges
+    for side_tag, sign in (("L", -1.0), ("R", 1.0)):
+        f_pts: list[Gf.Vec3f] = []
+        f_uvs: list[Gf.Vec2f] = []
+        f_counts: list[int] = []
+        f_indices: list[int] = []
         for i in range(segs + 1):
             t = i / segs
             y = y0 + (y1 - y0) * t
             sx = _stream_x(y)
-            pts.append(Gf.Vec3f(sx - w_half, y, z_off))
-            pts.append(Gf.Vec3f(sx + w_half, y, z_off))
-            uvs.append(Gf.Vec2f(0.0, t * 7.0))
-            uvs.append(Gf.Vec2f(1.0, t * 7.0))
+            w_rib = 0.018 + 0.032 * (math.sin(2.4 * y + (0.0 if sign < 0 else 1.7)) ** 2)
+            edge_x = sx + sign * 0.72
+            in_x = edge_x - sign * w_rib
+            x_a, x_b = (edge_x, in_x) if sign < 0 else (in_x, edge_x)
+            f_pts.append(Gf.Vec3f(x_a, y, -0.040))
+            f_pts.append(Gf.Vec3f(x_b, y, -0.040))
+            f_uvs.append(Gf.Vec2f(0.0, t * 10.0))
+            f_uvs.append(Gf.Vec2f(1.0, t * 10.0))
         for i in range(segs):
             a = 2 * i
-            counts.append(4)
-            indices.extend([a, a + 1, a + 3, a + 2])
-        mesh = UsdGeom.Mesh.Define(stage, f"/World/Environment/Stream/{name}")
-        mesh.CreatePointsAttr(pts)
-        mesh.CreateFaceVertexCountsAttr(counts)
-        mesh.CreateFaceVertexIndicesAttr(indices)
-        mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-        pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
-        pv.Set(uvs)
-        _bind_mat(mesh.GetPrim(), mat)
-        if name == "WaterSurface":
-            mesh.GetPrim().CreateAttribute("holofield:waterZone", Sdf.ValueTypeNames.Bool).Set(True)
+            f_counts.append(4)
+            f_indices.extend([a, a + 1, a + 3, a + 2])
+        fm = UsdGeom.Mesh.Define(stage, f"/World/Environment/Stream/ShoreFoam_{side_tag}")
+        fm.CreatePointsAttr(f_pts)
+        fm.CreateFaceVertexCountsAttr(f_counts)
+        fm.CreateFaceVertexIndicesAttr(f_indices)
+        fm.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        fpv = UsdGeom.PrimvarsAPI(fm).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+        fpv.Set(f_uvs)
+        _bind_mat(fm.GetPrim(), foam_mat)
+        _no_shadow(fm.GetPrim())
+
+    # 4 smooth flat river stepping stones (collidable crossing!)
+    for si, (sy, lat_off, sc_xy, yaw) in enumerate((
+        (-0.25, -0.18, (0.20, 0.16, 0.062), 18.0),
+        (0.18, 0.16, (0.18, 0.21, 0.060), -24.0),
+        (0.60, -0.14, (0.21, 0.17, 0.064), 35.0),
+        (1.02, 0.15, (0.19, 0.16, 0.060), -12.0),
+    )):
+        st_sp = UsdGeom.Sphere.Define(stage, f"/World/Environment/Stream/SteppingStone_{si}")
+        st_sp.CreateRadiusAttr(1.0)
+        sxf = UsdGeom.Xformable(st_sp.GetPrim())
+        sxf.AddTranslateOp().Set(Gf.Vec3d(_stream_x(sy) + lat_off, sy, -0.055))
+        sxf.AddRotateZOp().Set(float(yaw))
+        sxf.AddScaleOp().Set(Gf.Vec3f(*sc_xy))
+        _bind_mat(st_sp.GetPrim(), stone_mat)
+        UsdPhysics.CollisionAPI.Apply(st_sp.GetPrim())
 
 
 def _add_window_assembly(
@@ -750,6 +964,11 @@ def _build_cabin(
     terracotta_mat: UsdShade.Material,
     roof_mat: UsdShade.Material,
     brass_mat: UsdShade.Material,
+    rug_mat: UsdShade.Material,
+    fleece_mat: UsdShade.Material,
+    rope_mat: UsdShade.Material,
+    smoke_mat: UsdShade.Material,
+    branch_bark_mat: UsdShade.Material,
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Cabin")
 
@@ -1155,8 +1374,65 @@ def _build_cabin(
         fxf = UsdGeom.Xformable(card.GetPrim())
         fxf.AddTranslateOp().Set(Gf.Vec3d(*fpos))
         fxf.AddRotateZOp().Set(float(fyaw))
+        fxf.AddScaleOp().Set(Gf.Vec3f(1.0, 1.0, 1.0))
         _bind_mat(card.GetPrim(), flame_mat)
         _no_shadow(card.GetPrim())
+
+    # Delicate rising chimney smoke puffs above FluePot (zero white snowballs: opacity=0.20!)
+    UsdGeom.Xform.Define(stage, "/World/Cabin/Hearth/ChimneySmoke")
+    for pi in range(6):
+        pf = UsdGeom.Sphere.Define(stage, f"/World/Cabin/Hearth/ChimneySmoke/Puff_{pi}")
+        pf.CreateRadiusAttr(0.08 + pi * 0.022)
+        pxf = UsdGeom.Xformable(pf.GetPrim())
+        pxf.AddTranslateOp().Set(Gf.Vec3d(-5.12 + pi * 0.06, pi * 0.04, 4.72 + pi * 0.23))
+        pxf.AddScaleOp().Set(Gf.Vec3f(1.0, 1.0, 1.0))
+        _bind_mat(pf.GetPrim(), smoke_mat)
+        _no_shadow(pf.GetPrim())
+
+    # Firewood stack beside south hearth cheek + wrought-iron hearth tool stand on north side
+    UsdGeom.Xform.Define(stage, "/World/Cabin/Hearth/FirewoodStack")
+    fw_layout = (
+        (-5.04, -0.94, 0.10), (-5.04, -1.07, 0.10), (-5.04, -1.20, 0.10),
+        (-5.04, -1.00, 0.19), (-5.04, -1.14, 0.19), (-5.04, -1.07, 0.27),
+    )
+    for fi, (lx, ly, lz) in enumerate(fw_layout):
+        flog = UsdGeom.Cylinder.Define(stage, f"/World/Cabin/Hearth/FirewoodStack/Log_{fi}")
+        flog.CreateHeightAttr(0.40)
+        flog.CreateRadiusAttr(0.052)
+        flog.CreateAxisAttr(UsdGeom.Tokens.x)
+        flxf = UsdGeom.Xformable(flog.GetPrim())
+        flxf.AddTranslateOp().Set(Gf.Vec3d(lx, ly, lz))
+        flxf.AddRotateZOp().Set(float((fi * 7 - 10) * 0.6))
+        _bind_mat(flog.GetPrim(), branch_bark_mat)
+
+    UsdGeom.Xform.Define(stage, "/World/Cabin/Hearth/HearthTools")
+    tbase = UsdGeom.Cylinder.Define(stage, "/World/Cabin/Hearth/HearthTools/Base")
+    tbase.CreateHeightAttr(0.025)
+    tbase.CreateRadiusAttr(0.095)
+    tbase.CreateAxisAttr(UsdGeom.Tokens.z)
+    UsdGeom.Xformable(tbase.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-4.95, 0.84, 0.052))
+    _bind_mat(tbase.GetPrim(), iron_mat)
+    trod = UsdGeom.Cylinder.Define(stage, "/World/Cabin/Hearth/HearthTools/StandRod")
+    trod.CreateHeightAttr(0.68)
+    trod.CreateRadiusAttr(0.011)
+    trod.CreateAxisAttr(UsdGeom.Tokens.z)
+    UsdGeom.Xformable(trod.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-4.95, 0.84, 0.39))
+    _bind_mat(trod.GetPrim(), iron_mat)
+    # Poker + shovel hanging gently from top crossbar
+    _add_box_mesh(stage, "/World/Cabin/Hearth/HearthTools/Crossbar", (-4.95, 0.84, 0.72), (0.02, 0.14, 0.018), iron_mat, collide=False)
+    poker = UsdGeom.Cylinder.Define(stage, "/World/Cabin/Hearth/HearthTools/Poker")
+    poker.CreateHeightAttr(0.56)
+    poker.CreateRadiusAttr(0.0065)
+    poker.CreateAxisAttr(UsdGeom.Tokens.z)
+    UsdGeom.Xformable(poker.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-4.95, 0.79, 0.43))
+    _bind_mat(poker.GetPrim(), iron_mat)
+    shovel_rod = UsdGeom.Cylinder.Define(stage, "/World/Cabin/Hearth/HearthTools/ShovelRod")
+    shovel_rod.CreateHeightAttr(0.52)
+    shovel_rod.CreateRadiusAttr(0.0065)
+    shovel_rod.CreateAxisAttr(UsdGeom.Tokens.z)
+    UsdGeom.Xformable(shovel_rod.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-4.95, 0.89, 0.45))
+    _bind_mat(shovel_rod.GetPrim(), iron_mat)
+    _add_box_mesh(stage, "/World/Cabin/Hearth/HearthTools/ShovelBlade", (-4.95, 0.89, 0.16), (0.010, 0.085, 0.105), iron_mat, collide=False)
 
     # CRITICAL RTX GUARDRAIL: keep TreatAsPoint=True so DoorGlass shows zero opaque sphere disk!
     light = UsdLux.SphereLight.Define(stage, "/World/Cabin/Hearth/HearthLight")
@@ -1188,7 +1464,7 @@ def _build_cabin(
         _bind_mat(em.GetPrim(), spark_mat)
         _no_shadow(em.GetPrim())
 
-    # Cozy sleeping nest basket + East & South interior window perches
+    # Cozy sleeping nest basket + plush fleece cushion + woven hearth rug
     basket_src = PROPS_DIR / "wicker_basket_01.usdc"
     if basket_src.exists():
         bk = UsdGeom.Xform.Define(stage, "/World/Cabin/SleepingBasket")
@@ -1198,12 +1474,105 @@ def _build_cabin(
         bxf.AddRotateZOp().Set(24.0)
         bxf.AddScaleOp().Set(Gf.Vec3f(1.25, 1.25, 1.15))
 
+    cushion = UsdGeom.Sphere.Define(stage, "/World/Cabin/NestCushion")
+    cushion.CreateRadiusAttr(1.0)
+    csxf = UsdGeom.Xformable(cushion.GetPrim())
+    csxf.AddTranslateOp().Set(Gf.Vec3d(-4.05, 0.95, 0.105))
+    csxf.AddScaleOp().Set(Gf.Vec3f(0.195, 0.195, 0.042))
+    _bind_mat(cushion.GetPrim(), fleece_mat)
+
+    _add_rug_box(stage, "/World/Cabin/HearthRug", (-3.65, 0.0, 0.044), (1.30, 1.75, 0.008), rug_mat)
+
     _add_box_mesh(stage, "/World/Cabin/WindowPerch", (-1.78, 1.40, 0.72), (0.42, 1.18, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_S", (-1.72, 0.92, 0.56), (0.30, 0.06, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_N", (-1.72, 1.88, 0.56), (0.30, 0.06, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/SouthWindowPerch", (-3.50, -2.20, 0.72), (1.96, 0.36, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_W", (-4.18, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_E", (-2.82, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
+
+    # Primate-safe interior climbing ramps (with grip cleats) + braided sisal ropes
+    def _add_climbing_ramp(name: str, p0: tuple[float, float, float], p1: tuple[float, float, float], width: float, n_cleats: int) -> None:
+        r_root = UsdGeom.Xform.Define(stage, f"/World/Cabin/{name}")
+        a = Gf.Vec3d(*p0)
+        b = Gf.Vec3d(*p1)
+        d = b - a
+        rlen = float(d.GetLength())
+        mid = (a + b) * 0.5
+        fwd = d / max(rlen, 1e-4)
+        up_ref = Gf.Vec3d(0.0, 0.0, 1.0)
+        side = (up_ref ^ fwd).GetNormalized()
+        nrm = (fwd ^ side).GetNormalized()
+        rot_m = Gf.Matrix4d(
+            fwd[0], fwd[1], fwd[2], 0.0,
+            side[0], side[1], side[2], 0.0,
+            nrm[0], nrm[1], nrm[2], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        q = rot_m.ExtractRotationQuat()
+        rxf = UsdGeom.Xformable(r_root.GetPrim())
+        rxf.AddTranslateOp().Set(mid)
+        rxf.AddOrientOp().Set(Gf.Quatf(float(q.GetReal()), *(float(c) for c in q.GetImaginary())))
+        _add_box_mesh(stage, f"/World/Cabin/{name}/Board", (0.0, 0.0, 0.0), (rlen, width, 0.028), wood_trim_in_mat, uv_per_meter=0.8, collide=False, world_uv=True)
+        for ci in range(n_cleats):
+            tx = -rlen * 0.44 + (rlen * 0.88) * (ci / max(1, n_cleats - 1))
+            _add_box_mesh(stage, f"/World/Cabin/{name}/Cleat_{ci}", (tx, 0.0, 0.022), (0.024, width * 0.92, 0.020), walnut_mat, collide=False)
+
+    _add_climbing_ramp("ClimbingRamp_South", (-4.35, -2.12, 0.74), (-3.55, -1.42, 2.54), 0.19, 9)
+    _add_climbing_ramp("ClimbingRamp_East", (-1.85, 0.42, 0.06), (-1.80, 0.88, 0.72), 0.18, 5)
+
+    UsdGeom.Xform.Define(stage, "/World/Cabin/ClimbingRope")
+    _add_catenary_tube(
+        stage, "/World/Cabin/ClimbingRope/Span",
+        (-3.50, -1.40, 2.54), (-3.50, 1.40, 2.54), 0.52, 0.022, rope_mat, segs=16, sides=8,
+    )
+    _add_catenary_tube(
+        stage, "/World/Cabin/ClimbingRope/Drop",
+        (-2.95, 1.85, 2.54), (-2.95, 1.85, 1.25), 0.0, 0.020, rope_mat, segs=6, sides=8,
+    )
+    for ki, kz in enumerate((1.42, 1.78, 2.14)):
+        knot = UsdGeom.Sphere.Define(stage, f"/World/Cabin/ClimbingRope/Knot_{ki}")
+        knot.CreateRadiusAttr(0.028)
+        UsdGeom.Xformable(knot.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-2.95, 1.85, kz))
+        _bind_mat(knot.GetPrim(), rope_mat)
+
+    # Exterior storytelling: East eave gutter + downspout into Bucket_0, coir doormat & window planter
+    UsdGeom.Xform.Define(stage, "/World/Cabin/EaveGutter")
+    _add_box_mesh(stage, "/World/Cabin/EaveGutter/Trough", (-0.99, 0.0, 2.39), (0.09, 5.96, 0.065), iron_mat, collide=False)
+    for hi, hy in enumerate((-2.35, -0.78, 0.78, 2.35)):
+        _add_box_mesh(stage, f"/World/Cabin/EaveGutter/Hanger_{hi}", (-1.01, hy, 2.435), (0.05, 0.025, 0.045), iron_mat, collide=False)
+
+    UsdGeom.Xform.Define(stage, "/World/Cabin/Downspout")
+    _add_catenary_tube(
+        stage, "/World/Cabin/Downspout/Elbow",
+        (-0.99, -1.88, 2.38), (-0.85, -1.88, 2.22), 0.0, 0.032, iron_mat, segs=4, sides=8,
+    )
+    ds_pipe = UsdGeom.Cylinder.Define(stage, "/World/Cabin/Downspout/Pipe")
+    ds_pipe.CreateHeightAttr(1.86)
+    ds_pipe.CreateRadiusAttr(0.029)
+    ds_pipe.CreateAxisAttr(UsdGeom.Tokens.z)
+    UsdGeom.Xformable(ds_pipe.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-0.85, -1.88, 1.31))
+    _bind_mat(ds_pipe.GetPrim(), iron_mat)
+
+    _add_box_mesh(stage, "/World/Cabin/CoirDoormat", (-0.98, -1.27, 0.084), (0.48, 0.76, 0.010), walnut_mat, uv_per_meter=2.4, collide=False, world_uv=True)
+
+    UsdGeom.Xform.Define(stage, "/World/Cabin/WindowPlanter")
+    _add_box_mesh(stage, "/World/Cabin/WindowPlanter/Box", (-1.35, 1.40, 0.66), (0.22, 1.12, 0.16), wood_trim_out_mat, uv_per_meter=0.9, collide=False, world_uv=True)
+    _add_box_mesh(stage, "/World/Cabin/WindowPlanter/Soil", (-1.35, 1.40, 0.73), (0.18, 1.06, 0.03), branch_bark_mat, uv_per_meter=2.0, collide=False, world_uv=True)
+    for sp_i, (sy_p, sfname, syaw) in enumerate((
+        (1.06, "fern_single_0.usdc", 25.0),
+        (1.40, "grass_tuft_0.usdc", 110.0),
+        (1.74, "fern_single_0.usdc", 215.0),
+    )):
+        sprig_src = PROPS_DIR / sfname
+        if sprig_src.exists():
+            sp_x = UsdGeom.Xform.Define(stage, f"/World/Cabin/WindowPlanter/Sprig_{sp_i}")
+            sp_p = sp_x.GetPrim()
+            sp_p.GetReferences().AddReference(str(sprig_src))
+            sp_p.SetInstanceable(True)
+            spxf = UsdGeom.Xformable(sp_p)
+            spxf.AddTranslateOp().Set(Gf.Vec3d(-1.35, sy_p, 0.72))
+            spxf.AddRotateZOp().Set(syaw)
+            spxf.AddScaleOp().Set(Gf.Vec3f(0.34, 0.34, 0.34))
 
     # Porch Lantern mounted to wall with forged-iron plate, L-arm bracket & interior candle core!
     UsdGeom.Xform.Define(stage, "/World/Cabin/PorchLantern")
@@ -1309,6 +1678,7 @@ def _build_trees_and_props(
     branch_bark_mat: UsdShade.Material,
     wound_mat: UsdShade.Material,
     gum_mat: UsdShade.Material,
+    fungi_mat: UsdShade.Material,
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Trees")
     bough_a = PROPS_DIR / "canopy_bough_a.usdc"
@@ -1524,6 +1894,37 @@ def _build_trees_and_props(
     )):
         _place_inst(f"Branch_{di}", "dry_branches_medium_01.usdc", dx, dy, _terrain_height(dx, dy), dsc, dyaw)
 
+    # 3 catenary hanging liana vines between high canopy limbs (z >= 2.15 m, clear of camera & caregiver)
+    liana_spans = (
+        ((1.35, 3.30, 2.55), (0.18, 4.18, 2.95), 0.48),
+        ((2.60, 3.92, 2.70), (5.05, -2.42, 2.52), 0.78),
+        ((-0.38, -4.02, 2.38), (0.85, -3.45, 2.65), 0.36),
+    )
+    for li, (lp0, lp1, lsag) in enumerate(liana_spans):
+        _add_catenary_tube(
+            stage, f"/World/Trees/Liana_{li}", lp0, lp1, lsag, 0.022, branch_bark_mat, segs=12, sides=6,
+        )
+
+    # 6 shelf bracket fungi clustered on Stump_0 (0.55, 2.05) and mossy base of Tree_0 (1.3, 3.3)
+    st_z = _terrain_height(0.55, 2.05)
+    t0_z = _terrain_height(1.3, 3.3)
+    fungi_specs = (
+        ((0.40, 1.94, st_z + 0.14), (0.075, 0.048, 0.016), -145.0),
+        ((0.42, 1.92, st_z + 0.21), (0.058, 0.040, 0.014), -125.0),
+        ((0.68, 1.95, st_z + 0.16), (0.068, 0.045, 0.015), -35.0),
+        ((1.09, 3.16, t0_z + 0.24), (0.082, 0.054, 0.018), -142.0),
+        ((1.12, 3.11, t0_z + 0.34), (0.066, 0.044, 0.015), -118.0),
+        ((1.48, 3.10, t0_z + 0.28), (0.072, 0.048, 0.016), -48.0),
+    )
+    for fni, (fpos, fsc, fyaw) in enumerate(fungi_specs):
+        fg = UsdGeom.Sphere.Define(stage, f"/World/Props/Fungi_{fni}")
+        fg.CreateRadiusAttr(1.0)
+        fgxf = UsdGeom.Xformable(fg.GetPrim())
+        fgxf.AddTranslateOp().Set(Gf.Vec3d(*fpos))
+        fgxf.AddRotateZOp().Set(float(fyaw))
+        fgxf.AddScaleOp().Set(Gf.Vec3f(*fsc))
+        _bind_mat(fg.GetPrim(), fungi_mat)
+
 
 def _build_harvestable_fruits(stage: Usd.Stage, stem_mat: UsdShade.Material) -> None:
     """9 biologically scaled, kinematically anchored fruits (zero warmup drop/desync!)."""
@@ -1568,6 +1969,114 @@ def _build_harvestable_fruits(stage: Usd.Stage, stem_mat: UsdShade.Material) -> 
         prim.CreateAttribute("holofield:fruitKind", Sdf.ValueTypeNames.String).Set(kind)
         prim.CreateAttribute("holofield:socketPos", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*pos))
         prim.CreateAttribute("holofield:regrowSec", Sdf.ValueTypeNames.Float).Set(45.0)
+
+
+def _build_fauna(
+    stage: Usd.Stage,
+    wing_mat: UsdShade.Material,
+    dragonfly_mat: UsdShade.Material,
+    beetle_mat: UsdShade.Material,
+    firefly_mat: UsdShade.Material,
+) -> None:
+    """Ecological micro-fauna: 5 butterflies, 2 stream dragonflies, 6 bark beetles & 24 fireflies."""
+    UsdGeom.Xform.Define(stage, "/World/Fauna")
+
+    # 5 fluttering Morpho-blue butterflies (hinged L/R wing quads with RotateYOp for flapping!)
+    b_homes = (
+        (1.45, 0.65, 1.15), (2.25, -0.55, 1.35), (0.65, 1.85, 1.28),
+        (4.25, 1.25, 1.08), (-0.45, -2.95, 1.22),
+    )
+    for bi, (bx, by, bz) in enumerate(b_homes):
+        bf = UsdGeom.Xform.Define(stage, f"/World/Fauna/Butterfly_{bi}")
+        bxf = UsdGeom.Xformable(bf.GetPrim())
+        bxf.AddTranslateOp().Set(Gf.Vec3d(bx, by, bz))
+        bxf.AddRotateZOp().Set(float(bi * 72.0))
+        thorax = UsdGeom.Sphere.Define(stage, f"/World/Fauna/Butterfly_{bi}/Thorax")
+        thorax.CreateRadiusAttr(1.0)
+        txf = UsdGeom.Xformable(thorax.GetPrim())
+        txf.AddScaleOp().Set(Gf.Vec3f(0.004, 0.014, 0.004))
+        _bind_mat(thorax.GetPrim(), beetle_mat)
+        _no_shadow(thorax.GetPrim())
+        for side_tag, sgn, u_l, u_r in (("L", -1.0, 1.0, 0.0), ("R", 1.0, 0.0, 1.0)):
+            wmesh = UsdGeom.Mesh.Define(stage, f"/World/Fauna/Butterfly_{bi}/Wing_{side_tag}")
+            x_out = sgn * 0.048
+            pts = (
+                [Gf.Vec3f(x_out, -0.031, 0.0), Gf.Vec3f(0.0, -0.031, 0.0), Gf.Vec3f(0.0, 0.031, 0.0), Gf.Vec3f(x_out, 0.031, 0.0)]
+                if sgn < 0
+                else [Gf.Vec3f(0.0, -0.031, 0.0), Gf.Vec3f(x_out, -0.031, 0.0), Gf.Vec3f(x_out, 0.031, 0.0), Gf.Vec3f(0.0, 0.031, 0.0)]
+            )
+            wmesh.CreatePointsAttr(pts)
+            wmesh.CreateFaceVertexCountsAttr([4])
+            wmesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+            wmesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+            wpv = UsdGeom.PrimvarsAPI(wmesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+            wpv.Set([Gf.Vec2f(u_l, 0.0), Gf.Vec2f(u_r, 0.0), Gf.Vec2f(u_r, 1.0), Gf.Vec2f(u_l, 1.0)])
+            UsdGeom.Xformable(wmesh.GetPrim()).AddRotateYOp().Set(float(sgn * 18.0))
+            _bind_mat(wmesh.GetPrim(), wing_mat)
+            _no_shadow(wmesh.GetPrim())
+
+    # 2 iridescent teal stream dragonflies
+    for di, dy in enumerate((-0.85, 1.45)):
+        df = UsdGeom.Xform.Define(stage, f"/World/Fauna/Dragonfly_{di}")
+        dxf = UsdGeom.Xformable(df.GetPrim())
+        dxf.AddTranslateOp().Set(Gf.Vec3d(_stream_x(dy), dy, 0.42 + di * 0.14))
+        dxf.AddRotateZOp().Set(float(di * 160.0))
+        body = UsdGeom.Cylinder.Define(stage, f"/World/Fauna/Dragonfly_{di}/Body")
+        body.CreateHeightAttr(0.068)
+        body.CreateRadiusAttr(0.0038)
+        body.CreateAxisAttr(UsdGeom.Tokens.y)
+        _bind_mat(body.GetPrim(), dragonfly_mat)
+        _no_shadow(body.GetPrim())
+        for wi, (wy, wyaw) in enumerate(((0.012, 12.0), (0.012, -12.0), (0.001, -18.0), (0.001, 18.0))):
+            side_s = -1.0 if wi % 2 == 0 else 1.0
+            dw = UsdGeom.Mesh.Define(stage, f"/World/Fauna/Dragonfly_{di}/Wing_{wi}")
+            dw.CreatePointsAttr([
+                Gf.Vec3f(0.0, wy - 0.005, 0.003),
+                Gf.Vec3f(side_s * 0.044, wy - 0.007, 0.005),
+                Gf.Vec3f(side_s * 0.044, wy + 0.007, 0.005),
+                Gf.Vec3f(0.0, wy + 0.005, 0.003),
+            ])
+            dw.CreateFaceVertexCountsAttr([4])
+            dw.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+            dw.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+            UsdGeom.Xformable(dw.GetPrim()).AddRotateZOp().Set(float(wyaw))
+            _bind_mat(dw.GetPrim(), wing_mat)
+            _no_shadow(dw.GetPrim())
+
+    # 6 glossy bark beetles near lower GumPatch scars on Tree_0..2
+    tree_specs = ((1.3, 3.3, 1.00), (-0.4, -4.1, 0.92), (5.2, -2.7, 0.88))
+    for bi in range(6):
+        ti = bi // 2
+        tx, ty, sc = tree_specs[ti]
+        tz = _terrain_height(tx, ty) - 0.03
+        gh = (0.64 + (bi % 2) * 0.42) * sc
+        az = math.radians(-135.0 + ti * 32.0 + (bi % 2) * 65.0)
+        r_h = (0.27 * (1.0 - gh / (3.2 * sc)) + 0.15 * (gh / (3.2 * sc))) * sc + 0.015
+        bx = tx + 0.12 * sc * (gh / (3.2 * sc)) + math.cos(az) * r_h
+        by = ty - 0.08 * sc * (gh / (3.2 * sc)) + math.sin(az) * r_h
+        bz = tz + gh
+        bt = UsdGeom.Sphere.Define(stage, f"/World/Fauna/BarkBeetle_{bi}")
+        bt.CreateRadiusAttr(1.0)
+        btxf = UsdGeom.Xformable(bt.GetPrim())
+        btxf.AddTranslateOp().Set(Gf.Vec3d(bx, by, bz))
+        btxf.AddScaleOp().Set(Gf.Vec3f(0.007, 0.011, 0.0045))
+        _bind_mat(bt.GetPrim(), beetle_mat)
+
+    # 24 dusk/night fireflies hovering over clearing & stream (hidden in daylight & snow)
+    ff = UsdGeom.Points.Define(stage, "/World/Fauna/Fireflies")
+    ff_pts = [
+        Gf.Vec3f(
+            1.6 + 2.8 * math.cos(k * 2.399),
+            0.2 + 3.2 * math.sin(k * 1.713),
+            0.55 + 1.35 * ((k * 37) % 13) / 12.0,
+        )
+        for k in range(24)
+    ]
+    ff.CreatePointsAttr(ff_pts)
+    ff.CreateWidthsAttr([0.015] * 24)
+    _bind_mat(ff.GetPrim(), firefly_mat)
+    _no_shadow(ff.GetPrim())
+    UsdGeom.Imageable(ff.GetPrim()).MakeInvisible()
 
 
 def _build_sky(stage: Usd.Stage) -> None:
@@ -1615,6 +2124,16 @@ def _build_sky(stage: Usd.Stage) -> None:
     _bind_mat(rc.GetPrim(), rain_mat)
     _no_shadow(rc.GetPrim())
     UsdGeom.Imageable(rc.GetPrim()).MakeInvisible()
+
+    # Eave rain-drip quad ribbons (same safe UsdGeom.Mesh pattern as RainCurves — never BasisCurves!)
+    ed = UsdGeom.Mesh.Define(stage, "/World/Sky/EaveDrips")
+    ed.CreatePointsAttr([])
+    ed.CreateFaceVertexCountsAttr([])
+    ed.CreateFaceVertexIndicesAttr([])
+    ed.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    _bind_mat(ed.GetPrim(), rain_mat)
+    _no_shadow(ed.GetPrim())
+    UsdGeom.Imageable(ed.GetPrim()).MakeInvisible()
 
     # Primary lighting/sky DomeLight
     dome = UsdLux.DomeLight.Define(stage, "/World/Sky/SkyDome")
@@ -1740,6 +2259,7 @@ def _build_troop_and_cameras(stage: Usd.Stage) -> None:
     for cname, pos, tgt, fl in (
         ("VisitorCam", Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80), 22.0),
         ("CabinHearthCam", Gf.Vec3d(-1.95, 1.55, 1.35), Gf.Vec3d(-4.75, -0.05, 0.45), 22.0),
+        ("StreamShowcaseCam", Gf.Vec3d(5.45, -2.10, 1.42), Gf.Vec3d(3.65, 0.85, -0.05), 24.0),
     ):
         cam = UsdGeom.Camera.Define(stage, f"/World/Cameras/{cname}")
         cam.CreateFocalLengthAttr(fl)
@@ -1911,9 +2431,53 @@ def build_sanctuary_stage(out_path: Path) -> Path:
     )
     mat_water = create_pbr_material(
         stage, "/World/Looks/StreamWater",
-        normal_path=tex / "Rock030" / "Rock030_2K-JPG_NormalGL.jpg",
-        base_color=(0.05, 0.24, 0.30), roughness=0.03, clearcoat=1.0, clearcoat_roughness=0.02,
-        opacity=0.52, ior=1.333, uv_scale=(4.5, 14.0),
+        normal_path=baked["water_ripples_nor"],
+        base_color=(0.02, 0.09, 0.11), roughness=0.02, clearcoat=1.0, clearcoat_roughness=0.012,
+        opacity=0.34, ior=1.333, uv_scale=(3.0, 9.0),
+    )
+    mat_foam = create_pbr_material(
+        stage, "/World/Looks/WaterFoam",
+        base_color=(0.76, 0.82, 0.82), roughness=0.22, opacity=0.14,
+    )
+    mat_rug = create_pbr_material(
+        stage, "/World/Looks/HearthRugMat",
+        albedo_path=baked["hearth_rug_diff"],
+        base_color=(0.54, 0.24, 0.14), roughness=0.92, wrap_mode="clamp",
+    )
+    mat_fleece = create_pbr_material(
+        stage, "/World/Looks/NestFleeceMat",
+        base_color=(0.68, 0.58, 0.46), roughness=0.94,
+    )
+    mat_rope = create_pbr_material(
+        stage, "/World/Looks/SisalRopeMat",
+        base_color=(0.38, 0.28, 0.16), roughness=0.94,
+    )
+    mat_smoke = create_pbr_material(
+        stage, "/World/Looks/SmokeMat",
+        base_color=(0.70, 0.72, 0.75), roughness=0.95, opacity=0.20,
+    )
+    mat_fungi = create_pbr_material(
+        stage, "/World/Looks/FungiMat",
+        base_color=(0.74, 0.56, 0.34), roughness=0.72, outdoor_wettable=True,
+    )
+    mat_wing = create_pbr_material(
+        stage, "/World/Looks/ButterflyWingMat",
+        albedo_path=baked["butterfly_wing"],
+        opacity_path=baked["butterfly_wing"],
+        opacity_threshold=0.15,
+        base_color=(0.25, 0.68, 0.96), roughness=0.35, wrap_mode="clamp",
+    )
+    mat_dragonfly = create_pbr_material(
+        stage, "/World/Looks/DragonflyMat",
+        base_color=(0.12, 0.62, 0.66), roughness=0.22, metallic=0.65,
+    )
+    mat_beetle = create_pbr_material(
+        stage, "/World/Looks/BeetleMat",
+        base_color=(0.14, 0.10, 0.06), roughness=0.24, metallic=0.55,
+    )
+    mat_firefly = create_pbr_material(
+        stage, "/World/Looks/FireflyMat",
+        base_color=(0.95, 1.0, 0.35), roughness=0.4, emissive=(8.0, 9.5, 1.8),
     )
     # Crystal-clear non-milky glass (zero bright diffuse haze!)
     mat_glass = create_pbr_material(
@@ -1959,16 +2523,18 @@ def build_sanctuary_stage(out_path: Path) -> Path:
     UsdGeom.Xform.Define(stage, "/World/Environment")
     _build_terrain(stage, mat_forest)
     _build_outer_horizon(stage, mat_outer_ground, mat_branch_bark)
-    _build_stream(stage, mat_pebbles, mat_water)
+    _build_stream(stage, mat_pebbles, mat_water, mat_foam, mat_plinth)
     _build_fence(stage, mat_fence, mat_wood_trim_out)
     _build_cabin(
         stage, mat_wood_in, mat_wood_siding, mat_wood_wall_in,
         mat_wood_trim_out, mat_wood_trim_in, mat_stone, mat_plinth,
         mat_firebrick, mat_walnut, mat_glass, mat_flame, mat_char_log,
         mat_coal, mat_iron, mat_terracotta, mat_roof, mat_brass,
+        mat_rug, mat_fleece, mat_rope, mat_smoke, mat_branch_bark,
     )
-    _build_trees_and_props(stage, mat_trunk_bark, mat_branch_bark, mat_wound, mat_gum)
+    _build_trees_and_props(stage, mat_trunk_bark, mat_branch_bark, mat_wound, mat_gum, mat_fungi)
     _build_harvestable_fruits(stage, mat_stem)
+    _build_fauna(stage, mat_wing, mat_dragonfly, mat_beetle, mat_firefly)
     _build_sky(stage)
     _build_troop_and_cameras(stage)
 

@@ -2,7 +2,7 @@
 
 **Hyperrealistic OpenUSD / NVIDIA Isaac Sim 6.3 3D habitat, full 5-channel CC0/MIT-0/Public Domain PBR asset pipeline, and canonical 40-bone articulated marmoset + 36-bone caregiver rigs — streaming lossless stereo vision and physics state over `SanctuaryTransport` to [`Vibin6up/Holofield`](https://github.com/Vibin6up/Holofield) brains.**
 
-> **Status: `v0.4.0` — Wave A Photorealism Overhaul Complete** (hardware-instanced split CC0 flora/rocks/fruits with cabin exclusion, organic root-buttressed spline trees with seamless bark-to-moss blend & `Bark007` secondary forks, rolling outer woodland horizon + 32 instanced perimeter trees + RTX distance fog, baked `2K` multi-zone terrain composite with contact AO, terrain-following slatted fence, full cabin millwork (raised porch, posts, rafter tails, fascia, ridge cap, ceiling/collar ties, foundation plinth, honey-pine interior walls, timber mantel, soot firebrick, clear glass, mounted lantern), feathered RGBA flame cards + night hearth-bounce GI, real Lagarde rain wetness via `UsdUVTexture.scale` + `clearcoat`, continuous circadian sun/moon arc + `dikhololo_night_2k.hdr` + upper-hemisphere NASA 4K `StarDome`, and Warp rain-streak quads / fluttering snow; **`22.03 FPS` / `3,682 MiB` VRAM / `22/22` tests passing**).
+> **Status: `v0.5.0` — Wave B Living Ecology, Watertight Stream, Cabin Enrichment & Live Isaac Sim 6.3 Browser Portal Complete** (watertight 6-vert U-shaped boulder-lined stream with procedural capillary wave normals, shoreline foam & stepping stones, woven hearth rug, plush nest cushion, firewood stack & iron hearth tools, primate-safe slatted climbing ramps & braided sisal ropes, east eave gutter & downspout into rain barrel, window planter & coir doormat, delicate chimney smoke wisps, catenary lianas & shelf bracket fungi, animated micro-fauna [5 Morpho butterflies, 2 stream dragonflies, 6 bark beetles, 24 dusk/night fireflies], phased canopy wind-sway, eave rain drips, snow-cover frost tint, and a live interactive Isaac Sim `6.3` browser portal with `setPointerCapture` drag-orbit & 4 continuous `Holofield` brains; **`18.65 FPS` / `3,555 MiB` VRAM / `25/25` tests passing**).
 
 ---
 
@@ -24,7 +24,8 @@ Both communicate strictly over `SanctuaryTransport` (local double-buffered `/dev
 - [x] **Stage S3** (`v0.2.0`, this repo): **NVIDIA Isaac Sim `6.3.0.0`** OpenUSD `15m × 15m` Sanctuary (cabin + hinged `RevoluteJoint` pet-flap door + permanent warm hearth + 3 climbable mossy trees with `Capsule` colliders + 3 bushes + 9 rigid-body fruits + water stream + 15-min sun/moon/stars circadian sky + GPU Warp roof-occluded rain/snow & Lagarde wetness + single-pass `render_product_tiled` `8×64×64` stereo eyes + `UsdSkel` expression hook `apply_expression_weights()`).
 - [x] **Stage S4** (`v0.3.0`, this repo): Hierarchical Primate Diagonal-Sequence CPG + Analytical 2-Bone IK + Metric Stereo Eye-Vergence + 7-Bone Tail Spring-Damper + Live `UsdSkel.Animation` (`q_final = q_rest * q_delta`) + thread-safe `TCP_NODELAY` closed-loop server running **4 trained `Holofield` `EmbodiedMarmoset3D` brains** (`64×64` lossless RGB, zero symbolic coordinates).
 - [x] **Stage S4.5 / Wave A** (`v0.3.1`–`v0.4.0`, this repo): Full **5-channel PBR**, **`33/33` CC0/PD assets**, split & hardware-instanced flora/boulders/fruits (`+850k` dup tris eliminated, zero grass clipping), organic spline trees with root flares & seamless `bark_moss` blend, gouged bark scars with dripping amber gum, outer woodland terrain berm + 32 instanced perimeter trees + RTX fog, terrain-following horizontal slatted fence, cabin architectural shell (fascia/rafter tails/ridge/ceiling/collar ties/plinth/raised porch/posts), honey-pine interior walls, soot firebrick + timber mantel + chimney cap, feathered RGBA flame cards (`doNotCastShadows=True`), mounted `PorchLantern` with iron bracket & candle core, real Lagarde rain wetness (`UsdUVTexture.scale` + `clearcoat`), continuous circadian sun/moon arc + `dikhololo_night_2k.hdr` + upper-hemisphere NASA 4K `StarDome`, night hearth-bounce GI, persistent Warp GPU precipitation with rain-streak quads & fluttering snow, and **~100° wide-FOV stereo primate eyes**.
-- [ ] **Stage S5**: Dual-3090 offload over direct-LAN TCP + live Phase 4 Audio/Voice.
+- [x] **Stage S5 / Wave B** (`v0.5.0`, this repo): Watertight 6-vert U-shaped boulder-lined stream + procedural capillary ripple normals + shoreline foam + stepping stones; lived-in cabin interior (woven hearth rug, fleece nest cushion, firewood stack, wrought-iron tools, climbing ramps & braided sisal rope) & exterior storytelling (eave gutter + downspout into `Bucket_0`, coir doormat, window planter); living animation (flames, sparks, chimney smoke, butterflies, dragonflies, bark beetles, dusk/night fireflies, canopy wind-sway, eave rain drips, snow frost tint); and live **Isaac Sim `6.3` interactive browser portal** (`sanctuary/portal_server.py`, `scripts/run_sanctuary_s5_portal.py`, `setPointerCapture` drag-orbit, WASD/QE, camera/weather/time/door/pause controls, stereo retina strip, concurrent TCP brain streaming).
+- [ ] **Stage S6**: Dual-3090 offload over direct-LAN TCP + live Phase 4 Audio/Voice.
 
 ---
 
@@ -42,7 +43,7 @@ uv pip install --python .venv-sanctuary/bin/python -e ".[dev]"
 blender --background --python scripts/build_marmoset_rig.py -- --out-dir assets/generated
 blender --background --python scripts/build_caregiver_rig.py -- --out-dir assets/generated
 
-# 4. Run Stage S2 + S3 + S4 verification gates (22/22 PASS)
+# 4. Run Stage S2 + S3 + S4 + S5 verification gates (25/25 PASS)
 .venv-sanctuary/bin/pytest tests/ -v
 
 # 5. Build OpenUSD 15m x 15m Sanctuary & render Isaac Sim 6.3 RTX snapshots
@@ -52,6 +53,16 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
 LD_LIBRARY_PATH="$HOME/.local/opt/blender-4.2.23-linux-x64/lib/mesa" \
 OMNI_KIT_ACCEPT_EULA=YES ACCEPT_EULA=Y \
 .venv-isaac/bin/python scripts/run_sanctuary_s3.py --snapshot-dir assets/generated/s3_renders
+```
+
+### Verified Wave B / Stage S5 RTX 3090 Benchmark (`v0.5.0`, `Isaac Sim 6.3.0.0`, Driver `620.73.04`, CUDA `13`)
+- **4-Camera Snapshot Bench:** `8` stereo `64×64` wide-FOV (`~100°`) eyes + `1280×720` Visitor RTX + `960×540` Cabin Interior RTX + `960×540` Stream Showcase RTX + PhysX 5 + GPU Warp `cuda:0`
+- **Wave B Metrics:** **`18.65 FPS`** steady-state | **`3,555 MiB` / `24,576 MiB`** VRAM (`>20 GiB` headroom) | **`25/25` pytest gates passing** in `1.03 s`
+- **Live Portal (2 RenderProducts):** `1024×576` interactive free-orbit viewport + `8×64×64` tiled stereo eye feed + concurrent `TCP_NODELAY` brain loop
+
+```bash
+# 7. Launch live interactive Isaac Sim 6.3 browser portal with 4 continuous Holofield brains
+python3 scripts/run_sanctuary_s5_portal.py --http-port 8767 --tcp-port 9876 --with-brains
 ```
 
 ### Verified Wave A RTX 3090 Benchmark (`v0.4.0`, `Isaac Sim 6.3.0.0`, Driver `620.73.04`, CUDA `13`)
