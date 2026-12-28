@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -57,12 +58,29 @@ def test_s3_01_usd_stage_structure() -> None:
     hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
     assert hearth_light.IsA(UsdLux.SphereLight)
 
-    # 3 climbable trees with Capsule colliders
+    # 3 climbable trees with Capsule colliders, instanced leafy boughs (no sphere blobs) & 9 bark gum patches
     colliders = [
         p for p in stage.Traverse()
         if str(p.GetPath()).startswith("/World/Trees/") and p.IsA(UsdGeom.Capsule) and p.HasAPI(UsdPhysics.CollisionAPI)
     ]
     assert len(colliders) >= 12, f"Expected >=12 tree/branch capsule colliders, got {len(colliders)}"
+    sphere_canopies = [
+        p for p in stage.Traverse()
+        if str(p.GetPath()).startswith("/World/Trees/") and p.GetName().startswith("Canopy_") and p.IsA(UsdGeom.Sphere)
+    ]
+    assert len(sphere_canopies) == 0, f"Unexpected legacy sphere canopies: {sphere_canopies}"
+    instanced_boughs = [
+        p for p in stage.Traverse()
+        if str(p.GetPath()).startswith("/World/Trees/")
+        and (p.GetName().startswith("CanopyBough_") or p.GetName().startswith("CanopyCrown_"))
+        and p.IsInstanceable()
+    ]
+    assert len(instanced_boughs) >= 18, f"Expected >=18 instanced foliage canopy boughs, got {len(instanced_boughs)}"
+    gum_patches = [
+        p for p in stage.Traverse()
+        if str(p.GetPath()).startswith("/World/Trees/") and p.GetAttribute("holofield:gumPatch").Get() is True
+    ]
+    assert len(gum_patches) >= 9, f"Expected >=9 amber bark gum patches, got {len(gum_patches)}"
 
     # 9 dynamic rigid-body fruits
     fruits = [
@@ -78,12 +96,18 @@ def test_s3_01_usd_stage_structure() -> None:
     assert stage.GetPrimAtPath("/World/Sky/MoonLight").IsA(UsdLux.DistantLight)
     assert stage.GetPrimAtPath("/World/Sky/SkyDome").IsA(UsdLux.DomeLight)
 
-    # 4 marmosets + 8 stereo eye cameras + VisitorCam
+    # 4 marmosets + 8 wide-FOV (~100 deg) stereo eye cameras + VisitorCam
     eye_cams = [
         p for p in stage.Traverse()
         if p.IsA(UsdGeom.Camera) and str(p.GetPath()).startswith("/World/Troop/")
     ]
     assert len(eye_cams) == 8, f"Expected 8 stereo eye cameras, got {len(eye_cams)}"
+    for cp in eye_cams:
+        cam = UsdGeom.Camera(cp)
+        fl = float(cam.GetFocalLengthAttr().Get())
+        ha = float(cam.GetHorizontalApertureAttr().Get())
+        hfov_deg = math.degrees(2.0 * math.atan(ha / (2.0 * fl)))
+        assert 95.0 <= hfov_deg <= 105.0, f"{cp.GetPath()} H-FOV {hfov_deg:.2f} deg outside [95, 105]"
     assert stage.GetPrimAtPath("/World/Cameras/VisitorCam").IsA(UsdGeom.Camera)
 
 

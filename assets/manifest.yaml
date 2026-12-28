@@ -263,6 +263,36 @@ assets:
     role: stream_porch_bucket
     source_url: https://polyhaven.com/a/wooden_bucket_01
 
+  - id: shrub_02
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: tree_canopy_sapling_foliage
+    source_url: https://polyhaven.com/a/shrub_02
+
+  - id: shrub_04
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: lush_bush_foliage
+    source_url: https://polyhaven.com/a/shrub_04
+
+  - id: pachira_aquatica_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: tropical_canopy_understory_foliage
+    source_url: https://polyhaven.com/a/pachira_aquatica_01
+
   # ── Circadian Sky HDRIs (Poly Haven, CC0) ──────────────────────────────
   - id: epping_forest_01
     category: hdris

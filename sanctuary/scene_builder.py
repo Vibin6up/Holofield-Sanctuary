@@ -825,9 +825,13 @@ def _build_trees_and_props(
     stage: Usd.Stage,
     bark_mat: UsdShade.Material,
     moss_mat: UsdShade.Material,
-    leaf_mat: UsdShade.Material,
+    gum_mat: UsdShade.Material,
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Trees")
+    bough_a = PROPS_DIR / "canopy_bough_a.usdc"
+    bough_b = PROPS_DIR / "canopy_bough_b.usdc"
+    bush_04 = PROPS_DIR / "shrub_single_04.usdc"
+
     tree_specs = [
         (1.3, 3.3, 1.00),
         (-0.4, -4.1, 0.92),
@@ -837,13 +841,16 @@ def _build_trees_and_props(
         tz = _terrain_height(tx, ty) - 0.05
         tpath = f"/World/Trees/Tree_{i}"
         UsdGeom.Xform.Define(stage, tpath)
+        r0_t = 0.28 * sc
+        r1_t = 0.16 * sc
+        h_t = 3.2 * sc
         _add_tapered_limb(
             stage,
             f"{tpath}/Trunk",
             (tx, ty, tz),
-            (tx + 0.12 * sc, ty - 0.08 * sc, tz + 3.2 * sc),
-            0.28 * sc,
-            0.16 * sc,
+            (tx + 0.12 * sc, ty - 0.08 * sc, tz + h_t),
+            r0_t,
+            r1_t,
             bark_mat,
             collider_path=f"{tpath}/Trunk_Collider",
         )
@@ -857,7 +864,38 @@ def _build_trees_and_props(
             0.26 * sc,
             moss_mat,
         )
-        # 3 forked climbable branches with explicit Capsule colliders
+
+        # 3 translucent amber bark gum exudate patches per tree (9 total; marmosets are gummivores!)
+        for g_idx, (gh_frac, az_deg) in enumerate(((0.62, -140.0), (1.08, -70.0), (1.52, 20.0))):
+            gh = gh_frac * sc
+            frac = min(1.0, max(0.0, gh / h_t))
+            cx_g = tx + 0.12 * sc * frac
+            cy_g = ty - 0.08 * sc * frac
+            cz_g = tz + gh
+            r_h = r0_t + (r1_t - r0_t) * frac
+            az = math.radians(az_deg + i * 32.0)
+            gx = cx_g + math.cos(az) * (r_h - 0.004)
+            gy = cy_g + math.sin(az) * (r_h - 0.004)
+            gp = UsdGeom.Xform.Define(stage, f"{tpath}/GumPatch_{g_idx}")
+            gprim = gp.GetPrim()
+            gprim.CreateAttribute("holofield:gumPatch", Sdf.ValueTypeNames.Bool).Set(True)
+            gprim.CreateAttribute("holofield:gumPos", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(gx, gy, cz_g))
+            gxf = UsdGeom.Xformable(gprim)
+            gxf.AddTranslateOp().Set(Gf.Vec3d(gx, gy, cz_g))
+            gxf.AddRotateZOp().Set(math.degrees(az))
+            for b_i, (boff, bscale) in enumerate((
+                ((0.0, 0.0, 0.0), (0.022, 0.034, 0.052)),
+                ((0.004, 0.026, -0.044), (0.014, 0.018, 0.032)),
+                ((0.002, -0.024, 0.030), (0.013, 0.019, 0.026)),
+            )):
+                bead = UsdGeom.Sphere.Define(stage, f"{tpath}/GumPatch_{g_idx}/Bead_{b_i}")
+                bead.CreateRadiusAttr(1.0)
+                bxf = UsdGeom.Xformable(bead.GetPrim())
+                bxf.AddTranslateOp().Set(Gf.Vec3d(*boff))
+                bxf.AddScaleOp().Set(Gf.Vec3f(*bscale))
+                _bind_mat(bead.GetPrim(), gum_mat)
+
+        # 3 forked climbable branches with explicit Capsule colliders + instanced CC0 leafy boughs
         branch_offsets = [
             ((0.05, 0.0, 1.85), (1.35, 0.65, 2.75), 0.12, 0.07),
             ((0.08, -0.04, 2.15), (-1.15, 0.92, 3.05), 0.11, 0.065),
@@ -876,30 +914,41 @@ def _build_trees_and_props(
                 bark_mat,
                 collider_path=f"{tpath}/Branch_{j}_Collider",
             )
-            # Layered irregular mossy-green foliage clusters instead of single smooth sphere
-            for ci, (dx, dy, dz, rad) in enumerate((
-                (0.0, 0.0, 0.40, 0.62),
-                (0.38, 0.24, 0.28, 0.46),
-                (-0.32, -0.20, 0.52, 0.44),
-                (0.10, -0.34, 0.30, 0.42),
+            # Layered instanced foliage boughs at each branch tip (zero sphere blobs!)
+            for bi, (src_p, off, yaw_d, tilt_x, tilt_y, bsc) in enumerate((
+                (bough_a, (0.04 * sc, 0.04 * sc, 0.14 * sc), (i * 97 + j * 131) % 360, 10.0 * (1 if j % 2 == 0 else -1), 8.0, 1.42 * sc),
+                (bough_b, (-0.12 * sc, -0.08 * sc, 0.24 * sc), (i * 63 + j * 119 + 45) % 360, 72.0, -10.0, 0.72 * sc),
             )):
-                canopy = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_{j}_{ci}")
-                canopy.CreateRadiusAttr(rad * sc)
-                cxf = UsdGeom.Xformable(canopy.GetPrim())
-                cxf.AddTranslateOp().Set(Gf.Vec3d(p1[0] + dx * sc, p1[1] + dy * sc, p1[2] + dz * sc))
-                _bind_mat(canopy.GetPrim(), leaf_mat)
-        # Top crown foliage cluster
-        for ci, (dx, dy, dz, rad) in enumerate((
-            (0.0, 0.0, 3.60, 0.85),
-            (0.45, 0.30, 3.45, 0.62),
-            (-0.42, -0.28, 3.50, 0.64),
+                if not src_p.exists():
+                    continue
+                bp = UsdGeom.Xform.Define(stage, f"{tpath}/CanopyBough_{j}_{bi}")
+                bprim = bp.GetPrim()
+                bprim.GetReferences().AddReference(str(src_p))
+                bprim.SetInstanceable(True)
+                bxf = UsdGeom.Xformable(bprim)
+                bxf.AddTranslateOp().Set(Gf.Vec3d(p1[0] + off[0], p1[1] + off[1], p1[2] + off[2]))
+                bxf.AddRotateZOp().Set(float(yaw_d))
+                bxf.AddRotateXOp().Set(float(tilt_x))
+                bxf.AddRotateYOp().Set(float(tilt_y))
+                bxf.AddScaleOp().Set(Gf.Vec3f(bsc, bsc, bsc))
+
+        # 3 layered instanced crown foliage boughs per tree
+        for ci, (src_p, off, yaw_d, tilt_x, bsc) in enumerate((
+            (bough_a, (0.0, 0.0, 3.10 * sc), (i * 75) % 360, 8.0, 1.55 * sc),
+            (bough_b, (0.28 * sc, 0.16 * sc, 3.30 * sc), (i * 75 + 120) % 360, 68.0, 0.78 * sc),
+            (bough_a, (-0.26 * sc, -0.18 * sc, 3.40 * sc), (i * 75 + 240) % 360, -12.0, 1.40 * sc),
         )):
-            crown = UsdGeom.Sphere.Define(stage, f"{tpath}/Canopy_Crown_{ci}")
-            crown.CreateRadiusAttr(rad * sc)
-            UsdGeom.Xformable(crown.GetPrim()).AddTranslateOp().Set(
-                Gf.Vec3d(tx + (0.12 + dx) * sc, ty + (-0.08 + dy) * sc, tz + dz * sc)
-            )
-            _bind_mat(crown.GetPrim(), leaf_mat)
+            if not src_p.exists():
+                continue
+            cp = UsdGeom.Xform.Define(stage, f"{tpath}/CanopyCrown_{ci}")
+            cprim = cp.GetPrim()
+            cprim.GetReferences().AddReference(str(src_p))
+            cprim.SetInstanceable(True)
+            cxf = UsdGeom.Xformable(cprim)
+            cxf.AddTranslateOp().Set(Gf.Vec3d(tx + 0.12 * sc + off[0], ty - 0.08 * sc + off[1], tz + off[2]))
+            cxf.AddRotateZOp().Set(float(yaw_d))
+            cxf.AddRotateXOp().Set(float(tilt_x))
+            cxf.AddScaleOp().Set(Gf.Vec3f(bsc, bsc, bsc))
 
     # Converted CC0 props (stump, shrubs, mossy boulders)
     UsdGeom.Xform.Define(stage, "/World/Props")
@@ -945,6 +994,22 @@ def _build_trees_and_props(
         xf.AddTranslateOp().Set(Gf.Vec3d(*pos))
         xf.AddRotateZOp().Set(float(yaw))
         xf.AddScaleOp().Set(Gf.Vec3f(sc, sc, sc))
+
+    # 3 instanced lush tropical understory bushes near stream edge & fence corners
+    if bush_04.exists():
+        for b_idx, (bx, by, bsc, byaw) in enumerate((
+            (2.65, 2.55, 1.15, 25.0),
+            (4.85, -0.95, 1.10, 140.0),
+            (-2.55, 3.35, 1.20, 75.0),
+        )):
+            bp = UsdGeom.Xform.Define(stage, f"/World/Props/TropBush_{b_idx}")
+            bprim = bp.GetPrim()
+            bprim.GetReferences().AddReference(str(bush_04))
+            bprim.SetInstanceable(True)
+            bxf = UsdGeom.Xformable(bprim)
+            bxf.AddTranslateOp().Set(Gf.Vec3d(bx, by, _terrain_height(bx, by)))
+            bxf.AddRotateZOp().Set(float(byaw))
+            bxf.AddScaleOp().Set(Gf.Vec3f(bsc, bsc, bsc))
 
 
 def _build_harvestable_fruits(stage: Usd.Stage) -> None:
@@ -1066,13 +1131,14 @@ def _build_troop_and_cameras(stage: Usd.Stage) -> None:
         xf.AddTranslateOp().Set(Gf.Vec3d(*pos))
         xf.AddRotateZOp().Set(float(yaw_deg))
 
-        # Stereo eye cameras (aligned with canonical eye_L/eye_R facing +Y local!)
+        # Stereo eye cameras (aligned with canonical eye_L/eye_R facing +Y local, ~100 deg H-FOV!)
         for side, ex in (("L", -0.018), ("R", 0.018)):
             cam = UsdGeom.Camera.Define(stage, f"/World/Troop/{name}/eye_{side}_cam")
-            cam.CreateFocalLengthAttr(14.0)
+            cam.CreateFocalLengthAttr(8.8)
             cam.CreateHorizontalApertureAttr(20.955)
             cam.CreateVerticalApertureAttr(20.955)
-            cam.CreateClippingRangeAttr(Gf.Vec2f(0.05, 80.0))
+            cam.CreateFStopAttr(0.0)
+            cam.CreateClippingRangeAttr(Gf.Vec2f(0.04, 80.0))
             cxf = UsdGeom.Xformable(cam.GetPrim())
             cxf.AddTranslateOp().Set(Gf.Vec3d(ex, 0.088, 0.376))
             # Camera local -Z points along character +Y
@@ -1224,12 +1290,18 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         base_color=(0.14, 0.29, 0.10), roughness=0.82, uv_scale=(3.5, 3.5), outdoor_wettable=True,
     )
 
+    mat_gum = create_pbr_material(
+        stage, "/World/Looks/AmberTreeGum",
+        base_color=(0.76, 0.36, 0.05), roughness=0.08, clearcoat=1.0, clearcoat_roughness=0.03,
+        opacity=0.72, ior=1.54,
+    )
+
     UsdGeom.Xform.Define(stage, "/World/Environment")
     _build_terrain(stage, mat_forest)
     _build_stream(stage, mat_pebbles, mat_water)
     _build_fence(stage, mat_fence, mat_wood_trim)
     _build_cabin(stage, mat_wood_in, mat_wood_siding, mat_wood_trim, mat_stone, mat_glass, mat_fire, mat_roof, mat_brass)
-    _build_trees_and_props(stage, mat_bark, mat_moss, mat_leaf)
+    _build_trees_and_props(stage, mat_bark, mat_moss, mat_gum)
     _build_harvestable_fruits(stage)
     _build_sky(stage)
     _build_troop_and_cameras(stage)

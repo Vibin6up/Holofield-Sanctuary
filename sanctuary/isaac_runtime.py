@@ -105,10 +105,13 @@ def run_s3(
         }
     )
 
+    import carb.settings  # type: ignore[import-not-found]
     import omni.replicator.core as rep  # type: ignore[import-not-found]
     import omni.timeline  # type: ignore[import-not-found]
     import omni.usd  # type: ignore[import-not-found]
     from pxr import Gf, UsdGeom, UsdLux, UsdShade  # type: ignore[import-not-found]
+
+    carb.settings.get_settings().set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
 
     from sanctuary.env_sensors import (
         SanctuaryEnvSensors,
@@ -478,10 +481,13 @@ def run_s4_tcp_server(
         }
     )
 
+    import carb.settings  # type: ignore[import-not-found]
     import omni.replicator.core as rep  # type: ignore[import-not-found]
     import omni.timeline  # type: ignore[import-not-found]
     import omni.usd  # type: ignore[import-not-found]
     from pxr import Gf, UsdGeom, UsdLux  # type: ignore[import-not-found]
+
+    carb.settings.get_settings().set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
 
     from sanctuary.env_sensors import (
         SanctuaryEnvSensors,
