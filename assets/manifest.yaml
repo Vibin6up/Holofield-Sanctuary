@@ -1,0 +1,228 @@
+# Holofield-Sanctuary Curated Asset Manifest
+# STRICT ALLOWLIST: Every entry MUST be CC0, MIT-0, or Public Domain.
+# No downloaded binary assets are committed to git (see .gitignore).
+
+schema_version: 1
+target_world_meters: [15.0, 15.0]
+allowed_licenses:
+  - CC0
+  - MIT-0
+  - Public Domain
+
+assets:
+  # ── Hero PBR Surfaces (Poly Haven, CC0) ────────────────────────────────
+  - id: plank_flooring_02
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: cabin_floor_and_walls
+    source_url: https://polyhaven.com/a/plank_flooring_02
+
+  - id: mossy_stone_wall
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: cabin_hearth_and_chimney
+    source_url: https://polyhaven.com/a/mossy_stone_wall
+
+  - id: forest_floor
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: outdoor_ground_base
+    source_url: https://polyhaven.com/a/forest_floor
+
+  - id: bark_brown_01
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: tree_trunk_primary
+    source_url: https://polyhaven.com/a/bark_brown_01
+
+  - id: river_small_rocks
+    category: textures
+    provider: polyhaven
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: stream_bed_and_banks
+    source_url: https://polyhaven.com/a/river_small_rocks
+
+  # ── Complementary PBR Surfaces (ambientCG, CC0) ────────────────────────
+  - id: Bark007
+    category: textures
+    provider: ambientcg
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: climbable_branch_bark
+    source_url: https://ambientcg.com/view?id=Bark007
+
+  - id: Moss002
+    category: textures
+    provider: ambientcg
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: climbable_branch_moss
+    source_url: https://ambientcg.com/view?id=Moss002
+
+  - id: Ground037
+    category: textures
+    provider: ambientcg
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: outdoor_soil_blend
+    source_url: https://ambientcg.com/view?id=Ground037
+
+  - id: Rock030
+    category: textures
+    provider: ambientcg
+    asset_type: texture
+    license: CC0
+    default_res: 2k
+    max_res: 2k
+    role: stream_boulders_hearth_stones
+    source_url: https://ambientcg.com/view?id=Rock030
+
+  # ── Harvestable Fruits & Nature Props (Poly Haven glTF, CC0) ───────────
+  - id: food_apple_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: harvestable_fruit_apple
+    source_url: https://polyhaven.com/a/food_apple_01
+
+  - id: bananas
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: harvestable_fruit_banana
+    source_url: https://polyhaven.com/a/bananas
+
+  - id: food_pears_asian_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 1k
+    max_res: 2k
+    role: harvestable_fruit_pear
+    source_url: https://polyhaven.com/a/food_pears_asian_01
+
+  - id: tree_stump_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 2k
+    max_res: 2k
+    role: outdoor_perch_stump
+    source_url: https://polyhaven.com/a/tree_stump_01
+
+  - id: shrub_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 2k
+    max_res: 2k
+    role: berry_fruit_bush
+    source_url: https://polyhaven.com/a/shrub_01
+
+  - id: rock_moss_set_01
+    category: models
+    provider: polyhaven
+    asset_type: model
+    license: CC0
+    default_res: 2k
+    max_res: 2k
+    role: mossy_rocks_stream_edge
+    source_url: https://polyhaven.com/a/rock_moss_set_01
+
+  # ── Circadian Sky HDRIs (Poly Haven, CC0) ──────────────────────────────
+  - id: epping_forest_01
+    category: hdris
+    provider: polyhaven
+    asset_type: hdri
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: sky_daylight
+    source_url: https://polyhaven.com/a/epping_forest_01
+
+  - id: belfast_sunset_puresky
+    category: hdris
+    provider: polyhaven
+    asset_type: hdri
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: sky_golden_hour
+    source_url: https://polyhaven.com/a/belfast_sunset_puresky
+
+  - id: dikhololo_night
+    category: hdris
+    provider: polyhaven
+    asset_type: hdri
+    license: CC0
+    default_res: 2k
+    max_res: 4k
+    role: sky_night
+    source_url: https://polyhaven.com/a/dikhololo_night
+
+  # ── Astronomical Celestial Maps (NASA SVS, Public Domain) ──────────────
+  - id: nasa_starmap_2020_4k
+    category: celestial
+    provider: direct_url
+    asset_type: sky_map
+    license: Public Domain
+    url: https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004800/a004851/starmap_2020_4k.exr
+    filename: starmap_2020_4k.exr
+    role: night_starfield_dome
+    source_url: https://svs.gsfc.nasa.gov/4851
+
+  - id: nasa_moon_lroc_2k
+    category: celestial
+    provider: direct_url
+    asset_type: texture
+    license: Public Domain
+    url: https://assets.science.nasa.gov/dynamicimage/assets/science/cds/svs/a000000/a004700/a004720/lroc_color_2k.jpg
+    filename: lroc_color_2k.jpg
+    role: moon_albedo
+    source_url: https://svs.gsfc.nasa.gov/4720
+
+  # ── Optional NVIDIA SimReady OpenPBR Materials (MIT-0) ─────────────────
+  - id: simready_liquids_v020
+    category: materials
+    provider: direct_url
+    asset_type: archive_zip
+    license: MIT-0
+    optional: true
+    url: https://github.com/NVIDIA-Omniverse/PhysicalAI-SimReady-Materials/releases/download/v0.2.0/Liquids.zip
+    filename: Liquids.zip
+    role: stream_water_openpbr
+    source_url: https://github.com/NVIDIA-Omniverse/PhysicalAI-SimReady-Materials/releases/tag/v0.2.0

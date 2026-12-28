@@ -1,0 +1,35 @@
+# Python & virtual environments
+.venv*/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Downloaded & generated sanctuary binary assets (fetched/built via scripts/)
+assets/downloaded/
+assets/generated/
+assets/cache/
+assets/**/*.blend1
+assets/**/*.hdr
+assets/**/*.exr
+assets/**/*.zip
+assets/**/*.tar*
+assets/**/*.usdc
+assets/**/*.usd
+assets/**/*.usda
+assets/**/*.glb
+assets/**/*.gltf
+assets/**/*.bin
+assets/**/*.png
+assets/**/*.jpg
+assets/**/*.jpeg
+assets/**/*.tif
+assets/**/*.tiff
+
+# Local tools & state
+tools/
+.DS_Store
+*.log

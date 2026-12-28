@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holofield-sanctuary"
+version = "0.1.0"
+description = "OpenUSD / Isaac Sim 5.1 3D habitat, CC0/MIT-0 asset fetcher, and 40-bone articulated marmoset/caregiver rigs for Holofield brains."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "requests>=2.31",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "trimesh>=4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "usd-core>=24.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["rigs*", "scripts*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+

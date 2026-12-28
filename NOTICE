@@ -1,0 +1,47 @@
+Holofield-Sanctuary
+Copyright 2026 Vibin6up
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+========================================================================
+Third-Party Asset & Reference Attributions (Not Vendored in Git)
+========================================================================
+
+All downloadable 3D textures, models, HDRIs, and sky maps referenced by
+`assets/manifest.yaml` and fetched on demand by
+`scripts/fetch_sanctuary_assets.py` are strictly limited to permissive
+licenses (`CC0`, `MIT-0`, or `Public Domain`):
+
+- Poly Haven (https://polyhaven.com) — CC0 1.0 Public Domain Dedication
+  (textures, nature/fruit models, and HDRIs fetched via api.polyhaven.com).
+- ambientCG (https://ambientcg.com) — CC0 1.0 Public Domain Dedication
+  (bark, moss, forest floor, and rock PBR maps fetched via ambientcg.com API).
+- NASA Scientific Visualization Studio (https://svs.gsfc.nasa.gov) —
+  Public Domain (Deep Star Maps 2020 celestial starfield & LROC CGI Moon Kit).
+- NVIDIA PhysicalAI-SimReady-Materials (https://github.com/NVIDIA-Omniverse/PhysicalAI-SimReady-Materials)
+  — MIT-0 (optional liquids/fabric/wood OpenPBR/MaterialX release packs).
+
+Conceptual Anatomical & Rigging References:
+
+- PrimatoModelling/marmo3Dpose (Apache-2.0) — Common marmoset
+  (*Callithrix jacchus*) 3D skeletal keypoint proportions used as anatomical
+  validation reference for `rigs/skeleton_schema.py`.
+- MPFB2 / MakeHuman (CC0 1.0 output meshes, textures, and rigs) — Optional
+  human caregiver mesh hook in `scripts/build_caregiver_rig.py`.
+
+Explicit License Exclusions:
+
+This repository does NOT vendor or reference non-commercial (`CC BY-NC*`),
+ShareAlike-tainted, or non-redistributable proprietary asset packs (e.g.,
+ORCA Emerald Square / Sun Temple, BEHAVIOR-1K, HSSD, Fab/Megascans raw packs,
+or Omniverse standalone asset bundles).
