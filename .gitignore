@@ -31,5 +31,6 @@ assets/**/*.tiff
 
 # Local tools & state
 tools/
+.cache/
 .DS_Store
 *.log

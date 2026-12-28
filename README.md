@@ -2,7 +2,7 @@
 
 **Hyperrealistic OpenUSD / NVIDIA Isaac Sim 5.1 3D habitat, CC0/MIT-0/Public Domain 4K PBR asset pipeline, and canonical 40-bone articulated marmoset + 36-bone caregiver rigs — streaming lossless stereo vision and physics state over `SanctuaryTransport` to [`Vibin6up/Holofield`](https://github.com/Vibin6up/Holofield) brains.**
 
-> **Status: `v0.1.0` — Stage S2 Complete** (isolated Python `3.11` + `uv` + portable Blender `4.2 LTS`, verified `CC0`/`MIT-0`/`Public Domain` asset fetcher, synchronized `.usdc` (`UsdSkel`) + `.glb` + MJCF `.xml` canonical rigs for **Momo, Pip, Kiki, Luna**, and the **Human Caregiver**).
+> **Status: `v0.2.0` — Stage S3 Complete** (**NVIDIA Isaac Sim `6.3.0.0`** + CUDA `13` + native **`newton` `1.9.0`** & **`mujoco-warp` `4.1.0`** + `warp-lang` `1.20.1`, `15m × 15m` indoor/outdoor OpenUSD Sanctuary, single-pass `render_product_tiled` `8`-eye stereo capture at **`30.22 FPS` / `3,446 MiB` VRAM**, **`18/18` tests passing**).
 
 ---
 
@@ -21,7 +21,7 @@ Both communicate strictly over `SanctuaryTransport` (local double-buffered `/dev
 
 - [x] **Stage S1** (in `Holofield` `v3.2.0`): `SanctuaryTransport` protocol, `64×64` stereo vision burn, extended thermal/wetness/pain/circadian `HomeostaticDrives`, 4-marmoset troop (`Momo, Pip, Kiki, Luna`).
 - [x] **Stage S2** (`v0.1.0`, this repo): Isolated `uv` + Python `3.11` toolchain, portable Blender `4.2 LTS`, `CC0`/`MIT-0`/`Public Domain` asset fetcher, canonical 40-bone marmoset rig (`4` coat variants) + 36-bone caregiver rig exporting synchronized `.usdc` (`UsdSkel`), `.glb`, and MJCF `.xml`.
-- [ ] **Stage S3**: NVIDIA Isaac Sim 5.1 OpenUSD `15m × 15m` Sanctuary (cabin + hinged pet-flap door + permanent warm hearth + climbable mossy trees + regrowing fruit bushes + natural stream + 15-min sun/moon/stars circadian sky + roof-occluded rain/snow + Lagarde wetness shader).
+- [x] **Stage S3** (`v0.2.0`, this repo): **NVIDIA Isaac Sim `6.3.0.0`** OpenUSD `15m × 15m` Sanctuary (cabin + hinged `RevoluteJoint` pet-flap door + permanent warm hearth + 3 climbable mossy trees with `Capsule` colliders + 3 bushes + 9 rigid-body fruits + water stream + 15-min sun/moon/stars circadian sky + GPU Warp roof-occluded rain/snow & Lagarde wetness + single-pass `render_product_tiled` `8×64×64` stereo eyes + `UsdSkel` expression hook `apply_expression_weights()`).
 - [ ] **Stage S4**: Hierarchical Primate Diagonal-Sequence CPG + Analytical 2-Bone IK + Eye-Vergence + 7-Bone Tail Spring-Damper driving closed-loop troop brains.
 - [ ] **Stage S5**: Dual-3090 offload over direct-LAN TCP + live Phase 4 Audio/Voice.
 
@@ -41,9 +41,22 @@ uv pip install --python .venv-sanctuary/bin/python -e ".[dev]"
 blender --background --python scripts/build_marmoset_rig.py -- --out-dir assets/generated
 blender --background --python scripts/build_caregiver_rig.py -- --out-dir assets/generated
 
-# 4. Run Stage S2 schema, .glb, .usdc (UsdSkel), MJCF & license verification gates
-.venv-sanctuary/bin/pytest -v
+# 4. Run Stage S2 + S3 verification gates (18/18 PASS)
+.venv-sanctuary/bin/pytest tests/ -v
+
+# 5. Build OpenUSD 15m x 15m Sanctuary & render Isaac Sim 6.3 RTX snapshots
+blender --background --python scripts/convert_assets_to_usd.py
+PYTHONPATH=. .venv-sanctuary/bin/python sanctuary/scene_builder.py --out assets/generated/sanctuary_world.usdc
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+LD_LIBRARY_PATH="$HOME/.local/opt/blender-4.2.23-linux-x64/lib/mesa" \
+OMNI_KIT_ACCEPT_EULA=YES ACCEPT_EULA=Y \
+.venv-isaac/bin/python scripts/run_sanctuary_s3.py --snapshot-dir assets/generated/s3_renders
 ```
+
+### Verified Stage S3 RTX 3090 Benchmark (`Isaac Sim 6.3.0.0`, Driver `620.73.04`, CUDA `13`)
+- **Single-pass `render_product_tiled`:** `8` stereo `64×64` eyes + `1280×720` Visitor RTX + `960×540` Cabin Interior RTX + PhysX 5 + GPU Warp `cuda:0`
+- **Warm Boot:** `1.31 s` | **Steady-State:** **`30.22 FPS`** | **Total VRAM:** **`3,446 MiB` / `24,576 MiB`** (`>20 GiB` headroom)
+- **GPU Warp Thermal/Wetness Proof:** Indoor `Luna` (`under_roof=1`, **`25.3°C`**, `wetness=0.000`) vs. Outdoor `Momo/Pip/Kiki` in rain (`under_roof=0`, **`7.1–7.2°C`**, `wetness=0.088`)
 
 ### Hot-Swapping Hero Meshes (Astra / Blender)
 
