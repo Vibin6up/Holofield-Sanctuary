@@ -84,8 +84,15 @@ def _gpu_vram_used_mb() -> float:
 
 
 def _configure_rtx_settings(settings) -> None:
-    """Enable fractional cutout opacity for crisp leaves & subtle RTX distance fog."""
+    """Enable cutout opacity, crisp water reflections/refraction, DLSS Quality & distance fog."""
     settings.set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
+    settings.set_bool("/rtx/reflections/enabled", True)
+    settings.set_int("/rtx/reflections/maxReflectionBounces", 2)
+    settings.set_float("/rtx/reflections/maxRoughness", 0.35)
+    settings.set_bool("/rtx/translucency/enabled", True)
+    settings.set_int("/rtx/translucency/maxRefractionBounces", 4)
+    settings.set_bool("/rtx/translucency/reflectAtAllBounce", False)
+    settings.set_int("/rtx/post/dlss/execMode", 2)
     settings.set_bool("/rtx/fog/enabled", True)
     settings.set_float("/rtx/fog/fogStartDist", 13.0)
     settings.set_float("/rtx/fog/fogEndDist", 65.0)
@@ -109,11 +116,39 @@ class _EnvironmentRig:
         self.star_dome = stage.GetPrimAtPath("/World/Sky/StarDome")
         self.hearth_light = stage.GetPrimAtPath("/World/Cabin/Hearth/HearthLight")
         self.lantern_light = stage.GetPrimAtPath("/World/Cabin/PorchLantern/LanternLight")
+        self.water_mdl_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/Shader")
         self.water_xform_prim = stage.GetPrimAtPath("/World/Looks/StreamWater/TexTransform")
+        self.water_mesh_prim = stage.GetPrimAtPath("/World/Environment/Stream/WaterSurface")
         self.snow_prim = stage.GetPrimAtPath("/World/Sky/PrecipPoints")
         self.rain_prim = stage.GetPrimAtPath("/World/Sky/RainCurves")
         self.eave_drips_prim = stage.GetPrimAtPath("/World/Sky/EaveDrips")
         self.human_door_hinge = stage.GetPrimAtPath("/World/Cabin/HumanDoorHinge")
+
+        # Cache tessellated WaterSurface base coordinates for fast NumPy wave+normal animation
+        self._water_base_xy = None
+        self._water_u_damp = None
+        self._water_wake = None
+        if self.water_mesh_prim.IsValid():
+            wm = UsdGeom.Mesh(self.water_mesh_prim)
+            pts0 = wm.GetPointsAttr().Get()
+            if pts0 is not None and len(pts0) == 97 * 11:
+                arr = np.array([[float(p[0]), float(p[1]), float(p[2])] for p in pts0], dtype=np.float32)
+                self._water_base_xy = arr[:, :2].copy()
+                # Lateral damping -> 0 at bank edges so mesh stays seamlessly pinned to shoreline
+                u_norm = np.linspace(-1.0, 1.0, 11, dtype=np.float32)[None, :]
+                damp = np.clip(1.0 - (u_norm ** 2), 0.0, 1.0)
+                self._water_u_damp = np.repeat(damp, 97, axis=0).reshape(-1)
+                # Static subtle V-wake envelope downstream of the 4 stepping stones
+                from sanctuary.scene_builder import _stream_x
+                wake = np.zeros(arr.shape[0], dtype=np.float32)
+                for sy, lo in ((-0.25, -0.18), (0.18, 0.16), (0.60, -0.14), (1.02, 0.15)):
+                    stx = _stream_x(sy) + lo
+                    dx = arr[:, 0] - stx
+                    dy = arr[:, 1] - sy  # downstream is -y
+                    behind = np.exp(-((dy + 0.35) ** 2) / 0.22) * (dy < 0.08)
+                    v_arm = np.exp(-((np.abs(dx) - np.maximum(0.0, -dy) * 0.42) ** 2) / 0.012)
+                    wake += 0.0045 * behind * v_arm
+                self._water_wake = wake
 
         self.daylight_fills = [
             (stage.GetPrimAtPath("/World/Cabin/DaylightFill/SouthFill"), 5400.0, "south"),
@@ -361,11 +396,43 @@ class _EnvironmentRig:
                     rl.GetIntensityAttr().Set(180.0)
                     rl.GetColorAttr().Set(Gf.Vec3f(0.48, 0.68, 1.0))
 
-        # Dual-phase stream ripple normal scroll
-        if self.water_xform_prim.IsValid():
+        # Real-time dual-layer flowing stream (MDL normal scroll + 1,067-vert waves & analytical normals)
+        if self.water_mdl_prim.IsValid():
+            tr_in = UsdShade.Shader(self.water_mdl_prim).GetInput("texture_translate")
+            if tr_in:
+                tr_in.Set(Gf.Vec2f(0.04 * math.sin(tick * 0.12), -0.018 * tick))
+        elif self.water_xform_prim.IsValid():
             tx = UsdShade.Shader(self.water_xform_prim).GetInput("translation")
             if tx:
-                tx.Set(Gf.Vec2f(0.03 * math.sin(tick * 0.18), -0.042 * tick))
+                tx.Set(Gf.Vec2f(0.03 * math.sin(tick * 0.18), -0.022 * tick))
+
+        if self._water_base_xy is not None and self.water_mesh_prim.IsValid():
+            from pxr import Vt  # type: ignore[import-not-found]
+            xs = self._water_base_xy[:, 0]
+            ys = self._water_base_xy[:, 1]
+            t_w = float(tick) * 0.14
+            # 3 traveling downstream capillary wave trains (damped to 0 at bank edges!)
+            p1 = 7.5 * ys + 2.8 * xs + t_w * 2.2
+            p2 = 13.0 * ys - 5.4 * xs + t_w * 3.1
+            p3 = 18.5 * ys + 8.2 * xs + t_w * 4.0
+            a1, a2, a3 = 0.0055, 0.0038, 0.0024
+            h = a1 * np.sin(p1) + a2 * np.sin(p2) + a3 * np.sin(p3)
+            dzdx = a1 * 2.8 * np.cos(p1) - a2 * 5.4 * np.cos(p2) + a3 * 8.2 * np.cos(p3)
+            dzdy = a1 * 7.5 * np.cos(p1) + a2 * 13.0 * np.cos(p2) + a3 * 18.5 * np.cos(p3)
+            zs = -0.045 + self._water_u_damp * (h + self._water_wake)
+            # Amplify slope slightly for vivid live sky/tree reflection distortion
+            nx = -dzdx * self._water_u_damp * 1.85
+            ny = -dzdy * self._water_u_damp * 1.85
+            nz = np.ones_like(nx)
+            inv_n = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+            nx *= inv_n
+            ny *= inv_n
+            nz *= inv_n
+            pts_np = np.stack([xs, ys, zs], axis=-1).astype(np.float32)
+            nrm_np = np.stack([nx, ny, nz], axis=-1).astype(np.float32)
+            wm = UsdGeom.Mesh(self.water_mesh_prim)
+            wm.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(pts_np))
+            wm.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(nrm_np))
 
         # Living hearth flames & rising embers
         for fi, (rot_op, sc_op, base_yaw) in enumerate(self.fire_cards):
@@ -657,6 +724,16 @@ def run_s3(
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
 
+    # Pose marmosets into authentic crouched quadrupedal/perch postures for showcase renders!
+    from sanctuary.primate_motor import PrimateMotorController
+    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+    s3_driver = UsdSkelTroopDriver(stage)
+    s3_ctrls = {name: PrimateMotorController(phase_offset=0.25 * idx) for idx, name in enumerate(TROOP_NAMES)}
+    for name in TROOP_NAMES:
+        spd = 0.28 if name in ("pip", "kiki") else 0.0
+        ds = s3_ctrls[name].step(fwd_speed=spd, perched=(name == "luna"), dt=0.06)
+        s3_driver.apply_pose(name, ds, s3_ctrls[name].state.pelvis_dz, s3_ctrls[name].state.eye_local_xyz)
+
     eye_cam_paths = [
         f"/World/Troop/{name}/eye_{side}_cam"
         for name in TROOP_NAMES
@@ -899,6 +976,16 @@ def run_s4_tcp_server(
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
+
+    # Pose marmosets into authentic crouched quadrupedal/perch postures for showcase renders!
+    from sanctuary.primate_motor import PrimateMotorController
+    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+    s3_driver = UsdSkelTroopDriver(stage)
+    s3_ctrls = {name: PrimateMotorController(phase_offset=0.25 * idx) for idx, name in enumerate(TROOP_NAMES)}
+    for name in TROOP_NAMES:
+        spd = 0.28 if name in ("pip", "kiki") else 0.0
+        ds = s3_ctrls[name].step(fwd_speed=spd, perched=(name == "luna"), dt=0.06)
+        s3_driver.apply_pose(name, ds, s3_ctrls[name].state.pelvis_dz, s3_ctrls[name].state.eye_local_xyz)
     driver = UsdSkelTroopDriver(stage)
     controllers = {
         name: PrimateMotorController(phase_offset=0.25 * idx)
@@ -1207,6 +1294,16 @@ def run_s5_portal(
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
+
+    # Pose marmosets into authentic crouched quadrupedal/perch postures for showcase renders!
+    from sanctuary.primate_motor import PrimateMotorController
+    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
+    s3_driver = UsdSkelTroopDriver(stage)
+    s3_ctrls = {name: PrimateMotorController(phase_offset=0.25 * idx) for idx, name in enumerate(TROOP_NAMES)}
+    for name in TROOP_NAMES:
+        spd = 0.28 if name in ("pip", "kiki") else 0.0
+        ds = s3_ctrls[name].step(fwd_speed=spd, perched=(name == "luna"), dt=0.06)
+        s3_driver.apply_pose(name, ds, s3_ctrls[name].state.pelvis_dz, s3_ctrls[name].state.eye_local_xyz)
     driver = UsdSkelTroopDriver(stage)
     controllers = {
         name: PrimateMotorController(phase_offset=0.25 * idx)
@@ -1404,6 +1501,7 @@ def run_s5_portal(
                     outdoor_wet = max(0.0, outdoor_wet - 0.015)
 
             env_rig.set_human_door(1.0 if controls.get("human_door_open", False) else 0.0)
+            driver.human_door_open = bool(controls.get("human_door_open", False))
             env_rig.apply(w, outdoor_wet, tick=tick, step_precip=not paused)
             _update_portal_cam(controls, move_delta)
 
@@ -1433,6 +1531,7 @@ def run_s5_portal(
                     hunger = float(cmd.get("hunger", 0.3))
                     ag_prev = driver.agents[name]
 
+                    lp_phase = 1.0 - (ag_prev.leap_timer / max(1e-3, ag_prev.leap_duration)) if ag_prev.leap_timer > 0.0 else 0.0
                     deltas = controllers[name].step(
                         fwd_speed=fwd,
                         strafe_speed=strafe,
@@ -1442,6 +1541,17 @@ def run_s5_portal(
                         z_fix_m=z_fix,
                         arousal_ne=ne,
                         eating=(ag_prev.eating_timer > 0.0),
+                        drinking=(ag_prev.drinking_timer > 0.0),
+                        in_bush=ag_prev.in_bush,
+                        at_pet_door=ag_prev.at_pet_door,
+                        climbing=ag_prev.climbing,
+                        climb_pitch_rad=ag_prev.climb_pitch_rad,
+                        leaping=(ag_prev.leap_timer > 0.0),
+                        leap_phase=lp_phase,
+                        grooming_role=ag_prev.groom_role,
+                        calling_kind=ag_prev.call_kind,
+                        sleeping=ag_prev.sleeping,
+                        perched=ag_prev.perched,
                         dt=dt,
                     )
                     driver.step_agent(
@@ -1453,16 +1563,43 @@ def run_s5_portal(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=deltas,
+                        pelvis_dz=controllers[name].state.pelvis_dz,
+                        eye_local_xyz=controllers[name].state.eye_local_xyz,
+                        behavior_name=controllers[name].state.behavior.value,
+                        outdoor_temp_c=float(w.outdoor_temp_c),
+                        coat_wet=float(coat_wet[idx]),
+                        sun_elev=float(w.sun_elev),
                         dt=dt,
                     )
                     expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
                     apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
-                    last_actions[name] = str(cmd.get("action", "EXPLORE"))
+                    last_actions[name] = controllers[name].state.behavior.value
                 driver.step_world_props(dt=dt)
                 last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
                 coat_wet = last_env["coat_wetness"]
                 body_temp = last_env["body_temp_c"]
             elif not paused:
+                # Idle breathing, head-cocks, tail wave & innate FAPs stay alive even without brains!
+                for idx, name in enumerate(TROOP_NAMES):
+                    ag_prev = driver.agents[name]
+                    deltas = controllers[name].step(
+                        fwd_speed=0.0,
+                        arousal_ne=0.22,
+                        eating=(ag_prev.eating_timer > 0.0),
+                        drinking=(ag_prev.drinking_timer > 0.0),
+                        grooming_role=ag_prev.groom_role,
+                        calling_kind=ag_prev.call_kind,
+                        sleeping=ag_prev.sleeping,
+                        perched=ag_prev.perched,
+                        dt=dt,
+                    )
+                    driver.apply_pose(
+                        name, deltas,
+                        pelvis_dz=controllers[name].state.pelvis_dz,
+                        eye_local_xyz=controllers[name].state.eye_local_xyz,
+                    )
+                    ag_prev.behavior = controllers[name].state.behavior.value
+                    last_actions[name] = ag_prev.behavior
                 driver.step_world_props(dt=dt)
                 last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
                 coat_wet = last_env["coat_wetness"]
@@ -1537,12 +1674,16 @@ def run_s5_portal(
                         {
                             "name": name.title(),
                             "key": name,
-                            "action": last_actions.get(name, "IDLE"),
+                            "action": last_actions.get(name, "ALERT_PERCH"),
+                            "behavior": driver.agents[name].behavior,
+                            "social_call": driver.agents[name].call_kind,
+                            "groom_role": driver.agents[name].groom_role,
                             "under_roof": bool(int(last_env["under_roof"][i])),
                             "ambient_temp_c": round(float(last_env["ambient_temp_c"][i]), 1),
                             "coat_wetness": round(float(last_env["coat_wetness"][i]), 2),
                             "fruits_eaten": int(driver.agents[name].fruits_eaten),
                             "drinks": int(driver.agents[name].drinks),
+                            "social_calls": int(driver.agents[name].social_calls),
                             "distance_m": round(float(driver.agents[name].distance_m), 2),
                         }
                         for i, name in enumerate(TROOP_NAMES)

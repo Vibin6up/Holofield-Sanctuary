@@ -1,11 +1,15 @@
-"""Live OpenUSD `UsdSkel.Animation` & sanctuary locomotion driver (Stage S4).
+"""Live OpenUSD `UsdSkel.Animation`, obstacle avoidance & innate FAP driver (v0.5.1).
 
-Binds a live `UsdSkel.Animation` onto each marmoset skeleton in the stage, composes
-`q_final = q_rest * q_delta` (preserving exact `t_rest` and `s_rest` so meshes
-never collapse), integrates locomotion across terrain/cabin/pet-door/stream/trees,
-swings the hinged pet-flap door open when a marmoset passes through, tracks
-harvestable fruit consumption + 45 s regrowth, and keeps all 8 stereo eye cameras
-aligned with each marmoset's live head yaw/pitch and stereo vergence.
+Upgrades:
+  - Complete ground & cabin obstacle registry (fixes indoor North/South cabin wall escape,
+    blocks Hearth firebox, FirewoodStack, HearthTools, PorchPosts, Bucket, Caregiver,
+    Tree buttresses, tall Rocks, deep stream bed) with smooth tangential sliding.
+  - Smooth elevation support over PorchStep, SteppingStone_0..3, Stump_0, low Rocks,
+    fallen Branches, SleepingBasket rim & ClimbingRamp_East -> WindowPerch.
+  - Innate Fixed Action Patterns (FAPs): pet-door push & shelter instinct, fruit/gum
+    foraging, dry-bank stream drinking, paired allo-grooming, and phee/trill contact calls.
+  - Live root `pelvis_dz` ground-pinning + posture-synced stereo eye cameras + frame-0
+    authentic quadrupedal pose (zero upright A-pose mannequins!).
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
 
-from sanctuary.primate_motor import quat_mul
+from sanctuary.primate_motor import BehaviorState, quat_mul
 from sanctuary.scene_builder import _stream_x, _terrain_height
 
 TROOP_INITIAL: Tuple[Tuple[str, Tuple[float, float, float], float], ...] = (
@@ -26,11 +30,46 @@ TROOP_INITIAL: Tuple[Tuple[str, Tuple[float, float, float], float], ...] = (
     ("luna", (-2.65, -0.25, 0.04), 100.0),
 )
 
+AGENT_RADIUS = 0.16
+
+# Static fallback obstacle specs (verified against `sanctuary_world.usdc`)
 TREE_TRUNKS: Tuple[Tuple[float, float, float], ...] = (
-    (1.3, 3.3, 0.36),
-    (-0.4, -4.1, 0.34),
-    (5.2, -2.7, 0.32),
+    (1.30, 3.30, 0.40),
+    (-0.40, -4.10, 0.38),
+    (5.20, -2.70, 0.36),
 )
+BUSH_CENTERS: Tuple[Tuple[float, float], ...] = (
+    (1.75, 1.65), (-0.85, -3.15), (5.35, 2.25),
+    (2.65, 2.65), (-2.55, 3.45), (4.95, -0.85),
+)
+BRANCH_CENTERS: Tuple[Tuple[float, float], ...] = (
+    (2.15, -2.55), (-2.15, 3.65), (4.75, 0.85), (0.35, -3.55), (-4.55, 3.55),
+)
+STEPPING_STONES: Tuple[Tuple[float, float, float], ...] = (
+    (_stream_x(-0.25) - 0.18, -0.25, 0.23),
+    (_stream_x(0.18) + 0.16, 0.18, 0.23),
+    (_stream_x(0.60) - 0.14, 0.60, 0.23),
+    (_stream_x(1.02) + 0.15, 1.02, 0.23),
+)
+
+
+@dataclass(frozen=True)
+class _CylObstacle:
+    name: str
+    x: float
+    y: float
+    r: float
+    kind: str  # "SOLID", "FOLIAGE", "STEP_OVER", "CLIMBABLE", "NEST"
+    z_top: float = 0.0
+
+
+@dataclass(frozen=True)
+class _AABB:
+    name: str
+    x0: float
+    x1: float
+    y0: float
+    y1: float
 
 
 @dataclass
@@ -46,11 +85,30 @@ class AgentKinematics:
     vel_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bumped: bool = False
     eating_timer: float = 0.0
+    drinking_timer: float = 0.0
+    groom_timer: float = 0.0
+    groom_role: str = ""
+    groom_partner: str = ""
+    call_timer: float = 0.0
+    call_kind: str = ""
+    call_cooldown: float = 3.0
+    leap_timer: float = 0.0
+    leap_duration: float = 0.38
+    leap_height: float = 0.18
+    in_bush: bool = False
+    at_pet_door: bool = False
+    climbing: bool = False
+    climb_pitch_rad: float = 0.0
+    perched: bool = False
+    sleeping: bool = False
+    behavior: str = BehaviorState.ALERT_PERCH.value
     reward_pending: float = 0.0
     distance_m: float = 0.0
     fruits_eaten: int = 0
     drinks: int = 0
+    social_calls: int = 0
     max_joint_deg: float = 0.0
+    last_call_event: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -72,7 +130,6 @@ def _gf_quat_mul(q1: Gf.Quatf, q2: Gf.Quatf) -> Gf.Quatf:
 
 
 def _look_quat_local(yaw: float, pitch: float) -> Gf.Quatf:
-    """USD camera facing local +Y rotated by (yaw around Z, pitch around X)."""
     fwd = Gf.Vec3d(-math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)).GetNormalized()
     up_ref = Gf.Vec3d(0.0, 0.0, 1.0)
     right = (fwd ^ up_ref).GetNormalized()
@@ -87,8 +144,20 @@ def _look_quat_local(yaw: float, pitch: float) -> Gf.Quatf:
     return Gf.Quatf(float(q.GetReal()), *(float(c) for c in q.GetImaginary()))
 
 
+def _prim_world_xy(prim: Usd.Prim) -> Optional[tuple[float, float]]:
+    if not prim.IsValid():
+        return None
+    xf = UsdGeom.Xformable(prim)
+    for op in xf.GetOrderedXformOps():
+        if op.GetOpType() == UsdGeom.XformOp.TypeTranslate:
+            val = op.Get()
+            if val is not None:
+                return (float(val[0]), float(val[1]))
+    return None
+
+
 class UsdSkelTroopDriver:
-    """Updates 40-bone `UsdSkel.Animation`, world poses, pet door, fruits & eye cameras."""
+    """Updates 40-bone `UsdSkel.Animation`, obstacle avoidance, innate FAPs & eye cameras."""
 
     def __init__(self, stage: Usd.Stage) -> None:
         self.stage = stage
@@ -97,13 +166,22 @@ class UsdSkelTroopDriver:
         self._roots: Dict[str, tuple[UsdGeom.XformOp, UsdGeom.XformOp]] = {}
         self._eye_cams: Dict[str, tuple[UsdGeom.XformOp, UsdGeom.XformOp, UsdGeom.XformOp, UsdGeom.XformOp]] = {}
         self._fruits: list[dict] = []
+        self._gums: list[tuple[float, float, float]] = []
         self._door_angle_deg: float = 0.0
-        self._door_prim = stage.GetPrimAtPath("/World/Cabin/PetDoorFlap")
-        self._door_rot_op: Optional[UsdGeom.XformOp] = None
+        self.human_door_open: bool = False
+        self._solid_aabbs: list[_AABB] = []
+        self._obstacles: list[_CylObstacle] = []
+        self._call_queue: list[dict] = []
+        self._sim_time: float = 0.0
+        self.recent_call_events: list[dict] = []
 
-        for name, (x, y, z), yaw_deg in TROOP_INITIAL:
+        self._build_static_obstacles()
+
+        for idx, (name, (x, y, z), yaw_deg) in enumerate(TROOP_INITIAL):
             self.agents[name] = AgentKinematics(
-                name=name, x=float(x), y=float(y), z=float(z), yaw_rad=math.radians(yaw_deg)
+                name=name, x=float(x), y=float(y), z=float(z),
+                yaw_rad=math.radians(yaw_deg),
+                call_cooldown=2.0 + idx * 1.5,
             )
             root_prim = stage.GetPrimAtPath(f"/World/Troop/{name}")
             if root_prim.IsValid():
@@ -113,7 +191,6 @@ class UsdSkelTroopDriver:
                 r_op = ops[1] if len(ops) >= 2 else xf.AddRotateZOp()
                 self._roots[name] = (t_op, r_op)
 
-            # Bind LiveAnim UsdSkel.Animation preserving exact rest transforms
             skel_path = f"/World/Troop/{name}/MarmosetArmature/MarmosetArmature"
             skel_prim = stage.GetPrimAtPath(skel_path)
             if skel_prim.IsValid() and skel_prim.IsA(UsdSkel.Skeleton):
@@ -146,7 +223,6 @@ class UsdSkelTroopDriver:
                     rest_s=rest_s,
                 )
 
-            # Cache eye camera ops
             eye_ops = []
             for side in ("L", "R"):
                 cp = stage.GetPrimAtPath(f"/World/Troop/{name}/eye_{side}_cam")
@@ -157,7 +233,7 @@ class UsdSkelTroopDriver:
             if len(eye_ops) == 4:
                 self._eye_cams[name] = (eye_ops[0], eye_ops[1], eye_ops[2], eye_ops[3])
 
-        # Cache harvestable fruits
+        # Cache harvestable fruits & amber tree-gum patches
         fruits_root = stage.GetPrimAtPath("/World/Fruits")
         if fruits_root.IsValid():
             for fp in fruits_root.GetChildren():
@@ -172,54 +248,218 @@ class UsdSkelTroopDriver:
                         }
                     )
 
-    def _ground_z(self, x: float, y: float) -> float:
-        if -5.45 <= x <= -1.55 and -2.45 <= y <= 2.45:
-            return 0.04
-        if -1.55 < x <= -0.45 and -2.10 <= y <= 0.90:
-            return 0.08
-        return _terrain_height(x, y)
+        for prim in stage.Traverse():
+            if str(prim.GetPath()).startswith("/World/Trees/") and prim.GetAttribute("holofield:gumPatch").Get() is True:
+                gp = prim.GetAttribute("holofield:gumPos").Get()
+                if gp is not None:
+                    self._gums.append((float(gp[0]), float(gp[1]), float(gp[2])))
 
-    def _resolve_collisions(self, name: str, old_x: float, old_y: float, new_x: float, new_y: float) -> tuple[float, float, bool]:
+        # Pose all 4 marmosets into authentic crouched quadrupedal/perch pose at frame 0!
+        from sanctuary.primate_motor import PrimateMotorController
+        init_ctrl = PrimateMotorController()
+        for idx, name in enumerate(self.agents):
+            d0 = init_ctrl.step(fwd_speed=0.0, perched=(name == "luna"), dt=0.06)
+            self.apply_pose(name, d0, init_ctrl.state.pelvis_dz, init_ctrl.state.eye_local_xyz)
+
+    def _build_static_obstacles(self) -> None:
+        # Solid cabin interior AABBs (NEVER enter fire or clip firewood!)
+        self._solid_aabbs = [
+            _AABB("Hearth", -5.50, -4.18, -0.78, 0.78),
+            _AABB("FirewoodStack", -5.26, -4.82, -1.28, -0.86),
+        ]
+
+        # Solid cylinders (interior tools, porch posts, rain barrel, caregiver, tree buttresses)
+        self._obstacles = [
+            _CylObstacle("HearthTools", -4.95, 0.84, 0.14, "SOLID"),
+            _CylObstacle("PorchPost_0", -0.45, -2.02, 0.10, "SOLID"),
+            _CylObstacle("PorchPost_1", -0.45, 0.82, 0.10, "SOLID"),
+            _CylObstacle("Bucket_0", -0.85, -1.88, 0.26, "SOLID"),
+            _CylObstacle("Caregiver", 2.35, -1.95, 0.38, "SOLID"),
+            _CylObstacle("SleepingBasket", -4.05, 0.95, 0.30, "NEST", z_top=0.13),
+            _CylObstacle("Stump_0", 0.55, 2.05, 0.44, "STEP_OVER", z_top=0.34),
+        ]
+        # Read caregiver live placement if present
+        cg_xy = _prim_world_xy(self.stage.GetPrimAtPath("/World/Troop/caregiver"))
+        if cg_xy is not None:
+            self._obstacles = [o for o in self._obstacles if o.name != "Caregiver"]
+            self._obstacles.append(_CylObstacle("Caregiver", cg_xy[0], cg_xy[1], 0.38, "SOLID"))
+
+        for ti, (tx, ty, tr) in enumerate(TREE_TRUNKS):
+            self._obstacles.append(_CylObstacle(f"Tree_{ti}", tx, ty, tr, "CLIMBABLE"))
+
+        for bi, (bx, by) in enumerate(BUSH_CENTERS):
+            self._obstacles.append(_CylObstacle(f"Bush_{bi}", bx, by, 0.58, "FOLIAGE"))
+
+        for di, (dx, dy) in enumerate(BRANCH_CENTERS):
+            self._obstacles.append(_CylObstacle(f"Branch_{di}", dx, dy, 0.46, "STEP_OVER", z_top=_terrain_height(dx, dy) + 0.14))
+
+        # Stream-bank boulders read straight from /World/Props/Rock_* (fallback if missing)
+        props_root = self.stage.GetPrimAtPath("/World/Props")
+        if props_root.IsValid():
+            for child in props_root.GetChildren():
+                cname = child.GetName()
+                if cname.startswith("Rock_"):
+                    xy = _prim_world_xy(child)
+                    if xy is not None:
+                        idx_r = int(cname.split("_")[-1]) if cname.split("_")[-1].isdigit() else 0
+                        rad = 0.34 + 0.14 * ((idx_r * 17) % 5) / 4.0
+                        if idx_r == 7:
+                            self._obstacles.append(_CylObstacle(cname, xy[0], xy[1], 0.52, "SOLID"))
+                        else:
+                            self._obstacles.append(_CylObstacle(cname, xy[0], xy[1], rad, "STEP_OVER", z_top=_terrain_height(xy[0], xy[1]) + 0.24))
+
+    def _on_stepping_stone(self, x: float, y: float) -> Optional[float]:
+        for sx, sy, sr in STEPPING_STONES:
+            if math.hypot(x - sx, y - sy) <= sr + 0.08:
+                return 0.015
+        return None
+
+    def _ground_z(self, x: float, y: float) -> float:
+        # Cabin interior
+        if -5.45 <= x <= -1.55 and -2.45 <= y <= 2.45:
+            # East window perch + ramp elevation
+            if -1.99 <= x <= -1.57 and 0.88 <= y <= 1.99:
+                return 0.745
+            if -2.02 <= x <= -1.62 and 0.42 <= y < 0.88:
+                t = (y - 0.42) / (0.88 - 0.42)
+                return 0.04 + 0.705 * max(0.0, min(1.0, t))
+            # Cozy nest cushion inside SleepingBasket
+            if math.hypot(x + 4.05, y - 0.95) < 0.21:
+                return 0.135
+            return 0.04
+        # Smooth porch + PorchStep riser transition (zero Z-pop!)
+        if -1.55 < x <= -0.40 and -2.10 <= y <= 0.90:
+            return 0.08
+        if -0.40 < x <= -0.14 and -2.05 <= y <= 0.85:
+            return 0.08 * (1.0 - max(0.0, min(1.0, (x + 0.40) / 0.26)))
+        stone_z = self._on_stepping_stone(x, y)
+        if stone_z is not None:
+            return stone_z
+        gz = _terrain_height(x, y)
+        for o in self._obstacles:
+            if o.kind == "STEP_OVER" and math.hypot(x - o.x, y - o.y) < o.r * 0.85:
+                gz = max(gz, o.z_top)
+        return gz
+
+    def _resolve_aabb_push(self, x: float, y: float, r: float, box: _AABB) -> tuple[float, float, bool]:
+        cx = max(box.x0, min(box.x1, x))
+        cy = max(box.y0, min(box.y1, y))
+        dx, dy = x - cx, y - cy
+        d2 = dx * dx + dy * dy
+        if d2 >= r * r:
+            return x, y, False
+        if d2 > 1e-10:
+            d = math.sqrt(d2)
+            return cx + (dx / d) * r, cy + (dy / d) * r, True
+        # Inside box: push out through nearest face
+        dl = abs(x - box.x0)
+        dr = abs(box.x1 - x)
+        db = abs(y - box.y0)
+        dt_f = abs(box.y1 - y)
+        m = min(dl, dr, db, dt_f)
+        if m == dl:
+            return box.x0 - r, y, True
+        if m == dr:
+            return box.x1 + r, y, True
+        if m == db:
+            return x, box.y0 - r, True
+        return x, box.y1 + r, True
+
+    def _resolve_collisions(
+        self, name: str, old_x: float, old_y: float, new_x: float, new_y: float
+    ) -> tuple[float, float, bool, bool, bool]:
+        """Returns `(x, y, bumped, in_bush, at_pet_door)` with zero wall/obstacle clipping."""
         bumped = False
-        # Perimeter fence
+        in_bush = False
+        at_pet_door = (-1.88 <= new_x <= -1.12) and (abs(new_y) < 0.34)
+
+        # 1) Outer perimeter fence
         lim = 6.85
         if new_x < -lim or new_x > lim or new_y < -lim or new_y > lim:
             new_x = max(-lim, min(lim, new_x))
             new_y = max(-lim, min(lim, new_y))
             bumped = True
 
-        # Cabin walls (east wall has passable pet-door doorway at y in [-0.28, 0.28])
-        in_y = -2.48 <= new_y <= 2.48
-        if in_y:
-            was_in = -5.42 <= old_x <= -1.50
-            now_in = -5.42 <= new_x <= -1.50
-            if was_in != now_in:
-                if abs(new_y) > 0.28:
-                    new_x = old_x
-                    bumped = True
-            if new_x < -5.30 and -2.5 <= new_y <= 2.5 and was_in:
+        # 2) Airtight Cabin walls (FIXED: separates indoor vs outdoor, blocks N/S wall escape!)
+        in_pet_door = abs(new_y) <= 0.25
+        in_human_door = self.human_door_open and (-1.66 <= new_y <= -0.88)
+        was_inside = (-5.42 <= old_x <= -1.52) and (-2.42 <= old_y <= 2.42)
+
+        if was_inside:
+            # Clamp North/South/West walls strictly
+            if new_y < -2.32:
+                new_y = -2.32
+                bumped = True
+            elif new_y > 2.32:
+                new_y = 2.32
+                bumped = True
+            if new_x < -5.30:
                 new_x = -5.30
                 bumped = True
-        # Keep outside agents from clipping into cabin south/north/west walls
-        if -5.62 <= new_x <= -1.38 and -2.62 <= new_y <= 2.62:
-            was_out_y = old_y < -2.55 or old_y > 2.55
-            if was_out_y:
-                new_y = old_y
+            # East wall passable ONLY at pet-door or open human door
+            if new_x > -1.64 and not (in_pet_door or in_human_door):
+                new_x = -1.64
                 bumped = True
-            if old_x < -5.55 and new_x >= -5.55:
-                new_x = old_x
+        else:
+            # Outside cabin: cannot enter [-5.64, -1.36] x [-2.64, 2.64] except through doorways
+            if -5.64 <= new_x <= -1.36 and -2.64 <= new_y <= 2.64:
+                if (in_pet_door or in_human_door) and old_x >= -1.42:
+                    pass  # clean entry through East wall doorway!
+                else:
+                    # Push out along shortest escape edge
+                    dl = abs(new_x - (-5.64))
+                    dr = abs(-1.36 - new_x)
+                    db = abs(new_y - (-2.64))
+                    dn = abs(2.64 - new_y)
+                    m = min(dl, dr, db, dn)
+                    if m == dl:
+                        new_x = -5.64
+                    elif m == dr:
+                        new_x = -1.36
+                    elif m == db:
+                        new_y = -2.64
+                    else:
+                        new_y = 2.64
+                    bumped = True
+
+        # 3) Solid cabin interior AABBs (Hearth firebox & FirewoodStack)
+        for box in self._solid_aabbs:
+            new_x, new_y, hit = self._resolve_aabb_push(new_x, new_y, AGENT_RADIUS, box)
+            if hit:
                 bumped = True
 
-        # Tree trunks
-        for tx, ty, tr in TREE_TRUNKS:
-            dx, dy = new_x - tx, new_y - ty
+        # 4) Circular obstacle field (tangential push-out + bush foliage zone)
+        for o in self._obstacles:
+            dx, dy = new_x - o.x, new_y - o.y
             d = math.hypot(dx, dy)
-            if d < tr + 0.16 and d > 1e-6:
-                new_x = tx + (dx / d) * (tr + 0.16)
-                new_y = ty + (dy / d) * (tr + 0.16)
+            if o.kind == "SOLID" or o.kind == "CLIMBABLE":
+                min_d = o.r + AGENT_RADIUS
+                if d < min_d:
+                    if d > 1e-6:
+                        new_x = o.x + (dx / d) * min_d
+                        new_y = o.y + (dy / d) * min_d
+                    else:
+                        new_x = o.x + min_d
+                    bumped = True
+            elif o.kind == "FOLIAGE":
+                if d < o.r:
+                    in_bush = True
+                core_d = 0.20 + AGENT_RADIUS
+                if d < core_d and d > 1e-6:
+                    new_x = o.x + (dx / d) * core_d
+                    new_y = o.y + (dy / d) * core_d
+                    bumped = True
+
+        # 5) Deep stream hydro-barrier (unless safely crossing SteppingStone_0..3!)
+        if self._on_stepping_stone(new_x, new_y) is None:
+            sx = _stream_x(new_y)
+            ds = new_x - sx
+            if abs(ds) < 0.60:
+                side_s = -1.0 if (old_x - _stream_x(old_y)) <= 0.0 else 1.0
+                new_x = sx + side_s * 0.60
                 bumped = True
 
-        # Inter-marmoset personal space
+        # 6) Inter-marmoset personal space
         for other_name, other in self.agents.items():
             if other_name == name:
                 continue
@@ -231,65 +471,16 @@ class UsdSkelTroopDriver:
                 new_y += (dy / d) * push
                 bumped = True
 
-        return new_x, new_y, bumped
+        return new_x, new_y, bumped, in_bush, at_pet_door
 
-    def step_agent(
+    def apply_pose(
         self,
         name: str,
-        *,
-        fwd: float,
-        strafe: float,
-        body_dyaw: float,
-        head_yaw: float,
-        head_pitch: float,
-        vergence_rad: float,
         joint_deltas: dict[str, np.ndarray],
-        dt: float = 0.06,
-    ) -> AgentKinematics:
+        pelvis_dz: float = 0.0,
+        eye_local_xyz: tuple[float, float, float] = (0.0, 0.238, 0.191),
+    ) -> None:
         ag = self.agents[name]
-        ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5
-        # Character forward in local coords is +Y, right is +X
-        fx, fy = -math.sin(ag.yaw_rad), math.cos(ag.yaw_rad)
-        rx, ry = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
-        vx = fx * float(fwd) + rx * float(strafe) * 0.45
-        vy = fy * float(fwd) + ry * float(strafe) * 0.45
-        old_x, old_y = ag.x, ag.y
-        nx, ny, bumped = self._resolve_collisions(name, old_x, old_y, old_x + vx * dt, old_y + vy * dt)
-        nz = self._ground_z(nx, ny)
-        ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - ag.z) / dt)
-        ag.distance_m += math.hypot(nx - old_x, ny - old_y)
-        ag.x, ag.y, ag.z = nx, ny, nz
-        ag.bumped = bumped
-        ag.head_yaw = float(head_yaw)
-        ag.head_pitch = float(head_pitch)
-        ag.vergence_rad = float(vergence_rad)
-        ag.eating_timer = max(0.0, ag.eating_timer - dt)
-        ag.reward_pending = 0.0
-
-        # Harvestable fruit interaction + 45 s regrowth
-        for fruit in self._fruits:
-            if fruit["available"]:
-                fxp, fyp, fzp = fruit["pos"]
-                if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.70:
-                    fruit["available"] = False
-                    fruit["regrow_timer"] = 45.0
-                    UsdGeom.Imageable(fruit["prim"]).MakeInvisible()
-                    ag.reward_pending += 1.0
-                    ag.fruits_eaten += 1
-                    ag.eating_timer = 1.4
-
-        # Stream drinking reward
-        if abs(ag.x - _stream_x(ag.y)) < 0.85 and abs(ag.y) < 7.1:
-            ag.reward_pending += 0.25
-            ag.drinks += 1
-
-        # Apply USD root transform
-        if name in self._roots:
-            t_op, r_op = self._roots[name]
-            t_op.Set(Gf.Vec3d(ag.x, ag.y, ag.z))
-            r_op.Set(math.degrees(ag.yaw_rad))
-
-        # Apply live 40-bone UsdSkel.Animation rotations (q_final = q_rest * q_delta)
         if name in self._skels:
             sh = self._skels[name]
             rot_out: list[Gf.Quatf] = []
@@ -303,19 +494,159 @@ class UsdSkelTroopDriver:
                 else:
                     rot_out.append(rq)
             sh.anim.GetRotationsAttr().Set(Vt.QuatfArray(rot_out))
+            # Ground-pin root pelvis translation without stretching joints 1..39
+            if sh.rest_t:
+                t_out = list(sh.rest_t)
+                rt0 = sh.rest_t[0]
+                t_out[0] = Gf.Vec3f(float(rt0[0]), float(rt0[1]), float(rt0[2]) + float(pelvis_dz))
+                sh.anim.GetTranslationsAttr().Set(Vt.Vec3fArray(t_out))
             ag.max_joint_deg = max_deg
 
-        # Keep stereo eye cameras aligned with live head yaw/pitch & vergence
         if name in self._eye_cams:
             lt, lr, rt, rr = self._eye_cams[name]
-            lt.Set(Gf.Vec3d(-0.018, 0.088, 0.376))
+            _, ey, ez = eye_local_xyz
+            lt.Set(Gf.Vec3d(-0.018, float(ey), float(ez)))
             lr.Set(_look_quat_local(ag.head_yaw - ag.vergence_rad, ag.head_pitch))
-            rt.Set(Gf.Vec3d(0.018, 0.088, 0.376))
+            rt.Set(Gf.Vec3d(0.018, float(ey), float(ez)))
             rr.Set(_look_quat_local(ag.head_yaw + ag.vergence_rad, ag.head_pitch))
 
+    def step_agent(
+        self,
+        name: str,
+        *,
+        fwd: float,
+        strafe: float,
+        body_dyaw: float,
+        head_yaw: float,
+        head_pitch: float,
+        vergence_rad: float,
+        joint_deltas: dict[str, np.ndarray],
+        pelvis_dz: float = 0.0,
+        eye_local_xyz: tuple[float, float, float] = (0.0, 0.238, 0.191),
+        behavior_name: str = "",
+        outdoor_temp_c: float = 21.0,
+        coat_wet: float = 0.0,
+        sun_elev: float = 0.5,
+        dt: float = 0.06,
+    ) -> AgentKinematics:
+        ag = self.agents[name]
+        ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5
+
+        # Tick innate FAP timers
+        ag.eating_timer = max(0.0, ag.eating_timer - dt)
+        ag.drinking_timer = max(0.0, ag.drinking_timer - dt)
+        ag.groom_timer = max(0.0, ag.groom_timer - dt)
+        if ag.groom_timer <= 0.0:
+            ag.groom_role = ""
+            ag.groom_partner = ""
+        ag.call_timer = max(0.0, ag.call_timer - dt)
+        if ag.call_timer <= 0.0:
+            ag.call_kind = ""
+        ag.call_cooldown = max(0.0, ag.call_cooldown - dt)
+        if ag.leap_timer > 0.0:
+            ag.leap_timer = max(0.0, ag.leap_timer - dt)
+
+        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap!
+        in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
+        wants_shelter = (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
+        eff_fwd = float(fwd)
+        if wants_shelter and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
+            to_door_x = -1.50 - ag.x
+            to_door_y = 0.0 - ag.y
+            tgt_yaw = math.atan2(-to_door_x, to_door_y)
+            err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+            ag.yaw_rad += max(-0.08, min(0.08, err * 0.22))
+            eff_fwd = max(eff_fwd, 0.26)
+
+        # Slow down slightly while eating/grooming/drinking/sleeping/in bush
+        if ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0 or ag.sleeping:
+            eff_fwd *= 0.15
+        elif ag.in_bush:
+            eff_fwd *= 0.55
+
+        fx, fy = -math.sin(ag.yaw_rad), math.cos(ag.yaw_rad)
+        rx, ry = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
+        vx = fx * eff_fwd + rx * float(strafe) * 0.45
+        vy = fy * eff_fwd + ry * float(strafe) * 0.45
+        old_x, old_y = ag.x, ag.y
+        nx, ny, bumped, in_bush, at_pet_door = self._resolve_collisions(name, old_x, old_y, old_x + vx * dt, old_y + vy * dt)
+
+        # Ground Z + smooth hop/ramp/perch elevation
+        base_z = self._ground_z(nx, ny)
+        old_base_z = self._ground_z(old_x, old_y)
+        if base_z - old_base_z > 0.08 and ag.leap_timer <= 0.0:
+            ag.leap_timer = ag.leap_duration
+        leap_arc = 0.0
+        if ag.leap_timer > 0.0:
+            u = 1.0 - (ag.leap_timer / max(1e-3, ag.leap_duration))
+            leap_arc = ag.leap_height * 4.0 * u * (1.0 - u)
+        nz = base_z + leap_arc
+
+        ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - ag.z) / dt)
+        ag.distance_m += math.hypot(nx - old_x, ny - old_y)
+        ag.x, ag.y, ag.z = nx, ny, nz
+        ag.bumped = bumped
+        ag.in_bush = in_bush
+        ag.at_pet_door = at_pet_door
+        ag.perched = (base_z >= 0.30) or (math.hypot(ag.x + 4.05, ag.y - 0.95) < 0.22)
+        ag.sleeping = in_cabin and (sun_elev < -0.08) and (
+            math.hypot(ag.x + 4.05, ag.y - 0.95) < 0.28 or (-4.25 <= ag.x <= -3.05 and -0.85 <= ag.y <= 0.85)
+        )
+        ag.head_yaw = float(head_yaw)
+        ag.head_pitch = float(head_pitch)
+        ag.vergence_rad = float(vergence_rad)
+        ag.reward_pending = 0.0
+
+        # Climb detection (on ClimbingRamp_East or hugging Tree_0..2 bark near GumPatch)
+        on_east_ramp = in_cabin and (-2.02 <= ag.x <= -1.62) and (0.42 <= ag.y < 0.88)
+        near_tree_climb = any(math.hypot(ag.x - tx, ag.y - ty) < tr + 0.26 and ag.eating_timer <= 0.0 for tx, ty, tr in TREE_TRUNKS)
+        ag.climbing = on_east_ramp or (near_tree_climb and abs(eff_fwd) > 0.12)
+        ag.climb_pitch_rad = 0.92 if on_east_ramp else 0.16
+
+        # Innate FAP #2: Harvestable fruits & amber bark gum foraging
+        for fruit in self._fruits:
+            if fruit["available"]:
+                fxp, fyp, fzp = fruit["pos"]
+                if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.70:
+                    fruit["available"] = False
+                    fruit["regrow_timer"] = 45.0
+                    UsdGeom.Imageable(fruit["prim"]).MakeInvisible()
+                    ag.reward_pending += 1.0
+                    ag.fruits_eaten += 1
+                    ag.eating_timer = 1.6
+                    break
+        if ag.eating_timer <= 0.0:
+            for gx, gy, gz in self._gums:
+                if gz < 1.05 and math.hypot(ag.x - gx, ag.y - gy) < 0.42 and ag.call_cooldown <= 1.0:
+                    ag.eating_timer = 1.4
+                    ag.reward_pending += 0.45
+                    ag.fruits_eaten += 1
+                    break
+
+        # Innate FAP #3: Stream-bank drinking (dry apron [0.60..0.96] outside deep bed!)
+        ds_stream = abs(ag.x - _stream_x(ag.y))
+        if 0.60 <= ds_stream <= 0.96 and abs(ag.y) < 7.0 and ag.drinking_timer <= 0.0 and ag.eating_timer <= 0.0:
+            ag.drinking_timer = 1.5
+            ag.reward_pending += 0.25
+            ag.drinks += 1
+            # Orient gently toward stream center
+            sx_t = _stream_x(ag.y)
+            ag.head_yaw = 0.25 if sx_t < ag.x else -0.25
+
+        if behavior_name:
+            ag.behavior = behavior_name
+
+        # Apply USD root transform & posed 40-bone UsdSkel animation
+        if name in self._roots:
+            t_op, r_op = self._roots[name]
+            t_op.Set(Gf.Vec3d(ag.x, ag.y, ag.z))
+            r_op.Set(math.degrees(ag.yaw_rad))
+        self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
         return ag
 
     def step_world_props(self, dt: float = 0.06) -> None:
+        self._sim_time += dt
+
         # Regrow eaten fruits after 45 s
         for fruit in self._fruits:
             if not fruit["available"]:
@@ -324,11 +655,11 @@ class UsdSkelTroopDriver:
                     fruit["available"] = True
                     UsdGeom.Imageable(fruit["prim"]).MakeVisible()
 
-        # Swing hinged pet-flap door open when any marmoset passes near doorway
+        # Innate FAP #1: Swing hinged pet-flap door open smoothly when any marmoset pushes it
         target_angle = 0.0
         for ag in self.agents.values():
-            if abs(ag.x - (-1.5)) < 0.42 and abs(ag.y) < 0.38:
-                target_angle = 52.0 if ag.x > -1.5 else -52.0
+            if abs(ag.x - (-1.5)) < 0.44 and abs(ag.y) < 0.38:
+                target_angle = 58.0 if ag.x > -1.5 else -58.0
                 break
         self._door_angle_deg += (target_angle - self._door_angle_deg) * min(1.0, 9.0 * dt)
         hinge = self.stage.GetPrimAtPath("/World/Cabin/PetDoorHinge")
@@ -336,6 +667,72 @@ class UsdSkelTroopDriver:
             attr = hinge.GetAttribute("drive:angular:physics:targetPosition")
             if attr:
                 attr.Set(float(self._door_angle_deg))
+
+        # Innate FAP #4a: Paired social allo-grooming between calm nearby troopmates
+        names = list(self.agents.keys())
+        for i in range(len(names)):
+            a = self.agents[names[i]]
+            if a.groom_timer > 0.0 or a.eating_timer > 0.0 or a.drinking_timer > 0.0:
+                continue
+            for j in range(i + 1, len(names)):
+                b = self.agents[names[j]]
+                if b.groom_timer > 0.0 or b.eating_timer > 0.0 or b.drinking_timer > 0.0:
+                    continue
+                if math.hypot(a.x - b.x, a.y - b.y) < 0.48:
+                    a.groom_timer = 2.6
+                    a.groom_role = "groomer"
+                    a.groom_partner = b.name
+                    a.reward_pending += 0.30
+                    b.groom_timer = 2.6
+                    b.groom_role = "recipient"
+                    b.groom_partner = a.name
+                    b.reward_pending += 0.30
+                    break
+
+        # Innate FAP #4b: Vocal contact calling ("phee" isolation call / "trill" close call)
+        due = [c for c in self._call_queue if c["time"] <= self._sim_time]
+        self._call_queue = [c for c in self._call_queue if c["time"] > self._sim_time]
+        for ev in due:
+            rx = self.agents.get(ev["target"])
+            if rx is not None and rx.call_timer <= 0.0:
+                rx.call_timer = 1.0
+                rx.call_kind = ev["kind"]
+                rx.social_calls += 1
+                rx.call_cooldown = 7.0
+                rec = {"caller": rx.name, "kind": ev["kind"], "t": round(self._sim_time, 1)}
+                rx.last_call_event = rec
+                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+
+        for a in self.agents.values():
+            if a.call_timer > 0.0 or a.call_cooldown > 0.0 or a.sleeping:
+                continue
+            min_d = 99.0
+            nearest = ""
+            for b in self.agents.values():
+                if b.name == a.name:
+                    continue
+                d = math.hypot(a.x - b.x, a.y - b.y)
+                if d < min_d:
+                    min_d = d
+                    nearest = b.name
+            if min_d > 3.2:
+                a.call_timer = 1.1
+                a.call_kind = "phee"
+                a.call_cooldown = 8.5
+                a.social_calls += 1
+                rec = {"caller": a.name, "kind": "phee", "t": round(self._sim_time, 1)}
+                a.last_call_event = rec
+                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+                if nearest:
+                    self._call_queue.append({"target": nearest, "kind": "phee", "time": self._sim_time + 0.75})
+            elif 0.65 < min_d < 1.85 and a.eating_timer > 0.0:
+                a.call_timer = 0.7
+                a.call_kind = "trill"
+                a.call_cooldown = 7.5
+                a.social_calls += 1
+                rec = {"caller": a.name, "kind": "trill", "t": round(self._sim_time, 1)}
+                a.last_call_event = rec
+                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
 
     def positions_array(self) -> np.ndarray:
         return np.array([[self.agents[n].x, self.agents[n].y, self.agents[n].z + 0.1] for n in ("momo", "pip", "kiki", "luna")], dtype=np.float32)

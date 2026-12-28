@@ -483,14 +483,14 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       const al = document.getElementById('agent-list');
       al.innerHTML = (s.agents || []).map(a => `
         <div class="agent-card">
-          <div class="agent-head"><span>${a.name}</span><span class="tag">${a.action}</span></div>
+          <div class="agent-head"><span>${a.name}${a.social_call ? ' · <b>' + a.social_call.toUpperCase() + '!</b>' : ''}</span><span class="tag">${a.behavior || a.action}</span></div>
           <div class="agent-meta">
             <span>Temp: <b>${a.ambient_temp_c}°C</b></span>
             <span>Shelter: <b>${a.under_roof ? 'Inside' : 'Outside'}</b></span>
             <span>Wetness: <b>${Math.round((a.coat_wetness || 0) * 100)}%</b></span>
             <span>Fruits: <b>${a.fruits_eaten}</b></span>
             <span>Drinks: <b>${a.drinks}</b></span>
-            <span>Dist: <b>${a.distance_m} m</b></span>
+            <span>Calls: <b>${a.social_calls ?? 0}</b></span>
           </div>
         </div>
       `).join('');

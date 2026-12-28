@@ -157,10 +157,10 @@ def bake_terrain_composite(
     rough = rough * (1.0 - moss_mask) + m_rough * moss_mask
     nor = _blend_normal(nor, m_nor, moss_mask)
 
-    # Dark muddy bank right at water edge
-    mud_mask = 1.0 - _smoothstep(0.55, 1.05, ds_stream)
-    diff *= (1.0 - 0.34 * mud_mask[..., None])
-    rough = rough * (1.0 - 0.45 * mud_mask)
+    # Dark muddy bank right at water edge (gradually glistening into wet soil)
+    mud_mask = 1.0 - _smoothstep(0.62, 1.18, ds_stream + (noise_micro - 0.5) * 0.25)
+    diff *= (1.0 - 0.50 * mud_mask[..., None])
+    rough = rough * (1.0 - 0.65 * mud_mask)
 
     # Macro tonal break-up (+/- 14%) to kill all repetition
     macro_mod = 0.86 + 0.28 * noise_macro
@@ -288,12 +288,12 @@ def bake_water_ripples_normal(
     v = np.linspace(0.0, 2.0 * math.pi, size, endpoint=False, dtype=np.float32)[:, None]
 
     harmonics = (
-        (3, 2, 0.30, 0.4),
-        (5, -3, 0.24, 1.3),
-        (8, 5, 0.19, 2.7),
-        (11, -7, 0.13, 0.9),
-        (16, 9, 0.09, 3.8),
-        (21, -13, 0.06, 5.1),
+        (1, 2, 0.34, 0.4),
+        (2, -3, 0.28, 1.3),
+        (3, 4, 0.22, 2.7),
+        (4, -5, 0.16, 0.9),
+        (6, 7, 0.11, 3.8),
+        (8, -9, 0.08, 5.1),
     )
     h = np.zeros((size, size), dtype=np.float32)
     for kx, ky, amp, ph in harmonics:
@@ -301,8 +301,8 @@ def bake_water_ripples_normal(
         h += amp * np.sin(kx * u + ky * v + ph)
         h += 0.35 * amp * np.cos(-kx * u + (ky + 1) * v - 0.5 * ph)
 
-    # Periodic central-difference gradients (crisp sparkling brook ripples)
-    scale = (size / (2.0 * math.pi)) * 0.032
+    # Periodic central-difference gradients (readable ~12-22 deg woodland brook slopes)
+    scale = (size / (2.0 * math.pi)) * 0.055
     gx = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * 0.5 * scale
     gy = (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * 0.5 * scale
 
@@ -438,12 +438,49 @@ def bake_butterfly_wing(
     return out_path
 
 
+def bake_water_foam_rgba(
+    out_dir: Path = TEX_OUT_DIR,
+    *,
+    size: int = 256,
+    force: bool = False,
+) -> Path:
+    """Bake a 256x256 RGBA lacy feathered foam-bubble texture fading cleanly to alpha=0 at edges."""
+    out_path = out_dir / "water_foam_rgba.png"
+    if not force and out_path.exists() and out_path.stat().st_size > 1_500:
+        return out_path
+
+    u = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
+    v = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
+
+    n1 = _fbm(size, size, ((6, 0.45), (14, 0.35), (28, 0.20)), seed=612)
+    n2 = _fbm(size, size, ((10, 0.50), (22, 0.30), (44, 0.20)), seed=733)
+    # Soft lacy bubble web (no solid uniform white patch!)
+    lace = _smoothstep(0.46, 0.72, n1) * (1.0 - 0.65 * _smoothstep(0.55, 0.78, n2))
+    # Smooth radial/edge fade strictly to 0 at u=0,1 and v=0,1
+    edge_u = _smoothstep(0.0, 0.24, u) * _smoothstep(0.0, 0.24, 1.0 - u)
+    edge_v = _smoothstep(0.0, 0.22, v) * _smoothstep(0.0, 0.22, 1.0 - v)
+    # Stretch gently downstream so it reads as riffle streaks behind stones
+    ell = np.exp(-(((u - 0.5) / 0.34) ** 2 + ((v - 0.48) / 0.36) ** 2))
+    alpha = np.clip(lace * edge_u * edge_v * (0.45 + 0.55 * ell) * 1.15, 0.0, 0.78)
+
+    # Restrained off-white RGB so SunLight=4200 never blows it out to neon white
+    rgb = np.zeros((size, size, 3), dtype=np.float32)
+    rgb[..., 0] = 0.62
+    rgb[..., 1] = 0.66
+    rgb[..., 2] = 0.66
+    rgba = np.concatenate([rgb, alpha[..., None]], axis=-1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.clip(rgba * 255.0, 0, 255).astype(np.uint8), mode="RGBA").save(out_path)
+    return out_path
+
+
 def bake_all(dl_dir: Path = DL_DIR, out_dir: Path = TEX_OUT_DIR, *, force: bool = False) -> dict[str, Path]:
     res: dict[str, Path] = {}
     terr = bake_terrain_composite(dl_dir, out_dir, force=force)
     bark = bake_bark_moss_blend(dl_dir, out_dir, force=force)
     flame = bake_hearth_flame_card(out_dir, force=force)
     water_nor = bake_water_ripples_normal(out_dir, force=force)
+    water_foam = bake_water_foam_rgba(out_dir, force=force)
     rug_diff = bake_hearth_rug(out_dir, force=force)
     wing_rgba = bake_butterfly_wing(out_dir, force=force)
     res["terrain_diff"] = terr["diff"]
@@ -454,6 +491,7 @@ def bake_all(dl_dir: Path = DL_DIR, out_dir: Path = TEX_OUT_DIR, *, force: bool 
     res["bark_moss_nor"] = bark["nor"]
     res["hearth_flame"] = flame
     res["water_ripples_nor"] = water_nor
+    res["water_foam_rgba"] = water_foam
     res["hearth_rug_diff"] = rug_diff
     res["butterfly_wing"] = wing_rgba
     return res

@@ -44,9 +44,9 @@ def _terrain_height(x: float, y: float) -> float:
     dy_pad = max(0.0, max(-2.7 - y, y - 2.7))
     pad_mask = _smoothstep(0.0, 0.65, math.hypot(dx_pad, dy_pad))
 
-    # Slight recessed channel along the meandering stream
+    # Deepened channel along the meandering stream so StreamBed pebbles are 100% unburied!
     ds = abs(x - _stream_x(y))
-    stream_cut = -0.20 * math.exp(-(ds * ds) / 0.36)
+    stream_cut = -0.34 * math.exp(-(ds * ds) / 0.52)
     bank_mask = _smoothstep(0.65, 1.55, ds)
 
     # Gentle natural woodland undulation outside cabin pad & stream banks
@@ -748,6 +748,123 @@ def _add_rug_box(
     return mesh
 
 
+def create_water_mdl_material(
+    stage: Usd.Stage,
+    mat_path: str,
+    normal_path: Path,
+) -> UsdShade.Material:
+    """Native Isaac Sim 6.3 `OmniGlass.mdl` dielectric water shader + portable fallback."""
+    mat = UsdShade.Material.Define(stage, mat_path)
+
+    # 1) Isaac Sim 6.3 RTX MDL shader (OmniGlass.mdl in kit/mdl/core/Base)
+    sh = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
+    sh.GetImplementationSourceAttr().Set(UsdShade.Tokens.sourceAsset)
+    sh.SetSourceAsset(Sdf.AssetPath("OmniGlass.mdl"), "mdl")
+    sh.SetSourceAssetSubIdentifier("OmniGlass", "mdl")
+
+    sh.CreateInput("glass_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.52, 0.76, 0.74))
+    sh.CreateInput("reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1.0, 1.0, 1.0))
+    sh.CreateInput("frosting_roughness", Sdf.ValueTypeNames.Float).Set(0.010)
+    sh.CreateInput("glass_ior", Sdf.ValueTypeNames.Float).Set(1.40)
+    sh.CreateInput("thin_walled", Sdf.ValueTypeNames.Bool).Set(False)
+    sh.CreateInput("depth", Sdf.ValueTypeNames.Float).Set(0.055)
+    sh.CreateInput("enable_opacity", Sdf.ValueTypeNames.Bool).Set(False)
+    sh.CreateInput("normal_map_texture", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(str(normal_path)))
+    sh.CreateInput("normal_map_strength", Sdf.ValueTypeNames.Float).Set(1.15)
+    sh.CreateInput("geometry_normal_roughness_strength", Sdf.ValueTypeNames.Float).Set(0.0)
+    sh.CreateInput("flip_tangent_u", Sdf.ValueTypeNames.Bool).Set(False)
+    sh.CreateInput("flip_tangent_v", Sdf.ValueTypeNames.Bool).Set(False)
+    sh.CreateInput("texture_scale", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(1.0, 1.0))
+    sh.CreateInput("texture_translate", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(0.0, 0.0))
+
+    mdl_out = sh.CreateOutput("out", Sdf.ValueTypeNames.Token)
+    mdl_out.SetRenderType("material")
+    mat.CreateSurfaceOutput("mdl").ConnectToSource(mdl_out)
+    mat.CreateVolumeOutput("mdl").ConnectToSource(mdl_out)
+    mat.CreateDisplacementOutput("mdl").ConnectToSource(mdl_out)
+
+    # 2) Lightweight portable UsdPreviewSurface fallback (keeps non-MDL viewers clean)
+    pbr = UsdShade.Shader.Define(stage, f"{mat_path}/PreviewSurface")
+    pbr.CreateIdAttr("UsdPreviewSurface")
+    pbr.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.01, 0.03, 0.03))
+    pbr.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.015)
+    pbr.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.04)
+    pbr.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.333)
+    mat.CreateSurfaceOutput().ConnectToSource(pbr.CreateOutput("surface", Sdf.ValueTypeNames.Token))
+    return mat
+
+
+def _add_river_cobble_mesh(
+    stage: Usd.Stage,
+    path: str,
+    center: tuple[float, float, float],
+    rx: float,
+    ry: float,
+    z_bot: float,
+    z_top: float,
+    yaw_deg: float,
+    mat: UsdShade.Material,
+    seed: int = 0,
+) -> UsdGeom.Mesh:
+    """Faceted organic river cobble Mesh seated firmly onto StreamBed (zero PhysX scale warnings!)."""
+    n_ang = 12
+    n_rings = 5
+    yaw = math.radians(yaw_deg)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cx, cy_w = center[0], center[1]
+
+    pts: list[Gf.Vec3f] = []
+    uvs: list[Gf.Vec2f] = []
+    for ir in range(n_rings + 1):
+        v = ir / n_rings
+        # Flat bottom seated at z_bot, steep submerged flank, softly flattened walkable crown at z_top
+        if ir == 0:
+            r_scale = 0.72
+            z = z_bot
+        elif ir == n_rings:
+            r_scale = 0.02
+            z = z_top
+        else:
+            t = v
+            r_scale = math.sin(math.pi * (0.28 + 0.72 * (1.0 - t)))
+            r_scale = max(0.28, r_scale) if t < 0.85 else 0.58 * (1.0 - (t - 0.85) / 0.15)
+            z = z_bot + (z_top - z_bot) * (1.0 - (1.0 - t) ** 1.65)
+        for ia in range(n_ang):
+            ang = 2.0 * math.pi * ia / n_ang
+            wob = 1.0 + 0.14 * math.sin(3.0 * ang + seed * 1.7) + 0.08 * math.cos(5.0 * ang - seed * 2.3)
+            lx = math.cos(ang) * rx * r_scale * wob
+            ly = math.sin(ang) * ry * r_scale * wob
+            wx = cx + lx * cy - ly * sy
+            wy = cy_w + lx * sy + ly * cy
+            pts.append(Gf.Vec3f(wx, wy, z))
+            uvs.append(Gf.Vec2f(0.5 + 0.5 * (lx / max(rx, 1e-4)), 0.5 + 0.5 * (ly / max(ry, 1e-4))))
+
+    counts: list[int] = []
+    indices: list[int] = []
+    for ir in range(n_rings):
+        r0 = ir * n_ang
+        r1 = (ir + 1) * n_ang
+        for ia in range(n_ang):
+            ian = (ia + 1) % n_ang
+            counts.append(4)
+            indices.extend([r0 + ia, r0 + ian, r1 + ian, r1 + ia])
+    # Cap bottom ring
+    counts.append(n_ang)
+    indices.extend(list(range(n_ang - 1, -1, -1)))
+
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    pv.Set(uvs)
+    _bind_mat(mesh.GetPrim(), mat)
+    UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
+    UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("convexHull")
+    return mesh
+
+
 def _build_stream(
     stage: Usd.Stage,
     bed_mat: UsdShade.Material,
@@ -755,14 +872,14 @@ def _build_stream(
     foam_mat: UsdShade.Material,
     stone_mat: UsdShade.Material,
 ) -> None:
-    """Watertight 6-vert U-shaped boulder-lined stream with shoreline foam & stepping stones."""
+    """Watertight 6-vert U-shaped unburied pebble stream, OmniGlass tessellated waves & lacy wakes."""
     UsdGeom.Xform.Define(stage, "/World/Environment/Stream")
     segs = 56
     y0, y1 = -7.38, 7.38
 
-    # 6-vertex U-shaped cross-section tucked tightly beneath terrain banks (zero floating seams!)
-    lat_offsets = (-1.08, -0.80, -0.50, 0.50, 0.80, 1.08)
-    target_z = (0.015, -0.10, -0.22, -0.22, -0.10, 0.015)
+    # 6-vertex U-shaped cross-section: outer rim tucked under Terrain, inner 4 verts strictly ABOVE Terrain!
+    lat_offsets = (-0.98, -0.74, -0.44, 0.44, 0.74, 0.98)
+    target_z = (-0.095, -0.090, -0.20, -0.20, -0.090, -0.095)
     u_coords = (0.0, 0.22, 0.42, 0.58, 0.78, 1.0)
     n_prof = len(lat_offsets)
 
@@ -777,9 +894,9 @@ def _build_stream(
         for j, (dx, zt, uc) in enumerate(zip(lat_offsets, target_z, u_coords)):
             x = sx + dx
             if j in (0, n_prof - 1):
-                z = min(_terrain_height(x, y) - 0.008, zt)
+                z = min(_terrain_height(x, y) - 0.010, zt)
             else:
-                z = zt + 0.012 * math.sin(1.9 * y + j * 1.1)
+                z = zt + 0.010 * math.sin(1.9 * y + j * 1.1)
             bed_pts.append(Gf.Vec3f(x, y, z))
             bed_uvs.append(Gf.Vec2f(uc * 2.2, t * 8.0))
     for i in range(segs):
@@ -798,81 +915,99 @@ def _build_stream(
     bpv.Set(bed_uvs)
     _bind_mat(bed.GetPrim(), bed_mat)
 
-    # Smooth water surface plane (keeps canonical path + holofield:waterZone=True)
+    # Tessellated 96x10 animated wave WaterSurface (1,067 verts, doNotCastShadows=True!)
+    segs_y = 96
+    segs_x = 10
+    w_half = 0.86
     w_pts: list[Gf.Vec3f] = []
+    w_nrms: list[Gf.Vec3f] = []
     w_uvs: list[Gf.Vec2f] = []
     w_counts: list[int] = []
     w_indices: list[int] = []
-    w_half = 0.76
-    for i in range(segs + 1):
-        t = i / segs
-        y = y0 + (y1 - y0) * t
+    for iy in range(segs_y + 1):
+        ty = iy / segs_y
+        y = y0 + (y1 - y0) * ty
         sx = _stream_x(y)
-        w_pts.append(Gf.Vec3f(sx - w_half, y, -0.045))
-        w_pts.append(Gf.Vec3f(sx + w_half, y, -0.045))
-        w_uvs.append(Gf.Vec2f(0.0, t * 7.0))
-        w_uvs.append(Gf.Vec2f(1.0, t * 7.0))
-    for i in range(segs):
-        a = 2 * i
-        w_counts.append(4)
-        w_indices.extend([a, a + 1, a + 3, a + 2])
+        for ix in range(segs_x + 1):
+            tx = ix / segs_x
+            dx = -w_half + 2.0 * w_half * tx
+            w_pts.append(Gf.Vec3f(sx + dx, y, -0.045))
+            w_nrms.append(Gf.Vec3f(0.0, 0.0, 1.0))
+            # World-proportional square UVs (~1.1m x 1.25m per tile, zero stretching!)
+            w_uvs.append(Gf.Vec2f((dx / 1.52) * 1.4, (y - y0) / 1.25))
+    stride_x = segs_x + 1
+    for iy in range(segs_y):
+        for ix in range(segs_x):
+            a = iy * stride_x + ix
+            w_counts.append(4)
+            w_indices.extend([a, a + 1, a + stride_x + 1, a + stride_x])
+
     water = UsdGeom.Mesh.Define(stage, "/World/Environment/Stream/WaterSurface")
     water.CreatePointsAttr(w_pts)
+    water.CreateNormalsAttr(w_nrms)
+    water.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
     water.CreateFaceVertexCountsAttr(w_counts)
     water.CreateFaceVertexIndicesAttr(w_indices)
     water.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
     wpv = UsdGeom.PrimvarsAPI(water).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
     wpv.Set(w_uvs)
     _bind_mat(water.GetPrim(), water_mat)
+    _no_shadow(water.GetPrim())
     water.GetPrim().CreateAttribute("holofield:waterZone", Sdf.ValueTypeNames.Bool).Set(True)
 
-    # Narrow undulating shoreline foam ribbons hugging both stream edges
-    for side_tag, sign in (("L", -1.0), ("R", 1.0)):
-        f_pts: list[Gf.Vec3f] = []
-        f_uvs: list[Gf.Vec2f] = []
-        f_counts: list[int] = []
-        f_indices: list[int] = []
-        for i in range(segs + 1):
-            t = i / segs
-            y = y0 + (y1 - y0) * t
-            sx = _stream_x(y)
-            w_rib = 0.018 + 0.032 * (math.sin(2.4 * y + (0.0 if sign < 0 else 1.7)) ** 2)
-            edge_x = sx + sign * 0.72
-            in_x = edge_x - sign * w_rib
-            x_a, x_b = (edge_x, in_x) if sign < 0 else (in_x, edge_x)
-            f_pts.append(Gf.Vec3f(x_a, y, -0.040))
-            f_pts.append(Gf.Vec3f(x_b, y, -0.040))
-            f_uvs.append(Gf.Vec2f(0.0, t * 10.0))
-            f_uvs.append(Gf.Vec2f(1.0, t * 10.0))
-        for i in range(segs):
-            a = 2 * i
-            f_counts.append(4)
-            f_indices.extend([a, a + 1, a + 3, a + 2])
-        fm = UsdGeom.Mesh.Define(stage, f"/World/Environment/Stream/ShoreFoam_{side_tag}")
-        fm.CreatePointsAttr(f_pts)
-        fm.CreateFaceVertexCountsAttr(f_counts)
-        fm.CreateFaceVertexIndicesAttr(f_indices)
+    # 4 faceted organic river-cobble stepping stones seated firmly down onto StreamBed (z_bot=-0.22!)
+    stone_specs = (
+        (-0.25, -0.18, 0.21, 0.17, 18.0),
+        (0.18, 0.16, 0.19, 0.22, -24.0),
+        (0.60, -0.14, 0.22, 0.18, 35.0),
+        (1.02, 0.15, 0.20, 0.17, -12.0),
+    )
+    for si, (sy, lat_off, rx, ry, yaw) in enumerate(stone_specs):
+        _add_river_cobble_mesh(
+            stage,
+            f"/World/Environment/Stream/SteppingStone_{si}",
+            (_stream_x(sy) + lat_off, sy, 0.0),
+            rx, ry, -0.22, 0.015, yaw, stone_mat, seed=si,
+        )
+
+    # Localized broken lacy riffle/wake foam patches (NO painted full-length bank stripes!)
+    def _build_foam_patches(prim_path: str, patches: list[tuple[float, float, float, float]]) -> None:
+        fp: list[Gf.Vec3f] = []
+        fuv: list[Gf.Vec2f] = []
+        fc: list[int] = []
+        fi: list[int] = []
+        for cx, cy, hw, hl in patches:
+            base = len(fp)
+            fp.extend([
+                Gf.Vec3f(cx - hw, cy - hl, -0.041),
+                Gf.Vec3f(cx + hw, cy - hl, -0.041),
+                Gf.Vec3f(cx + hw, cy + hl, -0.041),
+                Gf.Vec3f(cx - hw, cy + hl, -0.041),
+            ])
+            fuv.extend([Gf.Vec2f(0.0, 0.0), Gf.Vec2f(1.0, 0.0), Gf.Vec2f(1.0, 1.0), Gf.Vec2f(0.0, 1.0)])
+            fc.append(4)
+            fi.extend([base, base + 1, base + 2, base + 3])
+        fm = UsdGeom.Mesh.Define(stage, prim_path)
+        fm.CreatePointsAttr(fp)
+        fm.CreateFaceVertexCountsAttr(fc)
+        fm.CreateFaceVertexIndicesAttr(fi)
         fm.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
         fpv = UsdGeom.PrimvarsAPI(fm).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
-        fpv.Set(f_uvs)
+        fpv.Set(fuv)
         _bind_mat(fm.GetPrim(), foam_mat)
         _no_shadow(fm.GetPrim())
 
-    # 4 smooth flat river stepping stones (collidable crossing!)
-    for si, (sy, lat_off, sc_xy, yaw) in enumerate((
-        (-0.25, -0.18, (0.20, 0.16, 0.062), 18.0),
-        (0.18, 0.16, (0.18, 0.21, 0.060), -24.0),
-        (0.60, -0.14, (0.21, 0.17, 0.064), 35.0),
-        (1.02, 0.15, (0.19, 0.16, 0.060), -12.0),
-    )):
-        st_sp = UsdGeom.Sphere.Define(stage, f"/World/Environment/Stream/SteppingStone_{si}")
-        st_sp.CreateRadiusAttr(1.0)
-        sxf = UsdGeom.Xformable(st_sp.GetPrim())
-        sxf.AddTranslateOp().Set(Gf.Vec3d(_stream_x(sy) + lat_off, sy, -0.055))
-        sxf.AddRotateZOp().Set(float(yaw))
-        sxf.AddScaleOp().Set(Gf.Vec3f(*sc_xy))
-        _bind_mat(st_sp.GetPrim(), stone_mat)
-        UsdPhysics.CollisionAPI.Apply(st_sp.GetPrim())
+    # Downstream wake eddies behind stepping stones + riffle edges beside boulders
+    stone_wakes = [
+        (_stream_x(sy) + lat_off, sy - 0.16, rx * 1.15, 0.30)
+        for sy, lat_off, rx, _ry, _yaw in stone_specs
+    ]
+    bank_eddies = [
+        (_stream_x(ry) + (-0.54 if idx % 2 == 0 else 0.54), ry, 0.22, 0.38)
+        for idx, ry in enumerate((-2.05, -0.95, 0.45, 1.75, 2.95))
+    ]
+    _build_foam_patches("/World/Environment/Stream/ShoreFoam_L", stone_wakes)
+    _build_foam_patches("/World/Environment/Stream/ShoreFoam_R", bank_eddies)
 
 
 def _add_window_assembly(
@@ -2419,7 +2554,8 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         rough_path=tex / "river_small_rocks" / "river_small_rocks_rough_2k.jpg",
         normal_path=tex / "river_small_rocks" / "river_small_rocks_nor_gl_2k.jpg",
         ao_path=tex / "river_small_rocks" / "river_small_rocks_ao_2k.jpg",
-        base_color=(0.28, 0.28, 0.26), roughness=0.38, outdoor_wettable=True,
+        albedo_scale=(0.56, 0.58, 0.54), base_color=(0.24, 0.25, 0.22),
+        roughness=0.28, rough_scale=0.55, clearcoat=0.55, outdoor_wettable=True,
     )
     mat_roof = create_pbr_material(
         stage, "/World/Looks/CabinRoof",
@@ -2429,15 +2565,15 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         ao_path=tex / "roof_slates_02" / "roof_slates_02_ao_2k.jpg",
         albedo_scale=(0.52, 0.54, 0.58), base_color=(0.14, 0.15, 0.17), roughness=0.72, outdoor_wettable=True,
     )
-    mat_water = create_pbr_material(
-        stage, "/World/Looks/StreamWater",
-        normal_path=baked["water_ripples_nor"],
-        base_color=(0.02, 0.09, 0.11), roughness=0.02, clearcoat=1.0, clearcoat_roughness=0.012,
-        opacity=0.34, ior=1.333, uv_scale=(3.0, 9.0),
+    mat_water = create_water_mdl_material(
+        stage, "/World/Looks/StreamWater", baked["water_ripples_nor"],
     )
     mat_foam = create_pbr_material(
         stage, "/World/Looks/WaterFoam",
-        base_color=(0.76, 0.82, 0.82), roughness=0.22, opacity=0.14,
+        albedo_path=baked["water_foam_rgba"],
+        opacity_path=baked["water_foam_rgba"],
+        opacity_threshold=0.0,
+        base_color=(0.62, 0.66, 0.66), roughness=0.25, wrap_mode="clamp",
     )
     mat_rug = create_pbr_material(
         stage, "/World/Looks/HearthRugMat",
