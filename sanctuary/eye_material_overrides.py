@@ -17,13 +17,9 @@ Separate from `fur_material_overrides.py`. Never modifies any hero `.usdc` or
 texture file on disk — all changes apply strictly in memory on the composed
 USD stage and are cleanly reversible via `revert_*`.
 
-Translates Astra's Blender marmoset eye targets:
-  - Roughness: 0.177   - IOR: 1.216
-  - Coat:      0.032   - Coat roughness: 0.155
-  - Specular:  0.19
-into OmniPBR.mdl parameters that preserve warm brown/amber iris readability under
-both direct sunlight and shadowed brow ridges, with zero painted catchlights,
-zero glass-marble glare, and full preservation of independent eye articulation.
+The marmoset iris has a radial albedo map. Use a small non-emissive
+reflection lobe in RTX and a matching low clearcoat in USD Preview.
+The wet lid and the matte orbital rim have independent profiles.
 """
 from __future__ import annotations
 
@@ -61,12 +57,12 @@ class CoatMaterialProfile:
 
 DEFAULT_EYE_PROFILES: dict[str, EyeMaterialProfile] = {
     "_iris": EyeMaterialProfile(
-        roughness=0.05,
-        specular_level=0.36,
-        ior=1.36,
-        albedo_brightness=1.32,
-        clearcoat=0.12,
-        clearcoat_roughness=0.04,
+        roughness=0.135,
+        specular_level=0.22,
+        ior=1.23,
+        albedo_brightness=1.44,
+        clearcoat=0.032,
+        clearcoat_roughness=0.155,
     ),
     "_waterline": EyeMaterialProfile(
         roughness=0.45,

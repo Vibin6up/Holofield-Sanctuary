@@ -477,11 +477,17 @@ class _EnvironmentRig:
         if sky_dirty:
             self._last_phase = float(weather.phase)
             self._last_weather = str(weather.weather)
+            # As the clear sun moves overhead, shift part of the direct light
+            # into sky fill to keep recessed eyes and muzzles out of deep shade.
+            # Ease in above the day boundary and preserve cloudy/low sun settings.
+            high_sun = min(1.0, max(0.0, (weather.sun_elev - 0.28) / 0.72))
+            fill = high_sun * high_sun * (3.0 - 2.0 * high_sun) if weather.weather == "clear" else 0.0
             if self.sun_prim.IsValid():
                 sl = UsdLux.DistantLight(self.sun_prim)
                 if weather.sun_elev > 0.28:
-                    sun_int = (weather.sun_elev * 3600.0) * (1.0 if weather.weather == "clear" else 0.28)
-                    sun_ang = 2.2 if weather.weather == "clear" else 10.0
+                    sun_int = weather.sun_elev * (3600.0 - 450.0 * fill)
+                    sun_int *= 1.0 if weather.weather == "clear" else 0.28
+                    sun_ang = 2.2 + 1.5 * fill if weather.weather == "clear" else 10.0
                 elif weather.sun_elev > -0.05:
                     sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2800.0
                     sun_ang = 4.2 if weather.weather == "clear" else 11.0
@@ -533,7 +539,7 @@ class _EnvironmentRig:
                     self._last_sky_regime = sky_regime
                 if sky_regime == "day":
                     if weather.weather == "clear":
-                        dl.GetIntensityAttr().Set(1650.0)
+                        dl.GetIntensityAttr().Set(float(1650.0 + 450.0 * fill))
                         dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
                         self.settings.set_float("/rtx/fog/fogColorIntensity", 0.14)
                     else:
