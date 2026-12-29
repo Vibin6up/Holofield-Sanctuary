@@ -66,7 +66,7 @@ def pose(arm, human, index=0):
         hip = [63, 60, 64, 61][index]
         turn("thigh" + side, x, hip)
         turn("shin" + side, x, -10)
-        turn("foot" + side, x, 68 - hip)
+        turn("foot" + side, x, 62 - hip)
         turn("toes" + side, x, -15)
         turn("upperarm" + side, x, lean - 10, sign * [21, 25, 19, 26][index])
         turn("forearm" + side, x, 9)
@@ -132,7 +132,7 @@ def fit_branches(arm, mesh, index):
         patches = [patch(all_parts, s) for s in ("L", "R")]
         ends = points[patch(tips, "L")].reshape(-1, 2)
         origin = np.array([ends[:, 0].max(), ends[:, 1].min()]) + (
-            [-0.019, 0.014] if front else [-0.035, -0.026]
+            [-0.019, 0.014] if front else [-0.028, -0.026]
         )
         desired = 0.010 if front else 0.028
         offsets = np.mgrid[-6:7, -6:7].reshape(2, -1).T
@@ -267,7 +267,7 @@ def studio(out, arms, human):
             glint.data.size = 0.095
             glint.location = (side * 0.72, 0.61, 0.55)
             glint.rotation_euler = Vector((0, -0.61, -0.23)).to_track_quat("-Z", "Y").to_euler()
-            glint.data.energy = 2.85
+            glint.data.energy = 2.0
 
     def render(label, center, angle, width, w, h):
         camera.data.ortho_scale = width
@@ -285,7 +285,7 @@ def studio(out, arms, human):
         for i, arm in enumerate(arms):
             arm.rotation_euler.z = radians(20 if not posed else 33 if human else [38, 27, 41, 32][i])
             arm.location.x = ((n - 1) * 0.5 - i) * (0.475 if posed else 0.337)
-            arm.location.z = 0 if human else 0.006
+            arm.location.z = 0
             if posed:
                 bpy.context.view_layer.update()
                 mesh = next(o for o in arm.children if "Body" in o.name)

@@ -89,7 +89,7 @@ def build(arm, var, paint):
     ivory = tuft_texture(paint, var.tuft_rgb)
     smoke = mat(
         "mask",
-        [(0.064, 0.043, 0.029), (0.060, 0.056, 0.052), (0.109, 0.061, 0.032), (0.119, 0.086, 0.061)][
+        [(0.080, 0.055, 0.039), (0.060, 0.056, 0.052), (0.109, 0.061, 0.032), (0.109, 0.082, 0.063)][
             idx
         ],
         "face",
@@ -416,8 +416,8 @@ def build(arm, var, paint):
             h,
             root,
             Vector((0, 0.82, -0.57)),
-            Vector((root.x * 0.28, 1.5, -rng.uniform(3.5, 8.2))),
-            rng.uniform(0.9, 2.1),
+            Vector((root.x * 0.28, 1.5, -rng.uniform(4.1, 12.6))),
+            rng.uniform(0.65, 1.55),
             buff if j % 4 == 0 else charcoal,
             "head",
         )
@@ -475,6 +475,10 @@ def build(arm, var, paint):
         h.spindle(
             (s * 1.3, base + 4.05, 359.8), (s * 6, base + 3.68, 362.4), 1.29, 1.38, line, "head", 6
         )
+    # Flatten the heel and ball at the sole plane in the canonical rest pose.
+    for i, v in enumerate(m.v):
+        if any(k.startswith("foot_") for k in m.w[i]) and v.y < 38 and v.z < 4:
+            v.z = max(0, v.z - 1.65)
     # Fair the surface through the shoulder girdle, hips and knee curves.
     # Avoid transmitting skin influences across the tail and paw boundaries.
     adj = [set() for _ in m.v]
@@ -527,7 +531,14 @@ def build(arm, var, paint):
             w = blend("spine_01", "spine_02", (root.z - 195) / 46)
         else:
             w = blend("pelvis", "spine_01", (root.z - 160) / 35)
-        lock(m, root, n, flow, rng.uniform(2.1, 6.2), material, w)
+        width = rng.uniform(2.1, 6.2)
+        if n.y > 0.34:
+            # A finer, flatter lay on the chest with staggered tips.
+            width *= 0.61
+            flow *= 0.76 + 0.19 * sin(a * 31 + root.z)
+            if k < 9:
+                material = buff if j % 2 else silver
+        lock(m, root, n, flow, width, material, w)
     for j in range(286):
         s = rng.choice([-1, 1])
         side = "_R" if s > 0 else "_L"

@@ -48,6 +48,16 @@ def check_grip(points, faces, offsets, label):
         assert ratio.max() < 1.65 and ratio.min() > 0.48, (label, ratio.min(), ratio.max())
 
 
+def check_soles(points):
+    """Check both heels and forefeet in Z-up bind space, including claw clearance."""
+    x, y, z = points.T
+    assert z.min() >= -1e-6
+    for side in (-1, 1):
+        for low, high in ((-0.02, 0.005), (0.005, 0.039)):
+            region = (side * x > 0) & (y >= low) & (y < high)
+            assert abs(z[region].min()) < 1e-6, (side, low, z[region].min())
+
+
 def check(path, human):
     data = path.with_suffix(".glb").read_bytes()
     size = struct.unpack_from("<I", data, 12)[0]
@@ -151,6 +161,9 @@ def check(path, human):
                         check_morph(xyz, faces, delta)
                     if np.any(delta):
                         moving.add(label)
+        if name.startswith("Marmoset_"):
+            glb = np.vstack([array(p["attributes"]["POSITION"]) for p in mesh["primitives"]])
+            check_soles(glb[:, [0, 2, 1]] * [1, -1, 1])
         if targets:
             assert moving == set(targets)
     assert active == set(bones), set(bones) - active
@@ -184,6 +197,8 @@ def check(path, human):
         assert len(p.GetAttribute("faceVertexCounts").Get()) == counts[name]
         b = UsdSkel.BindingAPI(p)
         assert b.GetSkeletonRel().GetTargets() == [skel.GetPath()]
+        if name.startswith("Marmoset_"):
+            check_soles(np.asarray(p.GetAttribute("points").Get()))
         n = len(p.GetAttribute("points").Get())
         w = np.asarray(b.GetJointWeightsPrimvar().Get()).reshape(n, -1)
         weights(w)

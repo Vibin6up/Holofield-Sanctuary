@@ -84,7 +84,10 @@ class Paint:
             )
             if self.name == "caregiver":
                 rgb += (0.13 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
-            shader.inputs["Coat Weight"].default_value = 1
+            # Preserve a small wet corneal reflection without obscuring the pupil.
+            if self.name != "caregiver":
+                shader.inputs["Specular IOR Level"].default_value = 0.29
+            shader.inputs["Coat Weight"].default_value = 1 if self.name == "caregiver" else 0.31
             shader.inputs["Coat Roughness"].default_value = 0.045
         else:
             if kind == "skin":
@@ -140,12 +143,13 @@ class Paint:
             rgb = (1 + field[:, :, None]) * color
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
-                rgb *= 1 + (0.22 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
+                rgb *= 1 + (0.16 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
                 rgb = rgb * (1 - belly[:, :, None]) + self.belly * ((1 + field) * belly)[:, :, None]
                 band = 0.5 + 0.5 * np.sin(58 * y + 2 * np.sin(18 * x) + field * 2.9 + np.sin(77 * x))
-                rgb = rgb * (0.57 + 0.59 * band[:, :, None])
+                # Dorsal ticking fades toward the belly where the coat lies flat.
+                rgb *= (0.56 + 0.64 * band * (1 - belly) + 0.32 * belly)[:, :, None]
                 ruff = np.clip((y - 0.47 + field * 0.13) * 3.9, 0, 1)
-                rgb = rgb * (1 - 0.62 * ruff[:, :, None])
+                rgb = rgb * (1 - 0.57 * ruff[:, :, None])
             if kind in ("agouti", "coat"):
                 silver = np.clip((field - 0.13) * 1.9, 0, 1)
                 if kind == "coat":
@@ -394,7 +398,7 @@ def relax_morph(base, offset, faces):
 
 
 def eyes(arm, bones, scale, paint, color, human=False):
-    mat = paint.mat("iris", color, "eye", 512, 0.055)
+    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.091)
     for b in bones:
         if not b.name.startswith("eye_"):
             continue
@@ -488,8 +492,8 @@ def digits(m, s, side, skin, nail, foot=False):
         if foot:
             x = 30 + 5.0 * i
             p = (s * x, 26, 9.5)
-            q = (s * x, 44, 8)
-            r = (s * (x + 1), 60 - 2.3 * (i - 2) ** 2, -1.7)
+            q = (s * x, 44, 7.2)
+            r = (s * (x + 1), 60 - 2.3 * (i - 2) ** 2, 3.25)
             if i == 0:
                 p, q, r = (s * 33, 19, 10), (s * 24, 31, 8), (s * 21, 39, 4.3)
         else:
