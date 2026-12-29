@@ -182,6 +182,13 @@ class UsdSkelTroopDriver:
         self._fruits: list[dict] = []
         self._gums: list[tuple[float, float, float]] = []
         self._door_angle_deg: float = 0.0
+        self._pet_door_rot_op: Optional[UsdGeom.XformOp] = None
+        flap_prim = stage.GetPrimAtPath("/World/Cabin/PetDoorFlap")
+        if flap_prim.IsValid():
+            for op in UsdGeom.Xformable(flap_prim).GetOrderedXformOps():
+                if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                    self._pet_door_rot_op = op
+                    break
         self.human_door_open: bool = False
         self.caregiver_near_human_door: bool = False
         self.caregiver = CaregiverKinematics()
@@ -443,12 +450,18 @@ class UsdSkelTroopDriver:
             new_y = max(-lim, min(lim, new_y))
             bumped = True
 
-        # 2) Airtight Cabin walls (FIXED: separates indoor vs outdoor, blocks N/S wall escape!)
+        # 2) Airtight Cabin walls with ZERO doorway dead-zone trap!
         in_pet_door = abs(new_y) <= 0.25
         in_human_door = self.human_door_open and (-1.66 <= new_y <= -0.88)
+        in_east_door_tunnel = (in_pet_door or in_human_door) and (-1.85 <= old_x <= -1.15)
         was_inside = (-5.42 <= old_x <= -1.52) and (-2.42 <= old_y <= 2.42)
 
-        if was_inside:
+        if in_east_door_tunnel:
+            # Free bidirectional crossing straight through open pet/human doorway!
+            if new_x < -5.30:
+                new_x = -5.30
+                bumped = True
+        elif was_inside:
             # Clamp North/South/West walls strictly
             if new_y < -2.32:
                 new_y = -2.32
@@ -466,7 +479,7 @@ class UsdSkelTroopDriver:
         else:
             # Outside cabin: cannot enter [-5.64, -1.36] x [-2.64, 2.64] except through doorways
             if -5.64 <= new_x <= -1.36 and -2.64 <= new_y <= 2.64:
-                if (in_pet_door or in_human_door) and old_x >= -1.42:
+                if (in_pet_door or in_human_door) and old_x >= -1.60:
                     pass  # clean entry through East wall doorway!
                 else:
                     # Push out along shortest escape edge
@@ -721,10 +734,13 @@ class UsdSkelTroopDriver:
         # Innate FAP #1: Swing hinged pet-flap door open smoothly when any marmoset pushes it
         target_angle = 0.0
         for ag in self.agents.values():
-            if abs(ag.x - (-1.5)) < 0.44 and abs(ag.y) < 0.38:
-                target_angle = 58.0 if ag.x > -1.5 else -58.0
+            if abs(ag.x - (-1.5)) < 0.72 and abs(ag.y) < 0.44:
+                # +72 deg swings inward (-X) when entering from porch; -72 deg swings outward (+X)
+                target_angle = 72.0 if ag.x > -1.5 else -72.0
                 break
-        self._door_angle_deg += (target_angle - self._door_angle_deg) * min(1.0, 9.0 * dt)
+        self._door_angle_deg += (target_angle - self._door_angle_deg) * min(1.0, 10.0 * dt)
+        if self._pet_door_rot_op is not None:
+            self._pet_door_rot_op.Set(float(self._door_angle_deg))
         hinge = self.stage.GetPrimAtPath("/World/Cabin/PetDoorHinge")
         if hinge.IsValid():
             attr = hinge.GetAttribute("drive:angular:physics:targetPosition")
@@ -834,17 +850,20 @@ class UsdSkelTroopDriver:
         self.caregiver_near_human_door = door_dist < 0.95
         door_passable = self.human_door_open or self.caregiver_near_human_door
 
-        # Cabin walls (allow smooth passage through Human Doorway y in [-1.66, -0.88])
+        # Cabin walls with ZERO dead-zone trap (free bidirectional crossing when doorway open!)
         in_hdoor = door_passable and (-1.66 <= ny <= -0.88)
+        in_hdoor_tunnel = in_hdoor and (-1.85 <= cg.x <= -1.15)
         was_in = (-5.42 <= cg.x <= -1.52) and (-2.42 <= cg.y <= 2.42)
-        if was_in:
+        if in_hdoor_tunnel:
+            nx = max(-5.18, nx)
+        elif was_in:
             ny = max(-2.22, min(2.22, ny))
             nx = max(-5.18, nx)
             if nx > -1.72 and not in_hdoor:
                 nx = -1.72
         else:
             if -5.74 <= nx <= -1.26 and -2.74 <= ny <= 2.74:
-                if in_hdoor and cg.x >= -1.42:
+                if in_hdoor and cg.x >= -1.60:
                     pass
                 else:
                     dl = abs(nx - (-5.74))

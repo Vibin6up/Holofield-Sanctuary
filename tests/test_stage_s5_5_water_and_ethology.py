@@ -222,3 +222,42 @@ def test_s5_5_05_caregiver_avatar_control_and_api(tmp_path: Path) -> None:
     assert abs(av["strafe"] - 0.1) < 1e-6 and abs(av["fwd"] - 0.3) < 1e-6
     assert av["crouch"] is True and av["wave"] is True
 
+
+def test_s5_5_06_pet_and_human_doors_swing_and_pass_through(tmp_path: Path) -> None:
+    from sanctuary.portal_server import _INDEX_HTML
+
+    stage_copy = tmp_path / "world_doors.usdc"
+    shutil.copy2(USDC_PATH, stage_copy)
+    stage = Usd.Stage.Open(str(stage_copy))
+    driver = UsdSkelTroopDriver(stage)
+
+    # 1) Momo walks straight from porch (-1.10, 0.0) through PetDoorFlap (-1.50) into cabin (-2.10)
+    driver.agents["momo"].x, driver.agents["momo"].y = -1.10, 0.0
+    for step in range(20):
+        nx = -1.10 - (step + 1) * 0.05
+        rx, ry, bumped, _, _ = driver._resolve_collisions("momo", driver.agents["momo"].x, 0.0, nx, 0.0)
+        assert not bumped, f"Bounced in pet-doorway dead zone at x={nx:.2f} -> {rx:.2f}"
+        driver.agents["momo"].x, driver.agents["momo"].y = rx, ry
+        driver.step_world_props(dt=0.06)
+    assert driver.agents["momo"].x < -1.95, f"Momo failed to enter cabin: x={driver.agents['momo'].x:.2f}"
+
+    # Verify PetDoorFlap swings visibly (> 50 deg) when Momo stands at doorway
+    driver.agents["momo"].x, driver.agents["momo"].y = -1.35, 0.0
+    for _ in range(12):
+        driver.step_world_props(dt=0.06)
+    assert driver._pet_door_rot_op is not None
+    assert abs(float(driver._pet_door_rot_op.Get())) > 50.0, f"Pet door did not swing: {driver._pet_door_rot_op.Get()}"
+
+    # 2) Caregiver walks straight from porch (-1.00, -1.27) through auto-opened Human Door into cabin (-2.10)
+    driver.caregiver.x, driver.caregiver.y = -1.00, -1.27
+    driver.caregiver.yaw_rad = math.pi * 0.5  # facing -X (west into cabin)
+    for _ in range(12):
+        driver.step_caregiver(fwd_delta=0.10, dt=0.06)
+    assert driver.caregiver.x < -1.95, f"Caregiver stuck at Human Door: x={driver.caregiver.x:.2f}"
+
+    # 3) Portal UI exposes interactive fullscreen mode & floating HUD
+    assert "requestFullscreen" in _INDEX_HTML
+    assert "btn-fs" in _INDEX_HTML
+    assert "fs-hud" in _INDEX_HTML
+
+

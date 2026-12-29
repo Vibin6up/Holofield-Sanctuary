@@ -123,6 +123,14 @@ class _EnvironmentRig:
         self.rain_prim = stage.GetPrimAtPath("/World/Sky/RainCurves")
         self.eave_drips_prim = stage.GetPrimAtPath("/World/Sky/EaveDrips")
         self.human_door_hinge = stage.GetPrimAtPath("/World/Cabin/HumanDoorHinge")
+        self._human_door_deg = 0.0
+        self._human_door_rot_op = None
+        hleaf_prim = stage.GetPrimAtPath("/World/Cabin/HumanDoorLeaf")
+        if hleaf_prim.IsValid():
+            for op in UsdGeom.Xformable(hleaf_prim).GetOrderedXformOps():
+                if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ:
+                    self._human_door_rot_op = op
+                    break
 
         # Cache tessellated WaterSurface base coordinates for fast NumPy wave+normal animation
         self._water_base_xy = None
@@ -676,11 +684,17 @@ class _EnvironmentRig:
 
 
     def set_human_door(self, open_frac: float) -> None:
-        if not self.human_door_hinge.IsValid():
-            return
-        attr = self.human_door_hinge.GetAttribute("drive:angular:physics:targetPosition")
-        if attr:
-            attr.Set(float(max(0.0, min(1.0, open_frac)) * 72.0))
+        # Rotating +Y door leaf by +82 deg around +Z swings it cleanly INWARD (-X) into the cabin!
+        target_deg = max(0.0, min(1.0, float(open_frac))) * 82.0
+        self._human_door_deg += (target_deg - self._human_door_deg) * 0.35
+        if abs(target_deg - self._human_door_deg) < 0.25:
+            self._human_door_deg = target_deg
+        if self._human_door_rot_op is not None:
+            self._human_door_rot_op.Set(float(self._human_door_deg))
+        if self.human_door_hinge.IsValid():
+            attr = self.human_door_hinge.GetAttribute("drive:angular:physics:targetPosition")
+            if attr:
+                attr.Set(float(self._human_door_deg))
 
 
 def run_s3(

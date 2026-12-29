@@ -264,6 +264,43 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     position: absolute; right: 10px; bottom: 8px; font-size: 11px; color: rgba(232,238,245,0.75);
     background: rgba(7,10,14,0.58); padding: 3px 8px; border-radius: 6px; pointer-events: none;
   }
+  .btn-fs-overlay {
+    position: absolute; top: 10px; right: 10px; z-index: 20;
+    background: rgba(12, 16, 21, 0.72); border: 1px solid rgba(255,255,255,0.22);
+    backdrop-filter: blur(8px); font-weight: 600; padding: 6px 10px;
+  }
+  .viewport-box:fullscreen, .viewport-box:-webkit-full-screen, .viewport-box.vp-fullscreen {
+    position: fixed; inset: 0; z-index: 9999; width: 100vw; height: 100vh;
+    aspect-ratio: auto; border-radius: 0; border: none; background: #000;
+  }
+  .viewport-box:fullscreen .btn-fs-overlay,
+  .viewport-box:-webkit-full-screen .btn-fs-overlay,
+  .viewport-box.vp-fullscreen .btn-fs-overlay { display: none; }
+  .viewport-box:fullscreen .vp-hint,
+  .viewport-box:-webkit-full-screen .vp-hint,
+  .viewport-box.vp-fullscreen .vp-hint { display: none; }
+  .fs-hud {
+    display: none; position: absolute; inset: 0; z-index: 30; pointer-events: none;
+    flex-direction: column; justify-content: space-between; padding: 12px;
+  }
+  .viewport-box:fullscreen .fs-hud,
+  .viewport-box:-webkit-full-screen .fs-hud,
+  .viewport-box.vp-fullscreen .fs-hud { display: flex; }
+  .fs-hud.hud-hidden .fs-bar { opacity: 0; pointer-events: none; }
+  .fs-hud.hud-hidden .fs-restore { display: inline-flex; pointer-events: auto; }
+  .fs-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+    pointer-events: auto; background: rgba(10, 14, 20, 0.68); border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 12px; padding: 8px 10px; backdrop-filter: blur(10px);
+    transition: opacity 0.16s ease;
+  }
+  .fs-group { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .fs-bar button { padding: 5px 8px; font-size: 11px; background: rgba(30, 41, 59, 0.78); }
+  .fs-restore {
+    display: none; position: absolute; top: 12px; right: 12px;
+    background: rgba(10, 14, 20, 0.72); border: 1px solid rgba(255,255,255,0.22);
+    font-size: 11px; padding: 5px 10px; border-radius: 8px;
+  }
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
   .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; }
   button {
@@ -312,7 +349,52 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div id="vp" class="viewport-box" draggable="false">
         <img id="vp-img" src="/frame.jpg" alt="Live Sanctuary Viewport" draggable="false" />
+        <button id="btn-fs" class="btn-fs-overlay" type="button" title="Toggle Fullscreen">⛶ Fullscreen</button>
         <div id="vp-hint" class="vp-hint">Drag to orbit · Scroll to zoom · WASD/QE to pan</div>
+
+        <div id="fs-hud" class="fs-hud">
+          <button id="btn-fs-restore" class="fs-restore" type="button">Show HUD (H)</button>
+          <div class="fs-bar">
+            <div class="fs-group">
+              <span id="fs-status" class="badge live">LIVE</span>
+              <span id="fs-avatar" class="badge">Standing</span>
+            </div>
+            <div class="fs-group" id="fs-cam-group">
+              <button data-cam="avatar">Avatar 1P</button>
+              <button data-cam="avatar_3p">Follow</button>
+              <button data-cam="visitor">Visitor</button>
+              <button data-cam="cabin">Cabin</button>
+              <button data-cam="stream">Stream</button>
+              <button data-cam="momo">Momo</button>
+              <button data-cam="pip">Pip</button>
+              <button data-cam="kiki">Kiki</button>
+              <button data-cam="luna">Luna</button>
+            </div>
+          </div>
+          <div class="fs-bar">
+            <div class="fs-group" id="fs-move-group">
+              <button data-hold="fwd">W</button>
+              <button data-hold="left">A</button>
+              <button data-hold="back">S</button>
+              <button data-hold="right">D</button>
+              <button data-hold="turnL">↺</button>
+              <button data-hold="turnR">↻</button>
+              <button id="fs-kneel">Kneel (C)</button>
+              <button id="fs-wave">Wave (F)</button>
+              <button id="fs-door">Door</button>
+            </div>
+            <div class="fs-group">
+              <button data-tod="day">Day</button>
+              <button data-tod="sunset">Sunset</button>
+              <button data-tod="night">Night</button>
+              <button data-wx="clear">Clear</button>
+              <button data-wx="rain">Rain</button>
+              <button data-wx="snow">Snow</button>
+              <button id="btn-fs-hide">Hide HUD (H)</button>
+              <button id="btn-fs-exit">✕ Exit</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="row" id="cam-row">
@@ -359,6 +441,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-wx="snow">Snow</button>
         <button id="btn-door">Human Door: Closed</button>
         <button id="btn-pause">Pause</button>
+        <button id="btn-fs-bar" type="button">⛶ Fullscreen</button>
       </div>
 
       <div class="eyes-wrap">
@@ -388,6 +471,15 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const btnKneel = document.getElementById('btn-kneel');
   const btnWave = document.getElementById('btn-wave');
   const vpHint = document.getElementById('vp-hint');
+  const fsHud = document.getElementById('fs-hud');
+  const btnFs = document.getElementById('btn-fs');
+  const btnFsBar = document.getElementById('btn-fs-bar');
+  const btnFsExit = document.getElementById('btn-fs-exit');
+  const btnFsHide = document.getElementById('btn-fs-hide');
+  const btnFsRestore = document.getElementById('btn-fs-restore');
+  const fsKneel = document.getElementById('fs-kneel');
+  const fsWave = document.getElementById('fs-wave');
+  const fsDoor = document.getElementById('fs-door');
 
   let stateDoorOpen = false;
   let statePaused = false;
@@ -456,6 +548,41 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     e.preventDefault();
   }, { passive: false });
 
+  // Prevent HUD button taps from initiating viewport drag-to-look
+  fsHud.addEventListener('pointerdown', (e) => e.stopPropagation());
+  btnFs.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+  function isInFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement || vp.classList.contains('vp-fullscreen'));
+  }
+  function enterFullscreen() {
+    fsHud.classList.remove('hud-hidden');
+    if (vp.requestFullscreen) {
+      vp.requestFullscreen().catch(() => vp.classList.add('vp-fullscreen'));
+    } else if (vp.webkitRequestFullscreen) {
+      try { vp.webkitRequestFullscreen(); } catch (_) { vp.classList.add('vp-fullscreen'); }
+    } else {
+      vp.classList.add('vp-fullscreen');
+    }
+  }
+  function exitFullscreen() {
+    vp.classList.remove('vp-fullscreen');
+    fsHud.classList.remove('hud-hidden');
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+      try { document.webkitExitFullscreen(); } catch (_) {}
+    }
+  }
+  function toggleFullscreen() {
+    if (isInFullscreen()) exitFullscreen(); else enterFullscreen();
+  }
+  btnFs.addEventListener('click', toggleFullscreen);
+  btnFsBar.addEventListener('click', toggleFullscreen);
+  btnFsExit.addEventListener('click', exitFullscreen);
+  btnFsHide.addEventListener('click', () => fsHud.classList.add('hud-hidden'));
+  btnFsRestore.addEventListener('click', () => fsHud.classList.remove('hud-hidden'));
+
   // Smooth continuous keyboard walking/turning loop (60 ms cadence!)
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
@@ -469,12 +596,16 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     } else if (k === 'f' || k === ' ') {
       sendControl({ avatar_wave: true });
       e.preventDefault();
+    } else if (k === 'h' && isInFullscreen()) {
+      fsHud.classList.toggle('hud-hidden');
+    } else if (k === 'escape' && vp.classList.contains('vp-fullscreen')) {
+      exitFullscreen();
     }
   });
   window.addEventListener('keyup', (e) => heldKeys.delete(e.key.toLowerCase()));
   window.addEventListener('blur', () => { heldKeys.clear(); heldBtns.clear(); });
 
-  document.querySelectorAll('#avatar-row button[data-hold]').forEach(btn => {
+  document.querySelectorAll('button[data-hold]').forEach(btn => {
     const act = btn.dataset.hold;
     const start = (e) => { heldBtns.add(act); e.preventDefault(); };
     const stop = () => heldBtns.delete(act);
@@ -501,44 +632,45 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     if (Object.keys(p).length > 0) sendControl(p);
   }, 60);
 
-  btnKneel.addEventListener('click', () => {
+  function toggleKneel() {
     stateCrouch = !stateCrouch;
     sendControl({ avatar_crouch: stateCrouch });
-  });
-  btnWave.addEventListener('click', () => {
-    sendControl({ avatar_wave: true });
-  });
+  }
+  function triggerWave() { sendControl({ avatar_wave: true }); }
+  function toggleDoor() {
+    stateDoorOpen = !stateDoorOpen;
+    sendControl({ human_door_open: stateDoorOpen });
+  }
+  btnKneel.addEventListener('click', toggleKneel);
+  fsKneel.addEventListener('click', toggleKneel);
+  btnWave.addEventListener('click', triggerWave);
+  fsWave.addEventListener('click', triggerWave);
+  fsDoor.addEventListener('click', toggleDoor);
 
-  document.querySelectorAll('#cam-row button[data-cam]').forEach(btn => {
+  document.querySelectorAll('button[data-cam]').forEach(btn => {
     btn.addEventListener('click', () => {
       stateCam = btn.dataset.cam;
-      document.querySelectorAll('#cam-row button').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
+      document.querySelectorAll('button[data-cam]').forEach(b => b.classList.toggle('active', b.dataset.cam === stateCam));
       sendControl({ camera_mode: stateCam });
     });
   });
-  document.querySelectorAll('#env-row button[data-tod]').forEach(btn => {
+  document.querySelectorAll('button[data-tod]').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#env-row button').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
+      document.querySelectorAll('button[data-tod]').forEach(b => b.classList.toggle('active', b.dataset.tod === btn.dataset.tod));
       sendControl({ time_of_day: btn.dataset.tod });
     });
   });
   todSlider.addEventListener('input', () => {
-    document.querySelectorAll('#env-row button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('button[data-tod]').forEach(b => b.classList.remove('active'));
     sendControl({ time_phase: parseFloat(todSlider.value) });
   });
-  document.querySelectorAll('#wx-row button[data-wx]').forEach(btn => {
+  document.querySelectorAll('button[data-wx]').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#wx-row button[data-wx]').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
+      document.querySelectorAll('button[data-wx]').forEach(b => b.classList.toggle('active', b.dataset.wx === btn.dataset.wx));
       sendControl({ weather_mode: btn.dataset.wx });
     });
   });
-  btnDoor.addEventListener('click', () => {
-    stateDoorOpen = !stateDoorOpen;
-    sendControl({ human_door_open: stateDoorOpen });
-  });
+  btnDoor.addEventListener('click', toggleDoor);
   btnPause.addEventListener('click', () => {
     statePaused = !statePaused;
     sendControl({ paused: statePaused });
@@ -573,7 +705,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
       if (s.controls) {
         stateCam = s.controls.camera_mode || 'visitor';
-        document.querySelectorAll('#cam-row button[data-cam]').forEach(b => {
+        document.querySelectorAll('button[data-cam]').forEach(b => {
           b.classList.toggle('active', b.dataset.cam === stateCam);
         });
         vpHint.textContent = (stateCam === 'avatar' || stateCam === 'avatar_3p')
@@ -582,9 +714,13 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         stateCrouch = !!s.controls.avatar_crouch;
         btnKneel.className = stateCrouch ? 'active' : '';
         btnKneel.textContent = stateCrouch ? 'Stand Up (C)' : 'Kneel (C)';
+        fsKneel.className = stateCrouch ? 'active' : '';
+        fsKneel.textContent = stateCrouch ? 'Stand (C)' : 'Kneel (C)';
         stateDoorOpen = !!s.controls.human_door_open;
         btnDoor.textContent = stateDoorOpen ? 'Human Door: Open' : 'Human Door: Closed';
         btnDoor.className = stateDoorOpen ? 'door-open' : '';
+        fsDoor.textContent = stateDoorOpen ? 'Door: Open' : 'Door: Closed';
+        fsDoor.className = stateDoorOpen ? 'door-open' : '';
         statePaused = !!s.controls.paused;
         btnPause.textContent = statePaused ? 'Resume' : 'Pause';
         btnPause.className = statePaused ? 'active' : '';
@@ -592,10 +728,13 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           todSlider.value = wx.phase;
         }
       }
+      document.getElementById('fs-status').textContent =
+        `${(s.fps ?? 0).toFixed(1)} FPS · ${(wx.weather || 'clear').toUpperCase()} · ${wx.outdoor_temp_c ?? 21}°C`;
       if (s.caregiver) {
         const cg = s.caregiver;
         const posTxt = `${cg.crouching ? 'Kneeling' : 'Standing'}${cg.inside_cabin ? ' · Cabin' : ''} (${cg.x}, ${cg.y})`;
         document.getElementById('b-avatar').textContent = posTxt;
+        document.getElementById('fs-avatar').textContent = posTxt;
       }
 
       const al = document.getElementById('agent-list');

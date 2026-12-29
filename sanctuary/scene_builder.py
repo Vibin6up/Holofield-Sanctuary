@@ -1270,10 +1270,12 @@ def _build_cabin(
     ):
         _add_box_mesh(stage, f"/World/Cabin/{dname}", dc, ds, dmat, uv_per_meter=0.6, collide=col, world_uv=True)
 
-    # Hinged Half-Lite Cottage Human Door (rigid body leaf pivoted around Z at (-1.50, -1.70, 0.08))
+    # Hinged Half-Lite Cottage Human Door (kinematic hinge-pivoted leaf at (-1.50, -1.70, 0.08))
     hleaf = UsdGeom.Xform.Define(stage, "/World/Cabin/HumanDoorLeaf")
-    UsdGeom.Xformable(hleaf.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-1.50, -1.70, 0.08))
-    UsdPhysics.RigidBodyAPI.Apply(hleaf.GetPrim())
+    hxf = UsdGeom.Xformable(hleaf.GetPrim())
+    hxf.AddTranslateOp().Set(Gf.Vec3d(-1.50, -1.70, 0.08))
+    hxf.AddRotateZOp().Set(0.0)
+    UsdPhysics.RigidBodyAPI.Apply(hleaf.GetPrim()).CreateKinematicEnabledAttr(True)
     UsdPhysics.MassAPI.Apply(hleaf.GetPrim()).CreateMassAttr(18.0)
 
     leaf_col = _add_box_mesh(
@@ -1354,9 +1356,15 @@ def _build_cabin(
     ):
         _add_box_mesh(stage, f"/World/Cabin/{dname}", dc, ds, dmat, uv_per_meter=0.6, collide=col, world_uv=True)
 
-    # Hinged Pet-Flap Door (dynamic rigid body hung on top Y-axis RevoluteJoint at z=0.64)
-    flap = _add_box_mesh(stage, "/World/Cabin/PetDoorFlap", (-1.5, 0.0, 0.35), (0.035, 0.56, 0.58), walnut_mat, collide=True, uv_per_meter=0.75, world_uv=True)
-    UsdPhysics.RigidBodyAPI.Apply(flap.GetPrim())
+    # Hinged Pet-Flap Door (kinematic hinge-pivoted at top Y-axis (-1.5, 0.0, 0.64) — never jams!)
+    flap = _add_box_mesh(
+        stage, "/World/Cabin/PetDoorFlap", (0.0, 0.0, -0.285), (0.035, 0.54, 0.55),
+        walnut_mat, collide=True, uv_per_meter=0.75, world_uv=True,
+    )
+    f_xf = UsdGeom.Xformable(flap.GetPrim())
+    f_xf.AddTranslateOp().Set(Gf.Vec3d(-1.5, 0.0, 0.64))
+    f_xf.AddRotateYOp().Set(0.0)
+    UsdPhysics.RigidBodyAPI.Apply(flap.GetPrim()).CreateKinematicEnabledAttr(True)
     UsdPhysics.MeshCollisionAPI.Apply(flap.GetPrim()).CreateApproximationAttr("boundingCube")
     UsdPhysics.MassAPI.Apply(flap.GetPrim()).CreateMassAttr(0.6)
 
@@ -1365,7 +1373,7 @@ def _build_cabin(
     hinge.CreateBody1Rel().SetTargets([Sdf.Path("/World/Cabin/PetDoorFlap")])
     hinge.CreateAxisAttr(UsdGeom.Tokens.y)
     hinge.CreateLocalPos0Attr(Gf.Vec3f(-1.5, 0.0, 0.64))
-    hinge.CreateLocalPos1Attr(Gf.Vec3f(-1.5, 0.0, 0.64))
+    hinge.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
     hinge.CreateLowerLimitAttr(-75.0)
     hinge.CreateUpperLimitAttr(75.0)
     drive = UsdPhysics.DriveAPI.Apply(hinge.GetPrim(), "angular")
