@@ -91,6 +91,7 @@ def test_s5_03_portal_http_server_api() -> None:
             assert "b-temp-out" in html
             assert "b-temp-in" in html
             assert "btn-cycle" in html
+            assert "btn-mpov" in html
 
         for media_path in ("/frame.jpg", "/eyes.jpg"):
             with urllib.request.urlopen(f"{base}{media_path}", timeout=5) as r:
@@ -128,5 +129,17 @@ def test_s5_03_portal_http_server_api() -> None:
             assert ctrl["human_door_open"] is True
             assert ctrl["paused"] is True
             assert ctrl["day_length_sec"] == 300.0
+
+        req2 = urllib.request.Request(
+            f"{base}/api/control",
+            data=json.dumps({"camera_mode": "momo", "marmoset_pov": "1p"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            assert r.status == 200
+            body2 = json.loads(r.read().decode("utf-8"))
+            assert body2["controls"]["camera_mode"] == "momo"
+            assert body2["controls"]["marmoset_pov"] == "1p"
     finally:
         srv.close()

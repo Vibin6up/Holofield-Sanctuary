@@ -1375,6 +1375,7 @@ def run_s5_portal(
         dist = max(0.85, min(18.0, float(controls.get("orbit_dist", 5.4))))
         tx, ty, tz = [float(c) for c in controls.get("target_xyz", [-0.95, 0.35, 0.80])]
 
+        p_cam.GetClippingRangeAttr().Set(Gf.Vec2f(0.05, 250.0))
         if mode == "avatar":
             p_cam.GetFocalLengthAttr().Set(20.0)
             c_pos, c_tgt = driver.caregiver_eye_pose()
@@ -1411,13 +1412,19 @@ def run_s5_portal(
             p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(5.45, -2.10, 1.42), Gf.Vec3d(3.65, 0.85, -0.05))
         elif mode in driver.agents:
-            p_cam.GetFocalLengthAttr().Set(22.0)
-            ag = driver.agents[mode]
-            fd = max(0.75, min(4.0, dist * 0.28))
-            cx = ag.x + fd * math.cos(pitch) * math.cos(yaw)
-            cy = ag.y + fd * math.cos(pitch) * math.sin(yaw)
-            cz = max(0.25, ag.z + 0.26 + fd * math.sin(pitch))
-            _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(ag.x, ag.y, ag.z + 0.22))
+            if str(controls.get("marmoset_pov", "3p")) == "1p":
+                p_cam.GetFocalLengthAttr().Set(12.5)
+                p_cam.GetClippingRangeAttr().Set(Gf.Vec2f(0.03, 250.0))
+                m_pos, m_tgt = driver.marmoset_eye_pose(mode)
+                _aim_portal_cam(Gf.Vec3d(*m_pos), Gf.Vec3d(*m_tgt))
+            else:
+                p_cam.GetFocalLengthAttr().Set(22.0)
+                ag = driver.agents[mode]
+                fd = max(0.75, min(4.0, dist * 0.28))
+                cx = ag.x + fd * math.cos(pitch) * math.cos(yaw)
+                cy = ag.y + fd * math.cos(pitch) * math.sin(yaw)
+                cz = max(0.25, ag.z + 0.26 + fd * math.sin(pitch))
+                _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(ag.x, ag.y, ag.z + 0.22))
         else:
             p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))

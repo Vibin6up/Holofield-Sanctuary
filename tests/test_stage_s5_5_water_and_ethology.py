@@ -216,6 +216,11 @@ def test_s5_5_05_caregiver_avatar_control_and_api(tmp_path: Path) -> None:
     assert abs(math.hypot(cpos[0] - driver.caregiver.x, cpos[1] - driver.caregiver.y) - 0.20) < 1e-4
     assert math.hypot(ctgt[0] - cpos[0], ctgt[1] - cpos[1]) > 0.1
 
+    # Marmoset 1st-person eye pose returns finite (pos, tgt) looking ~2.0 m forward
+    mpos, mtgt = driver.marmoset_eye_pose("momo")
+    assert all(math.isfinite(c) for c in mpos + mtgt)
+    assert abs(math.dist(mpos, mtgt) - 2.0) < 1e-4
+
     # Approaching Human Door auto-opens it
     driver.caregiver.x, driver.caregiver.y = -0.95, -1.27
     driver.step_caregiver(dt=0.06)

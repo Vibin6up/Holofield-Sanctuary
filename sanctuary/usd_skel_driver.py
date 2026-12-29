@@ -82,6 +82,7 @@ class AgentKinematics:
     head_yaw: float = 0.0
     head_pitch: float = 0.0
     vergence_rad: float = 0.03
+    eye_local_yz: tuple[float, float] = (0.238, 0.191)
     vel_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bumped: bool = False
     eating_timer: float = 0.0
@@ -567,6 +568,7 @@ class UsdSkelTroopDriver:
             ag.head_pitch = float(head_pitch)
         if vergence_rad is not None:
             ag.vergence_rad = float(vergence_rad)
+        ag.eye_local_yz = (float(eye_local_xyz[1]), float(eye_local_xyz[2]))
         if name in self._skels:
             sh = self._skels[name]
             rot_out: list[Gf.Quatf] = []
@@ -1041,6 +1043,20 @@ class UsdSkelTroopDriver:
         tgt_y = cam_y + 2.0 * fy * cp
         tgt_z = cam_z + 2.0 * sp
         return (cam_x, cam_y, cam_z), (tgt_x, tgt_y, tgt_z)
+
+    def marmoset_eye_pose(self, name: str) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """First-person Marmoset eye camera placed 0.065 m ahead of face (zero fur/head clipping!)."""
+        ag = self.agents[name]
+        ey, ez = ag.eye_local_yz
+        bfx, bfy = -math.sin(ag.yaw_rad), math.cos(ag.yaw_rad)
+        gyaw = ag.yaw_rad + ag.head_yaw
+        gpitch = ag.head_pitch
+        cp, sp = math.cos(gpitch), math.sin(gpitch)
+        gfx, gfy, gfz = -math.sin(gyaw) * cp, math.cos(gyaw) * cp, sp
+        cam_x = ag.x + ey * bfx + 0.065 * gfx
+        cam_y = ag.y + ey * bfy + 0.065 * gfy
+        cam_z = max(ag.z + 0.08, ag.z + ez + 0.015 + 0.065 * gfz)
+        return (cam_x, cam_y, cam_z), (cam_x + 2.0 * gfx, cam_y + 2.0 * gfy, cam_z + 2.0 * gfz)
 
     def positions_array(self) -> np.ndarray:
         return np.array([[self.agents[n].x, self.agents[n].y, self.agents[n].z + 0.1] for n in ("momo", "pip", "kiki", "luna")], dtype=np.float32)
