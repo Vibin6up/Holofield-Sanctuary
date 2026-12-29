@@ -1,4 +1,4 @@
-# Sanctuary character handoff • 2026-12-28
+# Sanctuary character handoff • 2026-12-29
 
 The owner chose common marmosets and preferred the swept-back ponytail portrait. The [local gallery](CHARACTER_GALLERY.html) uses the generated PNGs. Build from the repository root. Source baseline is d3e0af9011e3fb5d4e37d8a1d6ad59aae7200340.
 
@@ -42,15 +42,19 @@ Realism pass from d164024f82186c03b315bd8883ddfac6dbb57eb4. Keep the original ri
 
 | Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Pip | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Kiki | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Luna | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Momo | 7,972 | 6,018 | 360 | 14,710 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Pip | 8,028 | 6,018 | 360 | 14,766 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Kiki | 7,980 | 6,018 | 360 | 14,718 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Luna | 7,952 | 6,018 | 360 | 14,690 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
 | Caregiver | 9,022 | 14,822 | 516 | 24,876 | 512 × 9, 1024 × 5, 2048 × 2 |
 
 ### Facial proportions and articulation
 
-The four marmosets retain their 40 original bind transforms. The scalp slopes back above the eye sockets and the muzzle projects forward. The iris uses a frontal projection at the +Y pole. The visible hemisphere has denser rings than the back. The export verifier checks sphere radii, ownership and the corneal UVs in USD, plus the front pole in glTF. For these marmosets the authored eye roughness is 0.146 with 0.065 coat weight. Full coat made the window reflection obscure the pupil on GLB reimport. Gaze and facial shapes stay live.
+The four marmosets retain their 40 original bind transforms. The scalp slopes back above the eye sockets and the muzzle projects forward. The iris uses a frontal projection at the +Y pole. The visible hemisphere has denser rings than the back. The export verifier checks sphere radii, ownership and the corneal UVs in USD, plus the front pole in glTF. For these marmosets the authored eye roughness is 0.146 with 0.056 coat weight. Full coat made the window reflection obscure the pupil on GLB reimport. Gaze and facial shapes stay live.
+
+The nasal pad shares the muzzle boundary. A common relief function shapes both the nostril recesses and the pigment map. Build the facial mask first so the outer edge of the pad can sample it. Two extra loops round the chin. The lips share an edge with the facial skin and converge at one vertex at each corner of the mouth. The cheek, lip and brow profiles vary across the four animals. The five live expression shapes share those profiles.
+
+Tapered fringe follows the underlying joint weights around the shoulders, cheeks and limbs. The torso count varies because each seeded groom drops locks that would overlap the front collar. Check for dark clumps in silhouette when changing the number of alpha layers. The curved fingers retain their original claw contacts. Test the drink and walk clips whenever moving the distal surfaces.
 
 The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.30–1.32 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
 

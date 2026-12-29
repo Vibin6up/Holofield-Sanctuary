@@ -31,7 +31,7 @@ def underfur(x, y, kind, rng):
         # Split at the sternum, splay across the shoulders, then fall along the flank.
         dx = (0.34 + 0.65 * np.exp(-(((v - 0.72) / 0.18) ** 2))) * np.sin(2 * angle)
         dy = -1
-        length = 0.019 + 0.056 * length
+        length = 0.015 + 0.041 * length
     dx += 0.16 * np.sin(11 * angle + 23 * v) + 0.29 * (tilt - 0.5)
     dy = dy + 0.17 * np.cos(5 * angle - 30 * v)
     span = size * length / np.maximum(0.28, np.hypot(dx, dy))
@@ -69,7 +69,7 @@ def tuft_texture(paint, color, name="fans"):
             + 0.20 * np.sin(y * 4 + x * 27)
         )
         i = np.floor(s).astype(int) % n
-        t = y / rng.uniform(0.52, 1.03, n)[i]
+        t = y / rng.uniform(0.55, 1.015, n)[i]
         dist = abs(s - np.floor(s) - 0.5 + rng.uniform(-0.14, 0.14, n)[i])
         width = rng.uniform(0.26, 0.49, n)[i] * np.clip(1.36 - 1.1 * t, 0.06, 1)
         a = np.clip(1.35 - dist / width * 1.24, 0, 1) * np.clip((1 - t) * 11, 0, 1)
@@ -82,13 +82,13 @@ def tuft_texture(paint, color, name="fans"):
         rgb = np.where(a > opacity, tint, rgb)
         opacity = np.maximum(a, opacity)
     fade = np.sin(np.pi * x).clip(0, 1) ** 1.55 * np.clip(
-        y * (5 if fan else 3.6) + 0.12 * np.sin(42 * x), 0, 1
+        y * (5 if fan else 2.66) + 0.12 * np.sin(42 * x), 0, 1
     )
     rgba = np.empty((512, 512, 4), "f")
     # Fill transparent texels with shaft color to protect filtered edges.
     base = np.asarray(color) if fan else np.sqrt(color) * (0.79 if name == "ruff" else 0.85)
     rgba[:, :, :3] = base * np.where(opacity > 0, rgb, 0.86)[:, :, None]
-    rgba[:, :, 3] = fade * opacity * (0.76 if fan else 0.67)
+    rgba[:, :, 3] = fade * opacity * (0.86 if fan else 0.49)
     im = bpy.data.images.new(mat.name, 512, 512, alpha=True)
     im.pixels.foreach_set(rgba.ravel())
     im.filepath_raw = str(paint.path / (mat.name + ".png"))
