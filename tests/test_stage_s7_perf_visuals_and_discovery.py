@@ -301,3 +301,40 @@ def test_s7_05_coop_feeder_and_binaural_audio_and_nociception() -> None:
     client_src = (REPO_ROOT / "scripts" / "run_sanctuary_s4_brain_client.py").read_text(encoding="utf-8")
     assert 'obs.weather.get("raining"' not in client_src
     assert 'obs.weather.get("snowing"' not in client_src
+
+
+def test_s7_06_four_cabin_sleeping_beds() -> None:
+    from sanctuary.scene_builder import CABIN_SLEEPING_BEDS
+
+    assert len(CABIN_SLEEPING_BEDS) == 4
+    stage = Usd.Stage.Open(str(USDC_PATH))
+    assert stage is not None
+    driver = UsdSkelTroopDriver(stage)
+
+    # All 4 basket and cushion prims exist
+    coords: list[tuple[float, float]] = []
+    for bname, cname, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS:
+        assert stage.GetPrimAtPath(f"/World/Cabin/{bname}").IsValid(), f"Missing {bname}"
+        assert stage.GetPrimAtPath(f"/World/Cabin/{cname}").IsValid(), f"Missing {cname}"
+        coords.append((bx, by))
+        # Safe distance from hearth (-4.60, 0.0) burn zone (> 0.90 m)
+        assert math.hypot(bx - (-4.60), by - 0.0) > 0.90, f"{bname} too close to hearth"
+        # Cushion surface elevation
+        assert driver._ground_z(bx, by) >= 0.13
+
+    # Pairwise spacing >= 0.50 m
+    for i in range(len(coords)):
+        for j in range(i + 1, len(coords)):
+            d = math.hypot(coords[i][0] - coords[j][0], coords[i][1] - coords[j][1])
+            assert d >= 0.50, f"Beds {i} and {j} too close: {d:.3f} m"
+
+    # At night, every one of the 4 beds puts a marmoset into sleeping=True
+    momo = driver.agents["momo"]
+    for _bname, _cname, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS:
+        momo.x, momo.y, momo.z = bx, by, 0.135
+        driver.step_agent(
+            "momo", fwd=0.0, strafe=0.0, body_dyaw=0.0,
+            head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+            sun_elev=-0.25, dt=0.06,
+        )
+        assert momo.sleeping is True, f"Bed at ({bx}, {by}) should trigger sleeping=True at night"

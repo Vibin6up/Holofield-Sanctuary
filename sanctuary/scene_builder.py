@@ -28,6 +28,15 @@ GEN_DIR = REPO_ROOT / "assets" / "generated"
 PROPS_DIR = GEN_DIR / "props"
 GEN_TEX_DIR = GEN_DIR / "textures"
 
+# 4 cozy individual wicker sleeping beds (one per marmoset: Momo, Pip, Kiki, Luna).
+# Preserves original /World/Cabin/SleepingBasket + NestCushion at index 0.
+CABIN_SLEEPING_BEDS: tuple[tuple[str, str, float, float, float, tuple[float, float, float]], ...] = (
+    ("SleepingBasket",   "NestCushion",   -4.05,  0.95,  24.0, (0.66, 0.58, 0.46)),  # oatmeal linen (original)
+    ("SleepingBasket_1", "NestCushion_1", -3.55,  1.28, -14.0, (0.70, 0.63, 0.52)),  # warm cream linen
+    ("SleepingBasket_2", "NestCushion_2", -4.05, -1.12, -28.0, (0.60, 0.58, 0.47)),  # soft sage-oat linen
+    ("SleepingBasket_3", "NestCushion_3", -3.45, -1.22,  16.0, (0.68, 0.56, 0.43)),  # warm sand linen
+)
+
 
 def _stream_x(y: float) -> float:
     return 3.6 + 0.55 * math.sin(0.45 * y)
@@ -1802,20 +1811,26 @@ def _build_cabin(
         _bind_mat(em.GetPrim(), spark_mat)
         _no_shadow(em.GetPrim())
 
-    # Cozy sleeping nest basket + plush fleece cushion + woven hearth rug
+    # 4 cozy individual wicker sleeping beds (one per marmoset) + woven hearth rug
     basket_src = PROPS_DIR / "wicker_basket_01.usdc"
-    if basket_src.exists():
-        bk = UsdGeom.Xform.Define(stage, "/World/Cabin/SleepingBasket")
-        bk.GetPrim().GetReferences().AddReference(str(basket_src))
-        bxf = UsdGeom.Xformable(bk.GetPrim())
-        bxf.AddTranslateOp().Set(Gf.Vec3d(-4.05, 0.95, 0.04))
-        bxf.AddRotateZOp().Set(24.0)
-        bxf.AddScaleOp().Set(Gf.Vec3f(1.25, 1.25, 1.15))
+    for bi, (bname, cname, bx, by, byaw, _tint) in enumerate(CABIN_SLEEPING_BEDS):
+        if basket_src.exists():
+            bk = UsdGeom.Xform.Define(stage, f"/World/Cabin/{bname}")
+            bk.GetPrim().GetReferences().AddReference(str(basket_src))
+            bxf = UsdGeom.Xformable(bk.GetPrim())
+            bxf.AddTranslateOp().Set(Gf.Vec3d(bx, by, 0.04))
+            bxf.AddRotateZOp().Set(float(byaw))
+            bxf.AddScaleOp().Set(Gf.Vec3f(1.25, 1.25, 1.15))
 
-    # Fitted woven oatmeal linen cushion strictly inside SleepingBasket (zero clipping!)
-    cushion = _add_rounded_cushion_mesh(stage, "/World/Cabin/NestCushion", 0.145, 0.145, 0.036, fleece_mat)
-    csxf = UsdGeom.Xformable(cushion.GetPrim())
-    csxf.AddTranslateOp().Set(Gf.Vec3d(-4.05, 0.95, 0.095))
+        # Fitted woven linen cushion strictly inside each basket (zero clipping!)
+        mat_c = fleece_mat
+        if bi > 0:
+            mp = stage.GetPrimAtPath(f"/World/Looks/NestFleeceMat_{bi}")
+            if mp.IsValid():
+                mat_c = UsdShade.Material(mp)
+        cushion = _add_rounded_cushion_mesh(stage, f"/World/Cabin/{cname}", 0.145, 0.145, 0.036, mat_c)
+        csxf = UsdGeom.Xformable(cushion.GetPrim())
+        csxf.AddTranslateOp().Set(Gf.Vec3d(bx, by, 0.095))
 
     _add_rug_box(stage, "/World/Cabin/HearthRug", (-3.65, 0.0, 0.044), (1.30, 1.75, 0.008), rug_mat)
 
@@ -2878,6 +2893,19 @@ def build_sanctuary_stage(out_path: Path) -> Path:
         normal_path=baked["cushion_linen_nor"],
         base_color=(0.66, 0.58, 0.46), roughness=0.92,
     )
+    # Subtle tinted woven linen cushion variants for beds 1..3 (zero extra texture baking!)
+    base_tint = CABIN_SLEEPING_BEDS[0][5]
+    for bi in range(1, len(CABIN_SLEEPING_BEDS)):
+        tint = CABIN_SLEEPING_BEDS[bi][5]
+        scale = (tint[0] / base_tint[0], tint[1] / base_tint[1], tint[2] / base_tint[2])
+        create_pbr_material(
+            stage, f"/World/Looks/NestFleeceMat_{bi}",
+            albedo_path=baked["cushion_linen_diff"],
+            rough_path=baked["cushion_linen_rough"],
+            normal_path=baked["cushion_linen_nor"],
+            albedo_scale=scale,
+            base_color=tint, roughness=0.92,
+        )
     mat_lantern_glow = create_pbr_material(
         stage, "/World/Looks/LanternGlow",
         base_color=(0.95, 0.62, 0.22), roughness=0.18, opacity=0.78, emissive=(0.10, 0.05, 0.01),

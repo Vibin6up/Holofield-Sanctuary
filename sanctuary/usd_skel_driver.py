@@ -30,7 +30,7 @@ from sanctuary.animation_library import (
 )
 from sanctuary.discovery_physics import DiscoveryPhysicsEngine
 from sanctuary.primate_motor import BehaviorState, quat_mul
-from sanctuary.scene_builder import _stream_x, _terrain_height
+from sanctuary.scene_builder import CABIN_SLEEPING_BEDS, _stream_x, _terrain_height
 
 TROOP_INITIAL: Tuple[Tuple[str, Tuple[float, float, float], float], ...] = (
     ("momo", (-0.85, 0.25, 0.08), -85.0),
@@ -516,7 +516,10 @@ class UsdSkelTroopDriver:
             _CylObstacle("PorchPost_1", -0.45, 0.82, 0.10, "SOLID"),
             _CylObstacle("Bucket_0", -0.85, -1.88, 0.26, "SOLID"),
             _CylObstacle("Caregiver", 2.35, -1.95, 0.38, "SOLID"),
-            _CylObstacle("SleepingBasket", -4.05, 0.95, 0.30, "NEST", z_top=0.13),
+            *[
+                _CylObstacle(bname, bx, by, 0.30, "NEST", z_top=0.13)
+                for bname, _cname, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS
+            ],
             _CylObstacle("Stump_0", 0.55, 2.05, 0.44, "STEP_OVER", z_top=0.34),
         ]
         # Read caregiver live placement if present
@@ -567,8 +570,8 @@ class UsdSkelTroopDriver:
                 t = (y - 0.42) / (0.88 - 0.42)
                 ramp_z = 0.04 + 0.705 * max(0.0, min(1.0, t))
                 return max(ramp_z, sup_z if sup_z is not None else -99.0)
-            # Cozy nest cushion inside SleepingBasket
-            if math.hypot(x + 4.05, y - 0.95) < 0.21:
+            # Cozy nest cushions inside all 4 cabin sleeping beds
+            if any(math.hypot(x - bx, y - by) < 0.21 for _bn, _cn, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS):
                 return max(0.135, sup_z if sup_z is not None else -99.0)
             return max(0.04, sup_z if sup_z is not None else -99.0)
         # Smooth porch + PorchStep riser transition (zero Z-pop!)
@@ -1333,9 +1336,12 @@ class UsdSkelTroopDriver:
         ag.bumped = bumped
         ag.in_bush = in_bush
         ag.at_pet_door = at_pet_door
-        ag.perched = (base_z >= 0.30) or (math.hypot(ag.x + 4.05, ag.y - 0.95) < 0.22)
+        ag.perched = (base_z >= 0.30) or any(
+            math.hypot(ag.x - bx, ag.y - by) < 0.22 for _bn, _cn, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS
+        )
         ag.sleeping = in_cabin and (sun_elev < -0.08) and (
-            math.hypot(ag.x + 4.05, ag.y - 0.95) < 0.28 or (-4.25 <= ag.x <= -3.05 and -0.85 <= ag.y <= 0.85)
+            any(math.hypot(ag.x - bx, ag.y - by) < 0.28 for _bn, _cn, bx, by, _byaw, _tint in CABIN_SLEEPING_BEDS)
+            or (-4.25 <= ag.x <= -3.05 and -0.85 <= ag.y <= 0.85)
         )
         ag.head_yaw = float(head_yaw)
         ag.head_pitch = float(head_pitch)
