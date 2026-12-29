@@ -5,7 +5,7 @@ All targets are in meters, relative to a stationary ground origin. The bones
 are never translated to reach targets. Only the pelvis has a location curve.
 """
 
-from math import acos, atan2, cos, degrees, hypot, radians, sin, tau
+from math import acos, atan2, cos, degrees, hypot, pi, radians, sin, tau
 
 from mathutils import Quaternion, Vector
 
@@ -57,7 +57,7 @@ def step(phase, duty):
     if u < duty:
         return 0.5 - u / duty, 0
     f = (u - duty) / (1 - duty)
-    return 0.5 + (f * f * (3 - 2 * f) - u) / duty, sin(f * 3.141592653589793) ** 2
+    return 0.5 + (f * f * (3 - 2 * f) - u) / duty, sin(f * pi) ** 2
 
 
 SIDES = ((-1, "_L"), (1, "_R"))
@@ -81,11 +81,39 @@ class Pose:
         else:
             self.pos[name] = Vector((0, 0, self.height))
         frame = self.world[parent]
-        self.world[name] = rotation if absolute else frame @ rotation
-        self.local[name] = frame.inverted() @ rotation if absolute else rotation
+        q = frame.inverted() @ rotation if absolute else rotation
+        spec = self.spec[name]
+        if spec.joint_type == "ball":
+            # MJCF uses the greater magnitude of the two limits for a cone.
+            limit = radians(max(map(abs, spec.rom_deg)) - 0.05)
+            q.normalize()
+            if q.w < 0:
+                q.negate()
+            if q.angle > limit:
+                q = Quaternion(q.axis, limit)
+        self.local[name] = q
+        self.world[name] = frame @ q
 
     def point(self, name, point):
         return self.pos[name] + self.world[name] @ (Vector(point) - self.base[name])
+
+    def swivel(self, name, axis, base, preferred):
+        """Find the closest bend plane inside the cone without moving the effector.
+
+        A twist around the shoulder-to-wrist (or hip-to-ankle) ray leaves
+        the endpoint fixed. Its relative quaternion scalar is a*cos(t/2)
+        + b*sin(t/2). Invert that interval before shortening any reach.
+        """
+        spec = self.spec[name]
+        inv = self.world[spec.parent].inverted()
+        a = (inv @ base).w
+        b = (inv @ Quaternion((0, *axis)) @ base).w
+        center = atan2(b, a)
+        wanted = radians(preferred) / 2
+        center += pi * round((wanted - center) / pi)
+        edge = cos(radians(max(map(abs, spec.rom_deg)) - 0.1) / 2)
+        radius = acos(min(1, edge / max(1e-8, hypot(a, b))))
+        return Quaternion(axis, 2 * (center + min(radius, max(-radius, wanted - center)))) @ base
 
     def limb(self, side, arm, target, end, pole=0):
         """Solve a hinge about rest X. Flexion opens the elbow toward +Y,
@@ -102,6 +130,9 @@ class Pose:
         cosine = (dst.length_squared - (v.x + w.x) ** 2 - l1 * l1 - l2 * l2) / (2 * l1 * l2)
         bend = degrees(acos(min(1, max(-1, cosine)))) * (1 if arm else -1)
         angle = bend - degrees(atan2(w.y, -w.z) - atan2(v.y, -v.z))
+        # In the +Y bind pose elbow flexion is +X and knee flexion is -X.
+        lo, hi = self.spec[b].rom_deg
+        angle = min(-lo, max(-hi, angle))
         if arm:
             angle = min(131, angle)
         hinge = turn(angle)
@@ -111,7 +142,7 @@ class Pose:
         pitch = degrees(atan2(dst.y, -dst.z) - atan2(src.y, -src.z))
         swing = turn(pitch)
         align = (swing @ src).rotation_difference(dst)
-        self.put(a, Quaternion(dst.normalized(), radians(pole)) @ align @ swing, True)
+        self.put(a, self.swivel(a, dst.normalized(), align @ swing, pole), True)
         self.put(b, hinge)
         self.put(c, end, True)
 
@@ -141,6 +172,14 @@ def paw(p, side, s, arm, location, pitch, spread, curl=0, pole=0):
         p.put("toes" + side, turn(curl))
 
 
+def curve(t, *knots):
+    """Smooth staged beats with independently timed holds."""
+    for (a, va), (b, vb) in zip(knots, knots[1:]):
+        if t <= b:
+            return va + (vb - va) * ramp(t, a, b)
+    return knots[-1][1]
+
+
 def four_feet(bones, name, t):
     w = t * tau
     walk = name == "walk_quad"
@@ -148,83 +187,134 @@ def four_feet(bones, name, t):
     crawl = name == "crawl_low_petdoor"
     leap = name == "leap_hop"
     drink = name == "drink_lap"
-    look = pulse(t, 0.31, 0.42, 0.48, 0.61) if drink else 0
-    cock = pulse(t, 0.27, 0.40, 0.52, 0.77) if name == "idle_quad_alert" else 0
-    gather = pulse(t, 0.00, 0.19, 0.21, 0.37) if leap else 0
-    fly = pulse(t, 0.21, 0.39, 0.59, 0.79) if leap else 0
-    land = pulse(t, 0.56, 0.75, 0.79, 1) if leap else 0
-    stride = walk or crawl or run
-    twist = (4 if walk else 3 if crawl else 0) * sin(w)
-    roll = (1.6 if stride else 0.7) * sin(w)
-    z = 0.117 + 0.002 * sin(w)
-    spine = (-52, -74, -88, -93)
+    stride = walk or run or crawl
+    breath = sin(w - 0.73) + 0.13 * sin(2 * w - 0.36)
+    cock = pulse(t, 0.24, 0.4, 0.51, 0.79) if name == "idle_quad_alert" else 0
+    look = pulse(t, 0.262, 0.426, 0.505, 0.69) if drink else 0
+    chest_lift = pulse(t, 0.298, 0.467, 0.501, 0.675) if drink else 0
+    twist = (4.4 if walk else 3.3 if crawl else 0) * sin(w)
+    roll = (2.5 if walk or crawl else 0.65) * sin(w)
+    z = 0.116 + 0.00135 * sin(w)
+    spine = (-45, -74, -92 + 2.9 * breath, -94 + 2.3 * breath)
+    # A shoulder accepts weight as the curious tilt settles.
+    if name == "idle_quad_alert":
+        roll += 4.4 * pulse(t, 0.33, 0.47, 0.62, 0.84)
+    neck, aim = -51, -8
+    f = t * 19
     if walk:
-        z = 0.115 - 0.002 * cos(2 * w)
+        z = 0.115 - 0.0024 * cos(2 * w)
+        spine = (-37, -77, -97 + 2 * sin(2 * w - 0.25), -94 + 1.6 * sin(2 * w - 0.7))
     if crawl:
-        z = 0.083 - 0.002 * cos(2 * w)
-        spine = (-44, -72, -90, -95)
+        z = 0.089 - 0.002 * cos(2 * w)
+        spine = (-30, -72, -100 + 2 * sin(2 * w - 0.81), -95 + 1.6 * sin(2 * w - 1.23))
     if run:
-        pump = sin(w - 0.45)
-        z = 0.109 + 0.006 * pump
-        spine = (-50 + 10 * pump, -73 - 6 * pump, -89 - 7 * pump, -92 + 3 * pump)
+        # One short gathered beat before the rear drive and extended flight.
+        push = cos(w - 2.14)
+        z = 0.116 + 0.011 * push - 0.004 * cos(2 * w - 1.1) + 0.005 * sin(w - 0.5)
+        spine = (-31 - 10 * push, -73 - 8 * push, -100 + 5 * sin(w - 1.25), -93 + 3 * sin(w + 0.4))
+        neck = -52
     if leap:
-        z = 0.117 - 0.024 * gather + 0.009 * fly - 0.014 * land
+        gather = pulse(f, 0, 3.6, 4, 6.8)
+        drive = pulse(f, 4, 7, 8.25, 13.5)
+        load = pulse(f, 13, 15.6, 16, 19)
+        z = 0.116 - 0.022 * gather + 0.013 * drive - 0.016 * load
         spine = (
-            -52 + 10 * gather - 9 * fly,
-            -74 - 7 * fly,
-            -88 + 9 * gather - 7 * land,
-            -93 - 7 * gather - 5 * land,
+            -39 + 9 * gather - 7 * drive,
+            -77 + 6 * gather - 6 * drive,
+            -95 + 5 * gather - 5 * load,
+            -94 + 3 * drive - 3 * load,
         )
+        neck = -53
     if drink:
-        z = 0.098 + 0.002 * sin(w)
-        spine = (-59, -86 + 5 * look, -110 + 16 * look, -119 + 23 * look)
+        z = 0.101 + 0.0017 * sin(w)
+        spine = (-48, -90 + 8 * chest_lift, -115 + 17 * chest_lift, -119 + 24 * chest_lift)
+        neck = -84 + 34 * look
+        aim = -57 + 56 * look + 1.7 * sin(6 * w)
     p = Pose(bones, z)
-    neck = -51
-    aim = -8
-    if drink:
-        neck = -84 + 37 * look
-        aim = -57 + 56 * look + 1.6 * sin(6 * w)
     back(p, spine, neck, aim + 6 * cock, roll, 12 * cock - 13 * look, twist)
     if cock:
         p.put("head", turn(aim + 6 * cock, 12 * cock, 12 * cock), True)
-    p.put("jaw", turn(-(1 - look) * (6 + 5 * sin(6 * w)) if drink else 0))
+    lapse = pulse(t, 0.24, 0.32, 0.68, 0.758) if drink else 0
+    p.put("jaw", turn(-(1 - lapse) * (6 + 5 * sin(6 * w)) if drink else 0))
     for s, side in SIDES:
-        # Contacts at 0, .25, .50, .75 in LH, RF, RH, LF order.
         hind = 0 if s < 0 else 0.5
         front = 0.75 if s < 0 else 0.25
         if run:
-            hind = 0 if s < 0 else 0.055
-            front = 0.46 if s < 0 else 0.57
-        duty = 0.43 if run else 0.7 if crawl else 0.63
+            hind = 0.015 if s < 0 else 0.065
+            front = 0.53 if s < 0 else 0.615
+        duty = 0.275 if run else 0.65 if crawl else 0.63
         h, hl = step(t - hind, duty) if stride else (0, 0)
-        f, fl = step(t - front, duty) if stride else (0, 0)
-        p.put("clavicle" + side, turn(z=s * (3 + f * 13)))
-        reach = 0.084 if run else 0.07 if walk else 0.063
-        hy = -0.005 + reach * h - 0.048 * fly + 0.022 * gather + 0.02 * land
-        hz = (
-            0.016
-            + (0.033 if run else 0.024) * hl
-            + 0.025 * fly
-            + 0.015 * pulse(t, 0.52, 0.65, 0.68, 0.85) * leap
-        )
-        fy = 0.153 + reach * f + 0.034 * fly + 0.015 * land
-        fz = 0.0311 + (0.028 if run else 0.021) * fl + 0.027 * fly
+        phase = (t - front) % 1
+        if (walk or crawl) and phase > duty:
+            # Faster early swing leaves more time to settle without
+            # changing the duration or velocities at either end.
+            u = (phase - duty) / (1 - duty)
+            phase += (1 - duty) * (0.55 if crawl else 1.53) * u * u * (1 - u) * (1 - u)
+        a, al = step(phase, duty) if stride else (0, 0)
+        p.put("clavicle" + side, turn(z=s * (3 + 13 * a + s * leap * 6 * pulse(f, 11, 13, 14, 16))))
+        reach = 0.072 if run else 0.068 if walk else 0.062
+        hy = -0.009 + reach * h - (0.009 if crawl else 0)
+        hz = 0.016 + (0.031 if run else 0.017) * hl
+        fy = 0.154 + reach * a
+        fz = 0.0311 + (0.031 if run else 0.017) * al
+        ankle = -11 * hl
+        wrist = 26 - 11 * al
+        fingers = 13 - 9 * al
+        pole = 14
+        if (walk or crawl) and phase <= duty:
+            sink = sin(pi * phase / duty) ** 2
+            wrist += 3.2 * sink
+            fingers -= 2 * sink
+            fz -= 0.00072 * sink
+        if walk:
+            # Begin recovery extension before contact and stagger each shoulder.
+            fy -= 0.005 + 0.003 * sin(tau * ((t - front) % 1) - 0.4) * al
+        if not stride and not leap:
+            release = 0.5 + 0.5 * s * sin(w - 0.2)
+            wrist += 1.1 * (release - 0.5)
+            fingers += 3 * (release - 0.5)
+            fz -= 0.00029 * (release - 0.5)
+        if run:
+            # Roll onto the distal toes, then fold the leg during recovery.
+            heel = pulse((t - hind) % 1, 0.215, 0.365, 0.38, 0.55)
+            ankle -= 18 * heel
+            hz += 0.019 * heel
+            hy += 0.004 * heel - 0.007 * hl - 0.009
+            # Release the last hind digit before the catching arm extends.
+            hz += 0.011 * pulse((t - hind) % 1, 0.265, 0.397, 0.414, 0.52)
+            fy += 0.003 * al - 0.009
+            fz += 0.007 * pulse((t - front) % 1, 0.71, 0.82, 0.9, 0.98)
         if crawl:
-            fy += 0.018 + 0.012 * fl
-            fz += 0.019 * fl
+            fy += 0.018 + 0.004 * al
+            fz = 0.0311 + 0.012 * al if al else fz
+            wrist = 26 - 5 * al if al else wrist
+            pole = 22
         if drink:
-            fy += 0.049
-        paw(p, side, s, False, (s * 0.047, hy, hz), -14 * hl - 18 * fly, 7, 8 * hl, 32 if crawl else 12)
+            fy = 0.189
+        if leap:
+            # Keep both feet locked through the crouch. Forelimbs release
+            # first and the elbows absorb the landing after the fingers touch.
+            hy = curve(
+                f, (0, -0.009), (5, -0.009), (7.65, -0.081), (14.2 + s * 0.36, -0.005), (15, -0.009)
+            )
+            hz = curve(f, (0, 0.016), (5, 0.016), (8, 0.036), (11.62 + s * 0.14, 0.052), (15, 0.016))
+            ankle = curve(f, (0, 0), (5, 0), (8, -16), (10.5, -22), (15, 0))
+            fy = curve(f, (0, 0.154), (4, 0.154), (8, 0.205), (10, 0.21), (13, 0.174), (19, 0.174))
+            fz = curve(f, (0, 0.0311), (4, 0.0311), (8, 0.057), (10.5, 0.053), (13, 0.0311))
+            wrist = 26 - 9 * pulse(f, 4, 8, 9, 13)
+            fingers = 13 - 10 * pulse(f, 4, 8, 9, 13)
+
+        paw(p, side, s, False, (s * 0.048, hy, hz), ankle, 7, 8 * hl, pole)
         paw(
             p,
             side,
             s,
             True,
-            (s * 0.058, fy, fz),
-            26 - 14 * fl - 10 * fly,
+            (s * (0.059 + 0.007 * al * crawl), fy, fz),
+            wrist,
             8,
-            13 - 13 * fl,
-            -31 if crawl else -15,
+            fingers,
+            -22 if crawl else -15,
         )
     tail(
         p,
@@ -232,111 +322,199 @@ def four_feet(bones, name, t):
         (-4, -1, 4, 4, -1, -8, -12),
         (0, 6, 10, 9, 2, -5, -9),
         7 if stride else 3,
-        11 if run else 3 + 7 * fly,
+        10 if run else 3 + 7 * leap * pulse(f, 3, 7, 10, 16),
     )
     return p
 
 
 def climb(bones, t):
-    p = Pose(bones, 0.142 + 0.003 * sin(2 * tau * t))
-    back(p, (-9, -8, -6, -4), 6, 15, 2 * sin(tau * t), 0, 4 * sin(tau * t))
+    w = tau * t
+    p = Pose(bones, 0.142 + 0.002 * sin(2 * w))
+    back(
+        p,
+        (23, -9, -16 + 3 * sin(2 * w), -11 + 4 * sin(2 * w - 0.6)),
+        4,
+        14,
+        7 * sin(w - 0.4),
+        0,
+        10 * sin(w - 0.26),
+    )
     for s, side in SIDES:
-        h, hl = step(t - (0.5 if s > 0 else 0), 0.63)
-        f, fl = step(t - (0.75 if s < 0 else 0.25), 0.63)
-        p.put("clavicle" + side, turn(z=s * (8 + 8 * f)))
-        paw(p, side, s, False, (s * 0.081, 0.083 - 0.022 * hl, 0.111 + 0.086 * h), 32, 6, 39, 52)
-        paw(p, side, s, True, (s * 0.088, 0.102 - 0.026 * fl, 0.323 + 0.09 * f), 103, 5, 30, -57)
+        h, hl = step(t - (0.5 if s > 0 else 0), 0.62)
+        a, al = step(t - (0.75 if s < 0 else 0.25), 0.62)
+        p.put("clavicle" + side, turn(z=s * (10 + 13 * a)))
+        paw(
+            p,
+            side,
+            s,
+            False,
+            (s * 0.083, 0.090 - 0.023 * hl, 0.087 + 0.061 * h),
+            41 - 8 * hl,
+            6,
+            30 - 30 * hl,
+            23,
+        )
+        paw(
+            p,
+            side,
+            s,
+            True,
+            (s * (0.084 - 0.009 * al), 0.107 - 0.023 * al, 0.312 + 0.061 * a),
+            109 - 10 * al,
+            5,
+            29 - 32 * al,
+            -41,
+        )
     tail(p, t, (46, 60, 71, 79, 86, 90, 93), (0,) * 7, 3, 1.5)
     return p
 
 
 def seated(bones, name, t):
     w = tau * t
-    breath = sin(w)
+    breath = sin(w) + 0.15 * sin(2 * w + 0.4)
     sleep = name == "sleep_curl"
     groom = name == "groom_give"
     receive = name == "groom_receive"
     eat = name == "forage_eat"
     phee = name == "call_phee"
     trill = name == "call_trill"
-    call = pulse(t, 0.06, 0.27, 0.71, 0.97) if phee or trill else 0
+    call = pulse(t, 0.07, 0.27, 0.71, 0.97) if phee or trill else 0
     bite = pulse(t, 0.02, 0.3, 0.73, 0.97) if eat else 0
     glance = pulse(t, 0.14, 0.31, 0.56, 0.79) if name == "idle_perch_sit" else 0
-    z = (0.039 if receive else 0.032) + 0.0006 * breath
-    if phee:
-        z += 0.012 * call
+    z = 0.050 + 0.00045 * breath + 0.00055 * call
     if sleep:
-        z = 0.054 + 0.0008 * breath
+        z = 0.03455 + 0.00008 * breath
     p = Pose(bones, z)
-    lean = 5 * breath if receive else 0
-    spine = (-14, -15 + breath, -14, -10 + 1.4 * breath)
-    head = -5 + 5 * glance
-    neck = -4
+    lean = 3 + 1.8 * breath if receive else 0.05 * breath if sleep else 0.75 * breath
+    spine = (26, -12 + breath, -21, -14 + 1.4 * breath)
+    head = -5 + (6 - 2 * ramp(t, 0.31, 0.52)) * glance
+    neck = -5
     if sleep:
-        spine = (-47, -60 + breath, -77, -106 + breath)
-        neck, head = -110, -63
+        spine = (-8, -51 + 1.25 * breath, -81, -104 - 1.1 * breath)
+        neck, head = -102, -55
     elif receive:
-        spine = (4, 8, 5, -2 + breath)
-        neck, head = -12, -21 + 2 * breath
+        spine = (25, -6, 1, -6 + breath)
+        neck, head = -13, -19 + 1.5 * breath
     elif groom or eat:
-        spine = (-14, -23, -25, -23 + 2 * breath)
-        neck, head = -19, -27 + 2 * sin(3 * w) - 7 * bite
+        spine = (26, -16, -32, -25 + 2 * breath)
+        neck, head = -20, -25 + 2 * sin(3 * w) - 7 * bite
     elif phee or trill:
-        spine = (-12, -13 + 6 * call, -11 + 6 * call, -9 + 6 * call)
-        neck, head = -2 + 9 * call, -3 + (24 if phee else 9) * call
-    back(p, spine, neck, head, lean, 20 * glance + 6 * trill * sin(w), 0)
+        lift = (0.28 if trill else 1 - 0.18 * ramp(t, 0.3, 0.66)) * call
+        spine = (26, -12 + 5 * lift, -19 + 10 * lift, -14 + 11 * lift)
+        neck = -4 + (4 if trill else 10) * call
+        head = -3 + (
+            25 * pulse(t, 0.035, 0.24, 0.68, 0.975)
+            if phee
+            else (6 + 2.6 * sin(5 * w - 0.5) + 3 * pulse(t, 0.33, 0.45, 0.46, 0.56)) * call
+        )
+    back(p, spine, neck, head, lean, 20 * glance + 6 * trill * sin(w), -3 * glance)
+    if groom:
+        # Track the switch from one picking hand to the other.
+        p.put("head", turn(head, 0, 5 * sin(w - 0.31)), True)
     if receive:
-        p.put("head", turn(head, 14 + lean, 10), True)
+        settle = pulse(t, 0.1, 0.39, 0.52, 0.91)
+        p.put("chest", turn(-6 + breath - 2 * settle, 8 + 4.5 * settle, 8 + 4 * settle), True)
+        p.put("neck", turn(-12, 11, 8), True)
+        p.put("head", turn(head, 16 + 4 * pulse(t, 0.16, 0.45, 0.6, 0.98), 11), True)
+    if sleep:
+        p.put("neck", turn(neck, 21, -13), True)
+        p.put("head", turn(head, 37, -26), True)
     p.put(
         "jaw",
         turn(
             -(
-                (19 + 1.1 * sin(3 * w)) * call
+                (23 + 1.4 * sin(3 * w) - 2 * ramp(t, 0.48, 0.72)) * call
                 if phee
-                else (6 + 4 * sin(5 * w)) * call
+                else (8 + 5.5 * sin(5 * w)) * call
                 if trill
-                else bite * (6 + 5 * cos(6 * w))
+                else bite * ramp(t, 0.25, 0.33) * (6 + 5 * cos(6 * w))
             )
         ),
     )
     for s, side in SIDES:
-        p.put("clavicle" + side, turn(z=s * (10 if groom or eat else 3)))
-        paw(
-            p,
-            side,
-            s,
-            False,
-            (s * (0.069 if sleep else 0.06), 0.047 if sleep else 0.086, 0.016),
-            0,
-            15,
-            0,
-            47 if sleep else 22,
-        )
-        wave = s * sin(2 * w)
-        if eat:
-            snout = p.point("head", (s * 0.018, 0.078, 0.344))
-            start = Vector((s * 0.033, 0.125, 0.092))
-            end = snout + Vector((s * 0.006, -0.018, -0.024 + 0.002 * cos(6 * w)))
-            target = start.lerp(end, bite) + Vector((0, 0.03 * sin(bite * 3.14159265), 0))
-            pitch = 56 + 43 * bite
-            curl = 18 + 12 * bite
-        elif groom:
-            target = (s * (0.031 + 0.009 * wave), 0.157 + 0.01 * wave, 0.135 + 0.019 * s * cos(2 * w))
-            pitch = 53 + 15 * wave
-            curl = 17 + 16 * s * sin(2 * w - 0.9)
-        elif sleep:
-            target = (s * 0.073, 0.16, 0.032)
-            pitch, curl = 26, 13
+        p.put("clavicle" + side, turn(z=s * (10 if groom or eat else 5 + 4 * call)))
+        if sleep:
+            paw(p, side, s, False, (s * 0.081, -0.015, 0.0227), 0, 20, 3, 54)
         else:
-            target = (s * 0.05, 0.078 + 0.004 * wave, 0.085 + 0.006 * wave + 0.013 * call)
-            pitch, curl = 14, 8
-        paw(p, side, s, True, target, pitch, -12, curl, -32)
+            paw(p, side, s, False, (s * 0.067, 0.092 + s * 0.002, 0.0158), 0, 6, 0, 14)
+        pole = -26
+        spread = -9
+        if eat:
+            raise_hand = pulse(
+                t, 0.045 + 0.025 * s, 0.31 + 0.023 * s, 0.68 - 0.027 * s, 0.983 - 0.015 * s
+            )
+            regrip = (
+                pulse(t, 0.41, 0.49, 0.51, 0.60) if s > 0 else 0.5 * pulse(t, 0.55, 0.63, 0.64, 0.71)
+            )
+            snout = p.point("head", (s * 0.017, 0.078, 0.344))
+            start = Vector((s * 0.036, 0.123, 0.10 + 0.004 * s))
+            end = snout + Vector(
+                (
+                    s * (0.009 + 0.004 * regrip),
+                    -0.014 + 0.004 * regrip,
+                    -0.026 + 0.002 * s - 0.007 * regrip + 0.002 * cos(6 * w),
+                )
+            )
+            target = start.lerp(end, raise_hand) + Vector((0, 0.03 * sin(raise_hand * pi), 0))
+            pitch = 57 + 46 * raise_hand - 10 * regrip
+            curl = 17 + 14 * raise_hand - 15 * regrip
+            spread = 2 + 16 * raise_hand
+            pole = -18
+        elif groom:
+            # A brace, two uneven short pinches, a change of supporting
+            # hand, then a slower rake. The two hands never mirror a cycle.
+            if s < 0:
+                pick = pulse(t, 0.08, 0.14, 0.16, 0.23) + 0.69 * pulse(t, 0.245, 0.295, 0.32, 0.41)
+                brace = pulse(t, 0.40, 0.52, 0.85, 0.98)
+            else:
+                pick = 0.84 * pulse(t, 0.49, 0.57, 0.6, 0.68) + 0.55 * pulse(t, 0.70, 0.77, 0.78, 0.89)
+                brace = 1 - pulse(t, 0.36, 0.48, 0.84, 0.985)
+            pinch = (
+                pulse(t, 0.111, 0.194, 0.21, 0.28) + 0.67 * pulse(t, 0.29, 0.33, 0.354, 0.425)
+                if s < 0
+                else 0.86 * pulse(t, 0.54, 0.62, 0.64, 0.72) + 0.59 * pulse(t, 0.74, 0.81, 0.83, 0.93)
+            )
+            target = (
+                s * (0.025 - 0.006 * brace - 0.017 * pick),
+                0.143 + 0.006 * brace + 0.012 * pick - 0.009 * pinch,
+                0.148 - 0.008 * brace + 0.006 * pick + 0.003 * s * sin(w - 0.6),
+            )
+            pitch = 61 + 8 * pick - 4 * brace
+            curl = 11 + 27 * pinch + 4 * brace
+            spread = -18 - 7 * pick
+            pole = -18
+        elif sleep:
+            target = (s * 0.048, 0.162 + 0.008 * s, 0.02786)
+            pitch, curl = 39, 6
+            spread = -18
+        else:
+            adjust = glance if s > 0 else 0.2 * glance
+            if receive:
+                target = (
+                    s * 0.065,
+                    0.059 + 0.003 * s - (0.008 * settle if s > 0 else 0),
+                    0.104 - 0.001 * s + (0.001 * breath - 0.007 * settle if s > 0 else 0),
+                )
+            else:
+                target = (
+                    s * 0.065,
+                    0.062 + s * 0.001 + 0.006 * adjust,
+                    0.098
+                    - 0.002 * s
+                    + 0.006 * adjust
+                    + 0.0009 * sin(w + 0.8 * s)
+                    + 0.002 * trill * call,
+                )
+            pitch, curl = 17 + 5 * adjust, 11 + 3 * adjust
+            if receive and s > 0:
+                curl -= 5 * settle
+        paw(p, side, s, True, target, pitch, spread, curl, pole)
     if sleep:
-        tail(p, t, (31, 9, -4, -4, 6, 10, 14), (34, 78, 123, 158, 177, 202, 238), 1)
+        tail(p, t, (3, -8, -9, -4, 4, 10, 14), (32, 74, 115, 153, 176, 201, 237), 0.3)
     elif name == "idle_perch_sit":
         tail(p, t, (8, 25, 48, 69, 78, 81, 78), (0,) * 7, 9, 3)
     else:
-        tail(p, t, (-6, -9, -5, -5, 3, 7, 11), (12, 30, 51, 70, 87, 104, 122), 3, 1.5)
+        tail(p, t, (-4, -6, -4, -5, 3, 7, 11), (12, 30, 51, 70, 87, 104, 122), 3, 1.5)
     return p
 
 
@@ -355,16 +533,48 @@ def marmoset(bones, name, t):
     else:
         p = seated(bones, name, t)
     for s, side in SIDES:
-        fan = pulse(t, 0.04, 0.23, 0.7, 1) if name == "call_phee" else 0
+        fan = pulse(t, 0.012, 0.154, 0.64, 0.95) if name == "call_phee" else 0
         tuck = name in ("groom_receive", "sleep_curl")
         flick = (
-            pulse(t, 0.49, 0.54, 0.55, 0.62)
+            pulse(t, 0.40, 0.49, 0.5, 0.6)
+            if name == "call_trill"
+            else pulse(t, 0.49, 0.54, 0.55, 0.62)
             if name in ("idle_quad_alert", "idle_perch_sit", "call_trill")
             else 0
         )
-        p.put("ear" + side, turn(z=s * (14 * fan - 14 * tuck + flick * (7 + 4 * s))))
-        p.put("tuft" + side, turn(y=s * (16 * fan - 17 * tuck + 6 * flick + 1.5 * sin(tau * t))))
+        p.put(
+            "ear" + side,
+            turn(
+                z=s
+                * (
+                    (18 - (3 * ramp(t, 0.36, 0.62) if s > 0 else 0)) * fan
+                    - 14 * tuck
+                    + flick * (7 + 4 * s)
+                )
+            ),
+        )
+        p.put("tuft" + side, turn(y=s * (21 * fan - 17 * tuck + 6 * flick + 1.5 * sin(tau * t))))
     return p
+
+
+def boot(u, up):
+    """Roll the sole around its heel or the toe pad in the +Y bind pose."""
+    heel = 15 * pulse(u, 0.365, 0.56, 0.62, 0.81)
+    toe = 9 * (1 - ramp(u, 0, 0.107) + ramp(u, 0.865, 1))
+    pitch = toe - heel
+    curl = 0.8 * heel
+    a = radians(pitch)
+    b = radians(pitch + curl)
+    # Lowest support vertices measured relative to the ankle and toe joints.
+    clearance = max(
+        0.08 * cos(a) + 0.057 * sin(a), 0.05 * cos(a) - 0.15 * sin(a) + 0.03 * cos(b) - 0.055 * sin(b)
+    )
+    # Move the ankle about the support vertex as the boot rolls.
+    if pitch >= 0:
+        travel = 0.057 * (1 - cos(a)) + 0.08 * sin(a)
+    else:
+        travel = 0.15 * (cos(a) - 1) + 0.05 * sin(a) + 0.055 * (cos(b) - 1) + 0.03 * sin(b)
+    return clearance + 0.045 * up, pitch, curl, travel
 
 
 def caregiver(bones, name, t):
@@ -372,64 +582,116 @@ def caregiver(bones, name, t):
     kneel = name == "cg_kneel_idle"
     wave = name == "cg_wave_call"
     w = tau * t
-    breath = sin(w)
-    lift = pulse(t, 0.03, 0.31, 0.72, 0.99) if wave else 0
-    swing = sin(2 * w - 1.1) * pulse(t, 0.2, 0.33, 0.71, 0.84) if wave else 0
-    z = 0.935 + 0.002 * breath
+    breath = sin(w - 0.35) + 0.13 * sin(2 * w + 0.25)
+    shift = sin(w + 0.34)
+    lift = pulse(t, 0.035, 0.30, 0.72, 0.985) if wave else 0
+    swing = sin(2.6 * w - 0.6) * pulse(t, 0.18, 0.32, 0.72, 0.85) if wave else 0
+    z = 0.933 + 0.0008 * breath
     if walk:
-        z = 0.914 - 0.013 * cos(2 * w - 0.68)
+        z = 0.9275 - 0.0065 * cos(2 * (w + 0.17 * tau) - 0.8)
     if kneel:
-        z = 0.4855 + 0.002 * breath
+        z = 0.4826
     p = Pose(bones, z)
-    twist = -4 * cos(w) if walk else 1.5 * breath
-    roll = 2 * breath if walk else 1.1 * breath
-    lean = -12 if kneel else -4 if walk else -1
+    twist = -4 * cos(w + 0.17 * tau) if walk else 0 if kneel else 1.65 * shift
+    roll = 2.3 * sin(w + 0.17 * tau) if walk else -0.63 if kneel else 0.74 * shift
+    lean = -12 if kneel else -3 if walk else -1
     back(
         p,
-        (0, lean * 0.6, lean, lean + 1.1 * breath),
+        (0, lean * 0.6, lean, lean + 1.15 * breath),
         -16 if kneel else -3,
-        -24 + 2 * breath if kneel else -3 - 7 * lift,
+        -24 + 1.65 * breath if kneel else -3 - 6 * lift,
         roll,
         -6 * lift,
         twist,
     )
+    if walk:
+        # Carry the rib cage toward the stance leg without translating the root.
+        weight = -3.5 * sin(w + 0.17 * tau - 0.21)
+        p.put("spine_01", turn(lean * 0.6, weight, twist * 0.35), True)
+        p.put("spine_02", turn(lean, weight, -twist * 0.35), True)
+        p.put("chest", turn(lean + 0.65 * breath, weight * 0.81, -twist), True)
+        p.put("upper_chest", turn(lean + 0.65 * breath, weight * 0.55, -twist), True)
+        p.put("neck", turn(-3, weight * 0.21), True)
+        p.put("head", turn(-3, weight * 0.12), True)
+    else:
+        p.put("spine_01", turn(lean * 0.6, roll * 0.7 + 1.6 * shift, twist * 0.45), True)
+        # Re-evaluate all children in the new frame before the arm solve.
+        p.put("spine_02", turn(lean, roll + 1.4 * shift, -twist * 0.35), True)
+        p.put("chest", turn(lean + 1.15 * breath, 1.25 * shift, -twist), True)
+        p.put("upper_chest", turn(lean + 1.15 * breath, 1.2 * shift - 3.5 * lift, -twist), True)
+        p.put("neck", turn(-16 if kneel else -3, 0.8 * sin(w + 0.13), -2 * lift), True)
+        p.put(
+            "head",
+            turn(-24 + 1.65 * breath if kneel else -3 - 6 * lift, shift - 3 * lift, -6 * lift),
+            True,
+        )
     for s, side in SIDES:
-        u = (t - (0 if s < 0 else 0.5)) % 1
+        u = (t + 0.17 - (0 if s < 0 else 0.5)) % 1
         stride, up = step(u, 0.61) if walk else (0, 0)
         if kneel:
-            p.limb(side, False, (s * 0.159, -0.323, 0.1465), turn(-129, 0, -s * 7), s * 4)
+            p.limb(side, False, (s * 0.155, -0.323, 0.1465), turn(-129, 0, -s * 7), s * 4)
             p.put("toes" + side, turn(10))
         else:
-            heel = 12 * pulse(u, 0.36, 0.54, 0.61, 0.8) if walk else 0
-            toe = 7 * (1 - ramp(u, 0, 0.11) + ramp(u, 0.87, 1)) if walk else 0
+            height, pitch, curl, travel = boot(u, up) if walk else (0.08, 0, 0, 0)
             ankle = (
-                s * 0.107,
-                0.425 * stride - 0.014 + 0.034 * s * (not walk),
-                0.08 + 0.061 * up + 0.0036 * heel + 0.0012 * toe,
+                s * 0.099,
+                0.393 * stride - (-0.003 if walk else 0.014) - travel + 0.029 * s * (not walk),
+                height,
             )
-            p.limb(side, False, ankle, turn(toe - heel, 0, -s * 5))
-            p.put("toes" + side, turn(heel * 0.8))
+            p.limb(side, False, ankle, turn(pitch, 0, -s * 5))
+            p.put("toes" + side, turn(curl))
         wave_arm = lift if s > 0 else 0
         p.put("clavicle" + side, turn(z=s * (3 + 5 * wave_arm)))
         if kneel:
             p.limb(
                 side,
                 True,
-                (s * 0.244, 0.385 + 0.01 * breath, 0.63 + 0.019 * s * breath),
-                turn(48, 0, -s * 28),
-                -s * 16,
+                (
+                    s * 0.225,
+                    0.405 + 0.025 * s + (0.008 + 0.003 * s) * sin(w - 0.38 * s),
+                    0.615 + 0.043 * s + (0.011 if s > 0 else 0.007) * sin(w - 0.5 * s),
+                ),
+                turn(y=s * (42 + 3 * sin(w - 0.62))) @ turn(58 + 3 * breath, 0, s * 12),
+                -s * 18,
             )
         else:
-            pendulum = -13 * cos(tau * u - 0.3) if walk else s * 1.5 * breath
-            # Shoulder raises first, wrist follows the elbow into the wave.
-            p.put("upperarm" + side, turn(-7 + pendulum + 65 * wave_arm, s * (9 - 32 * wave_arm), s * 6))
-            p.put("forearm" + side, turn(10 + 3 * walk * sin(tau * u) + 96 * wave_arm))
+            pendulum = -14 * cos(tau * u - 0.3) if walk else s * 1.25 * sin(w - 0.45 * s) - 1.7 * s
+            follow = sin(2.6 * w - 0.13) * pulse(t, 0.23, 0.37, 0.72, 0.86) if s > 0 and wave else 0
             p.put(
-                "hand" + side, turn(-3 + 5 * wave_arm, (24 * swing if s > 0 else 0), -s * wave_arm * 34)
+                "upperarm" + side,
+                turn(
+                    -8 + pendulum + 63 * wave_arm,
+                    s * (9 - 39 * wave_arm + 4 * follow + (2.4 if name == "cg_idle" and s > 0 else 0)),
+                    s * (6 - 32 * wave_arm - 7 * follow),
+                ),
             )
-        p.put("fingers" + side, turn(9 - 7 * wave_arm + 2 * breath))
-        p.put("index" + side, turn(5 - 5 * wave_arm))
-        p.put("index_tip" + side, turn(6 - 6 * wave_arm))
-        p.put("thumb" + side, turn(y=-s * (11 - 8 * wave_arm)))
-        p.put("thumb_tip" + side, turn(y=-s * 5))
+            p.put(
+                "forearm" + side,
+                turn(
+                    12
+                    + (
+                        3 * sin(tau * u)
+                        if walk
+                        else 2 * s + 1.3 * sin(w - 0.65 + (0.85 * s if name == "cg_idle" else 0))
+                    )
+                    + 89 * wave_arm
+                    + 4 * follow
+                ),
+            )
+            ease = sin(w - 0.35 * s) if name == "cg_idle" else 0
+            wrist = p.world["forearm" + side] @ turn(-5 + 2 * ease)
+            if wave_arm:
+                # Wave from the wrist with the palm out and the elbow leading.
+                greeting = turn(y=19 * swing) @ turn(164, 0, -79)
+                wrist = wrist.slerp(greeting, 0.86 * wave_arm * (1 - 0.46 * ramp(t, 0.715, 0.94)))
+            p.put("hand" + side, wrist, True)
+        bend = 14 - 3 * s if kneel else 16 + 2 * s
+        p.put(
+            "fingers" + side, turn(bend - (bend - 2) * wave_arm + 1.6 * breath + 4 * swing**2 * wave_arm)
+        )
+        relax = 3 * sin(w - 0.8) if kneel and s < 0 else 0
+        p.put("index" + side, turn(9 - 8 * wave_arm + relax))
+        p.put("index_tip" + side, turn(9 - 8 * wave_arm))
+        p.put("thumb" + side, turn(y=-s * (12 - 9 * wave_arm - relax)))
+        p.put("thumb_tip" + side, turn(y=-s * 6))
     return p

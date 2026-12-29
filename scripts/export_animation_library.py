@@ -7,6 +7,7 @@ Use --assets to point to a generated directory containing the two hero rigs.
 
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import tempfile
@@ -83,6 +84,22 @@ def verify(path, clip, rig):
     for attr in t, r, s:
         assert attr.GetTimeSamples() == list(range(count))
     eyes = [i for i, j in enumerate(joints) if j.split("/")[-1] in EYES]
+    # Compare bind-relative angles, not raw local quaternions. Conjugate
+    # hinge deltas into neutral armature axes before measuring flexion.
+    specs = {b.name: b for b in RIGS[clip["species"]][1]}
+    basis = {}
+    limits = []
+    for j, path_token in enumerate(joints):
+        name = path_token.split("/")[-1]
+        b = specs[name]
+        basis[name] = (basis[b.parent] * bind[j] if b.parent else bind[j]).GetNormalized()
+        if b.joint_type == "hinge":
+            axis = basis[name].GetInverse().Transform(Gf.Vec3f(*b.axis))
+            if name.startswith(("forearm_", "shin_")) or name == "jaw":
+                axis = -axis
+            limits.append((j, b, axis))
+        elif b.joint_type == "ball":
+            limits.append((j, b, None))
     previous = None
     for frame in range(count):
         loc, quats = t.Get(frame), r.Get(frame)
@@ -90,6 +107,20 @@ def verify(path, clip, rig):
         assert list(loc)[1:] == list(offsets)[1:] and s.Get(frame) == scale
         assert len(quats) == len(joints) and all(abs(q.GetLength() - 1) < 1e-5 for q in quats)
         assert all(quats[i] == bind[i] for i in eyes)
+        for j, b, axis in limits:
+            delta = (bind[j].GetInverse() * quats[j]).GetNormalized()
+            if delta.GetReal() < 0:
+                delta = -delta
+            v = delta.GetImaginary()
+            if axis is None:
+                angle = math.degrees(2 * math.atan2(v.GetLength(), delta.GetReal()))
+                assert angle <= max(map(abs, b.rom_deg)) + 0.001, (path, frame, b.name, angle)
+            else:
+                proj = Gf.Dot(v, axis)
+                assert (v - axis * proj).GetLength() < 1e-5, (path, frame, b.name)
+                angle = math.degrees(2 * math.atan2(proj, delta.GetReal()))
+                lo, hi = b.rom_deg
+                assert lo - 0.001 <= angle <= hi + 0.001, (path, frame, b.name, angle)
         if previous is not None:
             assert all(Gf.Dot(a, b) > 0 for a, b in zip(quats, previous))
         previous = quats

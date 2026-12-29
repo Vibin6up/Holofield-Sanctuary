@@ -49,10 +49,11 @@ USD crates and `manifest.json` go in `assets/generated/animations`.
 - The motion scripts use neutral armature axes, then conjugate by each
   Blender bone basis, including the roll change at `tail_04`. Negative X
   opens the jaw, positive X flexes the elbow and negative X flexes the knee.
-  The signed MJCF hinges use different conventions. Deep flexion in seated,
-  climbing and curled poses also exceeds some MJCF joint ranges. These
-  files are for skeletal playback. A physics controller would need its own
-  axis conversion and joint limits before using them as actuator targets.
+  For these three hinges, negate the armature-space angle before comparing
+  it to the signed schema limits. Other hinge axes retain their schema signs.
+  The solver adjusts the bend plane around the target ray before limiting
+  a ball joint to its MJCF cone. These files are for skeletal playback.
+  Live physics control still needs its own axis conversion and collision checks.
 
 ## Checks
 
@@ -60,6 +61,17 @@ The exporter checks every sample for the reference joint order, frame grid,
 normalized rotations, quaternion sign continuity, constant eye rest values,
 unchanged non-root translations and scales, and zero pelvis XY. It also
 checks loop endpoint equality and first-order linear and angular seam
-velocities before installing the files. Run the independent checks in
+velocities, the ball-joint cone magnitude and each hinge axis and signed
+range after bind-frame conversion before installing the files.
+
+Run `.venv-sanctuary/bin/python scripts/check_motion_contacts.py` to check
+the skinned hero surfaces on an in-memory USD stage. Supply the same
+`--assets` directory as the exporter. The checks cover takeoff drift, landing
+order and descent, sleep support, bound suspension, crawl clearance, grip depth, boot
+support and kneeling. The 1 mm contact tolerance accounts for the finite vertex
+sampling and interpolation at loop seams. Support distances are measured
+on the visible mesh. They do not predict forces or runtime collisions.
+
+Run the independent checks in
 [the handoff](ASTRA_ANIMATION_HANDOFF.md#5-verification-before-handoff-back)
 after building.
