@@ -1140,17 +1140,46 @@ def run_s4_tcp_server(
                     eating=(ag_prev.eating_timer > 0.0),
                     dt=dt,
                 )
-                driver.step_agent(
-                    name,
-                    fwd=fwd,
-                    strafe=strafe,
-                    body_dyaw=b_dyaw,
-                    head_yaw=controllers[name].state.head_yaw,
-                    head_pitch=controllers[name].state.head_pitch,
-                    vergence_rad=controllers[name].state.vergence_rad,
-                    joint_deltas=deltas,
-                    dt=dt,
-                )
+                # 3) Single-writer pose output: authored Blender/USD clips when available, else procedural fallback!
+                if name in driver._anim_ctrls:
+                    driver.step_agent(
+                        name,
+                        fwd=fwd,
+                        strafe=strafe,
+                        body_dyaw=b_dyaw,
+                        head_yaw=controllers[name].state.head_yaw,
+                        head_pitch=controllers[name].state.head_pitch,
+                        vergence_rad=controllers[name].state.vergence_rad,
+                        joint_deltas=None,
+                        dt=dt,
+                    )
+                    sp3 = math.sqrt(sum(v * v for v in driver.agents[name].vel_xyz))
+                    driver.step_agent_animation(
+                        name,
+                        behavior=controllers[name].state.behavior,
+                        speed_3d=sp3,
+                        body_dyaw=b_dyaw,
+                        head_yaw=controllers[name].state.head_yaw,
+                        head_pitch=controllers[name].state.head_pitch,
+                        head_cock=controllers[name].state.head_cock,
+                        vergence_rad=controllers[name].state.vergence_rad,
+                        perched=driver.agents[name].perched,
+                        grooming_role=driver.agents[name].groom_role,
+                        calling_kind=driver.agents[name].call_kind,
+                        dt=dt,
+                    )
+                else:
+                    driver.step_agent(
+                        name,
+                        fwd=fwd,
+                        strafe=strafe,
+                        body_dyaw=b_dyaw,
+                        head_yaw=controllers[name].state.head_yaw,
+                        head_pitch=controllers[name].state.head_pitch,
+                        vergence_rad=controllers[name].state.vergence_rad,
+                        joint_deltas=deltas,
+                        dt=dt,
+                    )
                 expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
                 apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
 
@@ -1638,16 +1667,32 @@ def run_s5_portal(
                         dt=dt_sim,
                     )
 
-                    # 3) Apply 40-bone UsdSkel pose & gaze-synced stereo eye cameras
-                    driver.apply_pose(
-                        name,
-                        deltas,
-                        pelvis_dz=controllers[name].state.pelvis_dz,
-                        eye_local_xyz=controllers[name].state.eye_local_xyz,
-                        head_yaw=controllers[name].state.head_yaw,
-                        head_pitch=controllers[name].state.head_pitch,
-                        vergence_rad=controllers[name].state.vergence_rad,
-                    )
+                    # 3) Single-writer 40-bone UsdSkel pose (authored Astra clips or procedural fallback) & FK stereo cams
+                    if name in driver._anim_ctrls:
+                        driver.step_agent_animation(
+                            name,
+                            behavior=controllers[name].state.behavior,
+                            speed_3d=real_speed,
+                            body_dyaw=b_dyaw,
+                            head_yaw=controllers[name].state.head_yaw,
+                            head_pitch=controllers[name].state.head_pitch,
+                            head_cock=controllers[name].state.head_cock,
+                            vergence_rad=controllers[name].state.vergence_rad,
+                            perched=ag_now.perched,
+                            grooming_role=ag_now.groom_role,
+                            calling_kind=ag_now.call_kind,
+                            dt=dt_sim,
+                        )
+                    else:
+                        driver.apply_pose(
+                            name,
+                            deltas,
+                            pelvis_dz=controllers[name].state.pelvis_dz,
+                            eye_local_xyz=controllers[name].state.eye_local_xyz,
+                            head_yaw=controllers[name].state.head_yaw,
+                            head_pitch=controllers[name].state.head_pitch,
+                            vergence_rad=controllers[name].state.vergence_rad,
+                        )
                     ag_now.behavior = controllers[name].state.behavior.value
                     last_actions[name] = ag_now.behavior
                     if brains_live:

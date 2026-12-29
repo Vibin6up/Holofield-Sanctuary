@@ -15,11 +15,19 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
 
+from sanctuary.animation_library import (
+    CharacterAnimationController,
+    ComposedPose,
+    SanctuaryAnimationLibrary,
+    select_caregiver_clip,
+    select_marmoset_clip,
+)
 from sanctuary.primate_motor import BehaviorState, quat_mul
 from sanctuary.scene_builder import _stream_x, _terrain_height
 
@@ -105,7 +113,7 @@ class AgentKinematics:
     call_kind: str = ""
     call_cooldown: float = 3.0
     leap_timer: float = 0.0
-    leap_duration: float = 0.38
+    leap_duration: float = 19.0 / 30.0  # matches 20-frame authored leap_hop clip
     leap_height: float = 0.18
     in_bush: bool = False
     bush_dwell_s: float = 0.0
@@ -131,6 +139,13 @@ class AgentKinematics:
     arboreal_dir: float = 1.0
     arboreal_dwell_s: float = 0.0
     arboreal_cooldown_s: float = 0.0
+    held_food: Optional[dict] = None
+    fk_eye_L_pos: tuple[float, float, float] = (-0.018, 0.238, 0.191)
+    fk_eye_R_pos: tuple[float, float, float] = (0.018, 0.238, 0.191)
+    fk_eye_fwd: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    fk_grip_local: tuple[float, float, float] = (0.0, 0.135, 0.180)
+    active_clip: str = ""
+    active_frame: float = 0.0
 
 
 @dataclass
@@ -153,9 +168,13 @@ class _SkelHandle:
     anim: UsdSkel.Animation
     joints: list[str]
     joint_basenames: list[str]
+    parent_indices: list[int]
     rest_t: list[Gf.Vec3f]
     rest_q: list[Gf.Quatf]
     rest_s: list[Gf.Vec3h]
+    rest_t_np: np.ndarray
+    rest_q_np: np.ndarray
+    rest_s_np: np.ndarray
 
 
 def _gf_quat_mul(q1: Gf.Quatf, q2: Gf.Quatf) -> Gf.Quatf:
@@ -195,8 +214,13 @@ def _prim_world_xy(prim: Usd.Prim) -> Optional[tuple[float, float]]:
 class UsdSkelTroopDriver:
     """Updates 40-bone `UsdSkel.Animation`, obstacle avoidance, innate FAPs & eye cameras."""
 
-    def __init__(self, stage: Usd.Stage) -> None:
+    def __init__(self, stage: Usd.Stage, *, anim_dir: Optional[Path] = None) -> None:
         self.stage = stage
+        self.anim_library = SanctuaryAnimationLibrary.load(anim_dir)
+        self._anim_ctrls: Dict[str, CharacterAnimationController] = {}
+        self._cg_anim_ctrl: Optional[CharacterAnimationController] = None
+        self._cg_fp_hidden_prims: list[Usd.Prim] = []
+        self._cg_fp_hidden_state: bool = False
         self.agents: Dict[str, AgentKinematics] = {}
         self._skels: Dict[str, _SkelHandle] = {}
         self._roots: Dict[str, tuple[UsdGeom.XformOp, UsdGeom.XformOp]] = {}
@@ -247,6 +271,8 @@ class UsdSkelTroopDriver:
             if skel_prim.IsValid() and skel_prim.IsA(UsdSkel.Skeleton):
                 skel = UsdSkel.Skeleton(skel_prim)
                 joints = list(skel.GetJointsAttr().Get() or [])
+                topo = UsdSkel.Topology(joints)
+                parent_indices = [int(topo.GetParent(i)) for i in range(len(joints))]
                 rest_xforms = list(skel.GetRestTransformsAttr().Get() or [])
                 rest_t: list[Gf.Vec3f] = []
                 rest_q: list[Gf.Quatf] = []
@@ -256,6 +282,9 @@ class UsdSkelTroopDriver:
                     rest_t.append(tr)
                     rest_q.append(qt)
                     rest_s.append(sc)
+                rest_t_np = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in rest_t], dtype=np.float32)
+                rest_q_np = np.asarray([[float(q.GetReal()), float(q.GetImaginary()[0]), float(q.GetImaginary()[1]), float(q.GetImaginary()[2])] for q in rest_q], dtype=np.float32)
+                rest_s_np = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in rest_s], dtype=np.float32)
                 anim_path = f"/World/Troop/{name}/MarmosetArmature/LiveAnim"
                 anim = UsdSkel.Animation.Define(stage, anim_path)
                 anim.CreateJointsAttr().Set(Vt.TokenArray(joints))
@@ -264,15 +293,33 @@ class UsdSkelTroopDriver:
                 anim.CreateScalesAttr().Set(Vt.Vec3hArray(rest_s))
                 binding = UsdSkel.BindingAPI.Apply(skel_prim)
                 binding.CreateAnimationSourceRel().SetTargets([Sdf.Path(anim_path)])
+                j_base = [j.split("/")[-1] for j in joints]
                 self._skels[name] = _SkelHandle(
                     skel_prim=skel_prim,
                     anim=anim,
                     joints=joints,
-                    joint_basenames=[j.split("/")[-1] for j in joints],
+                    joint_basenames=j_base,
+                    parent_indices=parent_indices,
                     rest_t=rest_t,
                     rest_q=rest_q,
                     rest_s=rest_s,
+                    rest_t_np=rest_t_np,
+                    rest_q_np=rest_q_np,
+                    rest_s_np=rest_s_np,
                 )
+                if self.anim_library.has_species("marmoset"):
+                    self._anim_ctrls[name] = CharacterAnimationController(
+                        species="marmoset",
+                        name=name,
+                        library=self.anim_library,
+                        target_joint_names=j_base,
+                        rest_t=rest_t_np,
+                        rest_q=rest_q_np,
+                        rest_s=rest_s_np,
+                        parent_indices=parent_indices,
+                        seed=101 + idx * 17,
+                        initial_clip="idle_perch_sit" if name == "luna" else "idle_quad_alert",
+                    )
 
             eye_ops = []
             for side in ("L", "R"):
@@ -290,9 +337,23 @@ class UsdSkelTroopDriver:
             for fp in fruits_root.GetChildren():
                 sp = fp.GetAttribute("holofield:socketPos").Get()
                 if sp is not None:
+                    fxf = UsdGeom.Xformable(fp)
+                    fops = fxf.GetOrderedXformOps()
+                    t_op = next((o for o in fops if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+                    if t_op is None:
+                        t_op = fxf.AddTranslateOp()
+                    s_op = next((o for o in fops if o.GetOpType() == UsdGeom.XformOp.TypeScale), None)
+                    if s_op is None:
+                        s_op = fxf.AddScaleOp()
+                    sv = s_op.Get()
+                    base_sc = (float(sv[0]), float(sv[1]), float(sv[2])) if sv is not None else (1.0, 1.0, 1.0)
                     self._fruits.append(
                         {
                             "prim": fp,
+                            "t_op": t_op,
+                            "s_op": s_op,
+                            "base_scale": base_sc,
+                            "kind": str(fp.GetAttribute("holofield:fruitKind").Get() or "apple"),
                             "pos": (float(sp[0]), float(sp[1]), float(sp[2])),
                             "regrow_timer": 0.0,
                             "available": True,
@@ -305,12 +366,21 @@ class UsdSkelTroopDriver:
             for tp in treats_root.GetChildren():
                 txf = UsdGeom.Xformable(tp)
                 tops = txf.GetOrderedXformOps()
-                t_op = tops[0] if tops else txf.AddTranslateOp()
+                t_op = next((o for o in tops if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+                if t_op is None:
+                    t_op = txf.AddTranslateOp()
+                s_op = next((o for o in tops if o.GetOpType() == UsdGeom.XformOp.TypeScale), None)
+                if s_op is None:
+                    s_op = txf.AddScaleOp()
+                sv = s_op.Get()
+                base_sc = (float(sv[0]), float(sv[1]), float(sv[2])) if sv is not None else (1.0, 1.0, 1.0)
                 tk = tp.GetAttribute("holofield:treatKind").Get() or "apple"
                 self._treats.append(
                     {
                         "prim": tp,
                         "t_op": t_op,
+                        "s_op": s_op,
+                        "base_scale": base_sc,
                         "kind": str(tk),
                         "active": False,
                         "pos": [0.0, 0.0, -5.0],
@@ -327,12 +397,20 @@ class UsdSkelTroopDriver:
                     self._gums.append((float(gp[0]), float(gp[1]), float(gp[2])))
                     self._gum_cooldowns.append(0.0)
 
-        # Pose all 4 marmosets into authentic crouched quadrupedal/perch pose at frame 0!
+        # Pose all 4 marmosets at frame 0 (authored desynchronized idles, procedural fallback if missing!)
         from sanctuary.primate_motor import PrimateMotorController
         init_ctrl = PrimateMotorController()
         for idx, name in enumerate(self.agents):
-            d0 = init_ctrl.step(fwd_speed=0.0, perched=(name == "luna"), dt=0.06)
-            self.apply_pose(name, d0, init_ctrl.state.pelvis_dz, init_ctrl.state.eye_local_xyz)
+            if name in self._anim_ctrls:
+                p0 = self._anim_ctrls[name].step(
+                    target_clip="idle_perch_sit" if name == "luna" else "idle_quad_alert",
+                    dt=0.0,
+                    vergence_rad=0.03,
+                )
+                self.apply_authored_pose(name, p0, head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03)
+            else:
+                d0 = init_ctrl.step(fwd_speed=0.0, perched=(name == "luna"), dt=0.06)
+                self.apply_pose(name, d0, init_ctrl.state.pelvis_dz, init_ctrl.state.eye_local_xyz)
 
         # Bind Caregiver root ops + runtime UsdSkel.Animation (zero edits to caregiver.usdc!)
         cg_prim = stage.GetPrimAtPath("/World/Troop/caregiver")
@@ -355,6 +433,8 @@ class UsdSkelTroopDriver:
         if cg_skel_prim.IsValid() and cg_skel_prim.IsA(UsdSkel.Skeleton):
             sk = UsdSkel.Skeleton(cg_skel_prim)
             joints = list(sk.GetJointsAttr().Get() or [])
+            topo = UsdSkel.Topology(joints)
+            p_idx = [int(topo.GetParent(i)) for i in range(len(joints))]
             rest_xforms = list(sk.GetRestTransformsAttr().Get() or [])
             rt, rq, rs = [], [], []
             for m in rest_xforms:
@@ -362,6 +442,9 @@ class UsdSkelTroopDriver:
                 rt.append(tr)
                 rq.append(qt)
                 rs.append(sc)
+            rt_np = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in rt], dtype=np.float32)
+            rq_np = np.asarray([[float(q.GetReal()), float(q.GetImaginary()[0]), float(q.GetImaginary()[1]), float(q.GetImaginary()[2])] for q in rq], dtype=np.float32)
+            rs_np = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in rs], dtype=np.float32)
             anim_path = "/World/Troop/caregiver/CaregiverArmature/LiveAnim"
             anim = UsdSkel.Animation.Define(stage, anim_path)
             anim.CreateJointsAttr().Set(Vt.TokenArray(joints))
@@ -369,15 +452,46 @@ class UsdSkelTroopDriver:
             anim.CreateRotationsAttr().Set(Vt.QuatfArray(rq))
             anim.CreateScalesAttr().Set(Vt.Vec3hArray(rs))
             UsdSkel.BindingAPI.Apply(cg_skel_prim).CreateAnimationSourceRel().SetTargets([Sdf.Path(anim_path)])
+            cg_jbase = [j.split("/")[-1] for j in joints]
             self._cg_skel = _SkelHandle(
                 skel_prim=cg_skel_prim,
                 anim=anim,
                 joints=joints,
-                joint_basenames=[j.split("/")[-1] for j in joints],
+                joint_basenames=cg_jbase,
+                parent_indices=p_idx,
                 rest_t=rt,
                 rest_q=rq,
                 rest_s=rs,
+                rest_t_np=rt_np,
+                rest_q_np=rq_np,
+                rest_s_np=rs_np,
             )
+            if self.anim_library.has_species("caregiver"):
+                self._cg_anim_ctrl = CharacterAnimationController(
+                    species="caregiver",
+                    name="caregiver",
+                    library=self.anim_library,
+                    target_joint_names=cg_jbase,
+                    rest_t=rt_np,
+                    rest_q=rq_np,
+                    rest_s=rs_np,
+                    parent_indices=p_idx,
+                    seed=501,
+                    initial_clip="cg_idle",
+                )
+                cg_p0 = self._cg_anim_ctrl.step(target_clip="cg_idle", dt=0.0)
+                self._write_skel_pose(self._cg_skel, cg_p0)
+                self.caregiver.eye_height = float(0.5 * (cg_p0.eye_L_pos[2] + cg_p0.eye_R_pos[2]))
+
+        # Cache Caregiver firstPersonHidden head/eye meshes (kept visible to marmosets by default!)
+        for rel_path in (
+            "/World/Troop/caregiver/CaregiverArmature/head_mesh",
+            "/World/Troop/caregiver/CaregiverArmature/eye_L_mesh",
+            "/World/Troop/caregiver/CaregiverArmature/eye_R_mesh",
+        ):
+            hp = stage.GetPrimAtPath(rel_path)
+            if hp.IsValid():
+                self._cg_fp_hidden_prims.append(hp)
 
     def _build_static_obstacles(self) -> None:
         # Solid cabin interior AABBs (NEVER enter fire or clip firewood!)
@@ -596,6 +710,193 @@ class UsdSkelTroopDriver:
 
         return new_x, new_y, bumped, in_bush, at_pet_door
 
+    def _write_skel_pose(self, sh: _SkelHandle, pose: ComposedPose) -> float:
+        """Write composed absolute joint-local pose directly to `UsdSkel.Animation` (single writer!)."""
+        rot_out = [
+            Gf.Quatf(float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+            for q in pose.rotations
+        ]
+        t_out = [
+            Gf.Vec3f(float(v[0]), float(v[1]), float(v[2]))
+            for v in pose.translations
+        ]
+        sh.anim.GetRotationsAttr().Set(Vt.QuatfArray(rot_out))
+        sh.anim.GetTranslationsAttr().Set(Vt.Vec3fArray(t_out))
+        # Track max joint deviation from identity for telemetry parity
+        ws = np.clip(np.abs(pose.rotations[:, 0]), 0.0, 1.0)
+        return float(np.degrees(2.0 * np.arccos(ws)).max())
+
+    def set_caregiver_first_person_hidden(self, hidden: bool) -> None:
+        """Optionally hide only Caregiver head/eyes during pure single-camera 1P views."""
+        flag = bool(hidden)
+        if flag == self._cg_fp_hidden_state:
+            return
+        self._cg_fp_hidden_state = flag
+        for hp in self._cg_fp_hidden_prims:
+            if not hp.IsValid():
+                continue
+            im = UsdGeom.Imageable(hp)
+            if flag:
+                im.MakeInvisible()
+            else:
+                im.MakeVisible()
+
+    def _release_held_food(self, ag: AgentKinematics) -> None:
+        hf = ag.held_food
+        if hf is None:
+            return
+        item = hf["item"]
+        UsdGeom.Imageable(item["prim"]).MakeInvisible()
+        item["s_op"].Set(Gf.Vec3f(*hf["base_scale"]))
+        if hf["is_treat"]:
+            item["active"] = False
+            item["landed"] = False
+            item["t_op"].Set(Gf.Vec3d(0.0, 0.0, -5.0))
+        else:
+            item["t_op"].Set(Gf.Vec3d(*hf["socket_pos"]))
+        ag.held_food = None
+
+    def _attach_held_food(self, ag: AgentKinematics, item: dict, *, is_treat: bool) -> None:
+        if ag.held_food is not None:
+            self._release_held_food(ag)
+        ctrl = self._anim_ctrls.get(ag.name)
+        sc = ctrl.target_scale if ctrl is not None else 1.0
+        # Reference fruit diameter is ~32 mm for Momo, scaled per character
+        ref_mult = 0.36 * sc if item.get("kind") == "apple" else (0.30 * sc if item.get("kind") == "pear" else 0.18 * sc)
+        bs = item["base_scale"]
+        ag.held_food = {
+            "item": item,
+            "is_treat": is_treat,
+            "base_scale": bs,
+            "held_scale": (bs[0] * ref_mult, bs[1] * ref_mult, bs[2] * ref_mult),
+            "socket_pos": tuple(item["pos"]),
+        }
+        UsdGeom.Imageable(item["prim"]).MakeVisible()
+        self._update_held_food_transform(ag)
+
+    def _update_held_food_transform(self, ag: AgentKinematics) -> None:
+        hf = ag.held_food
+        if hf is None:
+            return
+        if ag.eating_timer <= 0.0 or ag.sleeping or ag.leap_timer > 0.0:
+            self._release_held_food(ag)
+            return
+        gx, gy, gz = ag.fk_grip_local
+        c, s = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
+        wx = ag.x + gx * c - gy * s
+        wy = ag.y + gx * s + gy * c
+        wz = ag.z + gz
+        item = hf["item"]
+        item["t_op"].Set(Gf.Vec3d(wx, wy, wz))
+        # Step fruit size down cleanly across Astra's authored bite frames (15, 22, 29)
+        f_cur = ag.active_frame if ag.active_clip == "forage_eat" else 0.0
+        bite_s = 0.18 if f_cur >= 29.0 else (0.44 if f_cur >= 22.0 else (0.72 if f_cur >= 15.0 else 1.0))
+        hs = hf["held_scale"]
+        item["s_op"].Set(Gf.Vec3f(hs[0] * bite_s, hs[1] * bite_s, hs[2] * bite_s))
+
+    def apply_authored_pose(
+        self,
+        name: str,
+        pose: ComposedPose,
+        *,
+        head_yaw: Optional[float] = None,
+        head_pitch: Optional[float] = None,
+        vergence_rad: Optional[float] = None,
+    ) -> None:
+        """Apply authored + live-layered pose and sync stereo eye cameras from final FK."""
+        ag = self.agents[name]
+        if head_yaw is not None:
+            ag.head_yaw = float(head_yaw)
+        if head_pitch is not None:
+            ag.head_pitch = float(head_pitch)
+        if vergence_rad is not None:
+            ag.vergence_rad = float(vergence_rad)
+
+        if name in self._skels:
+            max_deg = self._write_skel_pose(self._skels[name], pose)
+            ag.max_joint_deg = max(ag.max_joint_deg, max_deg)
+
+        ag.active_clip = pose.clip_name
+        ag.active_frame = pose.frame
+        ag.fk_eye_L_pos = (float(pose.eye_L_pos[0]), float(pose.eye_L_pos[1]), float(pose.eye_L_pos[2]))
+        ag.fk_eye_R_pos = (float(pose.eye_R_pos[0]), float(pose.eye_R_pos[1]), float(pose.eye_R_pos[2]))
+        mid_f = 0.5 * (pose.eye_L_fwd + pose.eye_R_fwd)
+        mn = float(np.linalg.norm(mid_f))
+        if mn > 1e-6:
+            mid_f = mid_f / mn
+        ag.fk_eye_fwd = (float(mid_f[0]), float(mid_f[1]), float(mid_f[2]))
+        ag.fk_grip_local = (float(pose.grip_center[0]), float(pose.grip_center[1]), float(pose.grip_center[2]))
+        ag.eye_local_yz = (
+            float(0.5 * (pose.eye_L_pos[1] + pose.eye_R_pos[1])),
+            float(0.5 * (pose.eye_L_pos[2] + pose.eye_R_pos[2])),
+        )
+
+        # Position stereo eye cameras slightly ahead of composed FK eyeball centers (zero clipping!)
+        if name in self._eye_cams:
+            lt, lr, rt, rr = self._eye_cams[name]
+            ctrl = self._anim_ctrls.get(name)
+            fwd_off = 0.024 * (ctrl.target_scale if ctrl is not None else 1.0)
+            p_l = pose.eye_L_pos + pose.eye_L_fwd * fwd_off
+            p_r = pose.eye_R_pos + pose.eye_R_fwd * fwd_off
+            lt.Set(Gf.Vec3d(float(p_l[0]), float(p_l[1]), float(p_l[2])))
+            rt.Set(Gf.Vec3d(float(p_r[0]), float(p_r[1]), float(p_r[2])))
+            l_yaw = math.atan2(-float(pose.eye_L_fwd[0]), float(pose.eye_L_fwd[1]))
+            l_pitch = math.asin(max(-0.98, min(0.98, float(pose.eye_L_fwd[2]))))
+            r_yaw = math.atan2(-float(pose.eye_R_fwd[0]), float(pose.eye_R_fwd[1]))
+            r_pitch = math.asin(max(-0.98, min(0.98, float(pose.eye_R_fwd[2]))))
+            lr.Set(_look_quat_local(l_yaw, l_pitch))
+            rr.Set(_look_quat_local(r_yaw, r_pitch))
+
+        self._update_held_food_transform(ag)
+
+    def step_agent_animation(
+        self,
+        name: str,
+        *,
+        behavior: BehaviorState | str,
+        speed_3d: float = 0.0,
+        body_dyaw: float = 0.0,
+        head_yaw: float = 0.0,
+        head_pitch: float = 0.0,
+        head_cock: float = 0.0,
+        vergence_rad: float = 0.03,
+        perched: bool = False,
+        grooming_role: str = "",
+        calling_kind: str = "",
+        dt: float = 0.06,
+    ) -> Optional[ComposedPose]:
+        """Advance authored animation controller for `name` and apply final composed pose."""
+        ctrl = self._anim_ctrls.get(name)
+        if ctrl is None:
+            return None
+        b = behavior if isinstance(behavior, BehaviorState) else BehaviorState(behavior)
+        target_clip = select_marmoset_clip(
+            b, perched=perched, grooming_role=grooming_role, calling_kind=calling_kind,
+        )
+        # Allow vocalizations to layer cleanly over locomotion without breaking stride!
+        ov_clip: Optional[str] = None
+        if calling_kind and b in (
+            BehaviorState.QUADRUPED_WALK, BehaviorState.BOUND_GALLOP, BehaviorState.LOW_CRAWL_PETDOOR, BehaviorState.VERTICAL_CLIMB
+        ):
+            ov_clip = "call_trill" if calling_kind == "trill" else "call_phee"
+            target_clip = select_marmoset_clip(b, perched=perched, grooming_role=grooming_role, calling_kind="")
+
+        pose = ctrl.step(
+            target_clip=target_clip,
+            dt=dt,
+            speed_3d=speed_3d,
+            body_dyaw=body_dyaw,
+            head_yaw=head_yaw,
+            head_pitch=head_pitch,
+            head_cock=head_cock,
+            vergence_rad=vergence_rad,
+            overlay_clip=ov_clip,
+        )
+        self.apply_authored_pose(
+            name, pose, head_yaw=head_yaw, head_pitch=head_pitch, vergence_rad=vergence_rad,
+        )
+        return pose
+
     def apply_pose(
         self,
         name: str,
@@ -700,7 +1001,7 @@ class UsdSkelTroopDriver:
             frac = min(1.0, max(0.0, ag.arboreal_u / h_t))
             cx_t = tx + 0.12 * sc * frac
             cy_t = ty - 0.08 * sc * frac
-            r_h = (r0_t + (r1_t - r0_t) * frac) + 0.09
+            r_h = (r0_t + (r1_t - r0_t) * frac) + 0.075 * sc
             nx = cx_t + math.cos(ag.arboreal_az) * r_h
             ny = cy_t + math.sin(ag.arboreal_az) * r_h
             nz = tz + max(0.08, ag.arboreal_u)
@@ -796,10 +1097,10 @@ class UsdSkelTroopDriver:
                     if math.sqrt((ag.x - fxp) ** 2 + (ag.y - fyp) ** 2 + (ag.z - fzp) ** 2) < 0.65:
                         fruit["available"] = False
                         fruit["regrow_timer"] = 45.0
-                        UsdGeom.Imageable(fruit["prim"]).MakeInvisible()
                         ag.reward_pending += 1.0
                         ag.fruits_eaten += 1
-                        ag.eating_timer = 1.6
+                        ag.eating_timer = 1.50
+                        self._attach_held_food(ag, fruit, is_treat=False)
                         break
             if ag.arboreal_dir < 0.0 and ag.arboreal_u <= 0.05:
                 ag.arboreal_mode = "trunk"
@@ -933,7 +1234,10 @@ class UsdSkelTroopDriver:
         leap_arc = 0.0
         if ag.leap_timer > 0.0:
             u = 1.0 - (ag.leap_timer / max(1e-3, ag.leap_duration))
-            leap_arc = ag.leap_height * 4.0 * u * (1.0 - u)
+            # Align physical flight arc to authored leap_hop takeoff (F5, u=0.25) -> landing (F13, u=0.68)!
+            if 0.25 <= u <= 0.68:
+                fu = (u - 0.25) / (0.68 - 0.25)
+                leap_arc = ag.leap_height * 4.0 * fu * (1.0 - fu)
         nz = base_z + leap_arc
 
         ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - ag.z) / dt)
@@ -957,41 +1261,42 @@ class UsdSkelTroopDriver:
         ag.climbing = on_east_ramp or (near_tree_climb and abs(eff_fwd) > 0.12)
         ag.climb_pitch_rad = 0.92 if on_east_ramp else 0.16
 
-        # Caregiver-tossed fruit treats (high reward + happy trill!)
-        for tr in self._treats:
-            if tr["active"]:
-                fxp, fyp, fzp = tr["pos"]
-                if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.50:
-                    tr["active"] = False
-                    tr["landed"] = False
-                    tr["t_op"].Set(Gf.Vec3d(0.0, 0.0, -5.0))
-                    UsdGeom.Imageable(tr["prim"]).MakeInvisible()
-                    ag.reward_pending += 1.5
-                    ag.fruits_eaten += 1
-                    ag.eating_timer = 1.8
-                    ag.call_timer = 0.85
-                    ag.call_kind = "trill"
-                    ag.social_calls += 1
-                    self._record_call(ag, "trill")
-                    break
+        # Caregiver-tossed fruit treats (high reward + happy trill + held bite grip!)
+        if ag.eating_timer <= 0.0 and ag.held_food is None:
+            for tr in self._treats:
+                if tr["active"]:
+                    fxp, fyp, fzp = tr["pos"]
+                    if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.50:
+                        tr["active"] = False
+                        tr["landed"] = False
+                        ag.reward_pending += 1.5
+                        ag.fruits_eaten += 1
+                        ag.eating_timer = 1.50
+                        self._attach_held_food(ag, tr, is_treat=True)
+                        ag.call_timer = 23.0 / 30.0
+                        ag.call_kind = "trill"
+                        ag.social_calls += 1
+                        self._record_call(ag, "trill")
+                        break
 
-        # Innate FAP #2: Harvestable fruits & amber bark gum foraging
-        for fruit in self._fruits:
-            if fruit["available"]:
-                fxp, fyp, fzp = fruit["pos"]
-                if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.70:
-                    fruit["available"] = False
-                    fruit["regrow_timer"] = 45.0
-                    UsdGeom.Imageable(fruit["prim"]).MakeInvisible()
-                    ag.reward_pending += 1.0
-                    ag.fruits_eaten += 1
-                    ag.eating_timer = 1.6
-                    break
+        # Innate FAP #2: Harvestable fruits & amber bark gum foraging (zero duplicate pickup!)
+        if ag.eating_timer <= 0.0 and ag.held_food is None:
+            for fruit in self._fruits:
+                if fruit["available"]:
+                    fxp, fyp, fzp = fruit["pos"]
+                    if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.70:
+                        fruit["available"] = False
+                        fruit["regrow_timer"] = 45.0
+                        ag.reward_pending += 1.0
+                        ag.fruits_eaten += 1
+                        ag.eating_timer = 1.50
+                        self._attach_held_food(ag, fruit, is_treat=False)
+                        break
         if ag.eating_timer <= 0.0:
             for gi, (gx, gy, gz) in enumerate(self._gums):
                 if self._gum_cooldowns[gi] <= 0.0 and gz < 1.05 and math.hypot(ag.x - gx, ag.y - gy) < 0.42:
                     self._gum_cooldowns[gi] = 25.0
-                    ag.eating_timer = 1.4
+                    ag.eating_timer = 1.50
                     ag.reward_pending += 0.45
                     ag.fruits_eaten += 1
                     break
@@ -999,12 +1304,16 @@ class UsdSkelTroopDriver:
         # Innate FAP #3: Stream-bank drinking (dry apron [0.60..0.96] outside deep bed!)
         ds_stream = abs(ag.x - _stream_x(ag.y))
         if 0.60 <= ds_stream <= 0.96 and abs(ag.y) < 7.0 and ag.drinking_timer <= 0.0 and ag.eating_timer <= 0.0:
-            ag.drinking_timer = 1.5
+            ag.drinking_timer = 40.0 / 30.0
             ag.reward_pending += 0.25
             ag.drinks += 1
-            # Orient gently toward stream center
+            # Align mouth directly toward real water surface while forepaws stay planted on bank!
             sx_t = _stream_x(ag.y)
-            ag.head_yaw = 0.25 if sx_t < ag.x else -0.25
+            ag.yaw_rad = math.atan2(-(sx_t - ag.x), 0.0)
+            ag.head_yaw = 0.0
+        elif ag.drinking_timer > 0.0 and 0.55 <= ds_stream <= 1.05:
+            sx_t = _stream_x(ag.y)
+            ag.yaw_rad = math.atan2(-(sx_t - ag.x), 0.0)
 
         if behavior_name:
             ag.behavior = behavior_name
@@ -1122,14 +1431,26 @@ class UsdSkelTroopDriver:
                 if b.groom_timer > 0.0 or b.eating_timer > 0.0 or b.drinking_timer > 0.0:
                     continue
                 if math.hypot(a.x - b.x, a.y - b.y) < 0.48:
-                    a.groom_timer = 2.6
+                    # Pair exact distance & relative orientation for realistic groom_give / groom_receive contact
+                    a.groom_timer = 3.0
                     a.groom_role = "groomer"
                     a.groom_partner = b.name
                     a.reward_pending += 0.30
-                    b.groom_timer = 2.6
+                    b.groom_timer = 3.0
                     b.groom_role = "recipient"
                     b.groom_partner = a.name
                     b.reward_pending += 0.30
+                    dx_ab, dy_ab = b.x - a.x, b.y - a.y
+                    if math.hypot(dx_ab, dy_ab) > 1e-4:
+                        a.yaw_rad = math.atan2(-dx_ab, dy_ab)
+                        ca = self._anim_ctrls.get(a.name)
+                        cb = self._anim_ctrls.get(b.name)
+                        avg_sc = 0.5 * ((ca.target_scale if ca else 1.0) + (cb.target_scale if cb else 1.0))
+                        pair_d = 0.24 * avg_sc
+                        fx_a, fy_a = -math.sin(a.yaw_rad), math.cos(a.yaw_rad)
+                        b.x = a.x + pair_d * fx_a
+                        b.y = a.y + pair_d * fy_a
+                        b.yaw_rad = a.yaw_rad + 1.15  # recipient presents flank/shoulder
                     break
 
         # Innate FAP #4b: Vocal contact calling ("phee" isolation call / "trill" close call)
@@ -1157,15 +1478,15 @@ class UsdSkelTroopDriver:
                     min_d = d
                     nearest = b.name
             if min_d > 3.2:
-                a.call_timer = 1.1
+                a.call_timer = 35.0 / 30.0  # exact 36-frame call_phee duration
                 a.call_kind = "phee"
                 a.call_cooldown = 8.5
                 a.social_calls += 1
                 self._record_call(a, "phee")
                 if nearest:
-                    self._call_queue.append({"target": nearest, "kind": "phee", "time": self._sim_time + 0.75})
+                    self._call_queue.append({"target": nearest, "kind": "phee", "time": self._sim_time + 1.25})
             elif 0.65 < min_d < 1.85 and a.eating_timer > 0.0:
-                a.call_timer = 0.7
+                a.call_timer = 23.0 / 30.0  # exact 24-frame call_trill duration
                 a.call_kind = "trill"
                 a.call_cooldown = 7.5
                 a.social_calls += 1
@@ -1296,13 +1617,29 @@ class UsdSkelTroopDriver:
         if trigger_toss_fruit:
             self.drop_caregiver_treat()
 
-        # Push root transform + light procedural 36-bone walk/kneel/wave animation
+        # Push root transform + authored Caregiver clips (procedural fallback if missing!)
         if self._cg_root is not None:
             t_op, r_op = self._cg_root
             t_op.Set(Gf.Vec3d(cg.x, cg.y, cg.z))
             r_op.Set(math.degrees(cg.yaw_rad))
 
-        if self._cg_skel is not None:
+        if self._cg_skel is not None and self._cg_anim_ctrl is not None:
+            base_clip, ov_clip = select_caregiver_clip(
+                speed=cg.speed, crouching=cg.crouching, waving=(cg.wave_timer > 0.0),
+            )
+            cg_pose = self._cg_anim_ctrl.step(
+                target_clip=base_clip,
+                dt=dt,
+                speed_3d=cg.speed,
+                head_yaw=0.0,
+                head_pitch=-cg.pitch_rad * 0.5,
+                vergence_rad=0.02,
+                overlay_clip=ov_clip,
+            )
+            self._write_skel_pose(self._cg_skel, cg_pose)
+            # Keep knees grounded at exact authored cg_kneel_idle FK (~1.14 m) while
+            # cg.eye_height smoothly drops to marmoset-interaction level (0.82 m) for 1P viewing!
+        elif self._cg_skel is not None:
             sh = self._cg_skel
             k_frac = max(0.0, min(1.0, (1.64 - cg.eye_height) / (1.64 - 0.82)))
             walk_amp = min(1.0, cg.speed / 1.8) * 0.38
@@ -1349,8 +1686,25 @@ class UsdSkelTroopDriver:
         return (cam_x, cam_y, cam_z), (tgt_x, tgt_y, tgt_z)
 
     def marmoset_eye_pose(self, name: str) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-        """First-person Marmoset eye camera placed 0.065 m ahead of face (zero fur/head clipping!)."""
+        """First-person Marmoset eye camera computed from final composed FK eye pose (zero fur clipping!)."""
         ag = self.agents[name]
+        if name in self._anim_ctrls:
+            mx = 0.5 * (ag.fk_eye_L_pos[0] + ag.fk_eye_R_pos[0])
+            my = 0.5 * (ag.fk_eye_L_pos[1] + ag.fk_eye_R_pos[1])
+            mz = 0.5 * (ag.fk_eye_L_pos[2] + ag.fk_eye_R_pos[2])
+            c, s = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
+            ex = ag.x + mx * c - my * s
+            ey = ag.y + mx * s + my * c
+            ez = max(ag.z + 0.07, ag.z + mz)
+            lfx, lfy, lfz = ag.fk_eye_fwd
+            gfx = lfx * c - lfy * s
+            gfy = lfx * s + lfy * c
+            gfz = lfz
+            gn = max(1e-6, math.sqrt(gfx * gfx + gfy * gfy + gfz * gfz))
+            gfx, gfy, gfz = gfx / gn, gfy / gn, gfz / gn
+            fwd_off = 0.055 * self._anim_ctrls[name].target_scale
+            cam_x, cam_y, cam_z = ex + fwd_off * gfx, ey + fwd_off * gfy, max(ag.z + 0.07, ez + fwd_off * gfz)
+            return (cam_x, cam_y, cam_z), (cam_x + 2.0 * gfx, cam_y + 2.0 * gfy, cam_z + 2.0 * gfz)
         ey, ez = ag.eye_local_yz
         bfx, bfy = -math.sin(ag.yaw_rad), math.cos(ag.yaw_rad)
         gyaw = ag.yaw_rad + ag.head_yaw
