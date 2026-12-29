@@ -228,10 +228,19 @@ def build(arm, var, paint):
         warp=sculpt,
         holes={k: [12, 13, 14, 15, 16, 17, 18, 19] for k in range(6, 10)},
     )
-    # Two adjacent four-cell socket patches meet at the nasal bridge.
+
+    # Use the same falloff for the chin and its guard hairs. Static
+    # chin hair would cross the oral cavity when the mandible opens.
+    def chin_weight(p):
+        return blend(
+            "head",
+            "jaw",
+            clamp((351 - p.z) / 8) * clamp((p.y - 40) / 20) * (0.47 + 0.51 * clamp((p.z - 332) / 15)),
+        )
+
     for i, p in enumerate(h.v):
         if p.z < 351 and p.y > 40:
-            h.w[i] = blend("head", "jaw", clamp((351 - p.z) / 8) * clamp((p.y - 40) / 20))
+            h.w[i] = chin_weight(p)
     for s, side in [(-1, "L"), (1, "R")]:
         upper = "upperarm_" + side
         fore = "forearm_" + side
@@ -384,7 +393,13 @@ def build(arm, var, paint):
         direction = Vector((root.x * 0.018, -1, -0.92 if k < 12 else 0.18))
         flow = (direction - normal * direction.dot(normal)).normalized() * rng.uniform(8, 19)
         lock(
-            h, root, normal, flow, rng.uniform(2, 5), buff if k < 4 and j % 2 == 0 else charcoal, "head"
+            h,
+            root,
+            normal,
+            flow,
+            rng.uniform(2, 5),
+            buff if k < 4 and j % 2 == 0 else charcoal,
+            chin_weight(root),
         )
 
     # Tapered stray hairs along the jaw, brows and crown.
@@ -403,7 +418,7 @@ def build(arm, var, paint):
         )
         h.face(
             [
-                h.point(pt, "head", "lock")
+                h.point(pt, chin_weight(root), "lock")
                 for pt in (root - n, root - n + tangent * 0.45, root + flow + n * 1.7)
             ],
             smoke,
@@ -419,7 +434,7 @@ def build(arm, var, paint):
             Vector((root.x * 0.28, 1.5, -rng.uniform(4.1, 12.6))),
             rng.uniform(0.65, 1.55),
             buff if j % 4 == 0 else charcoal,
-            "head",
+            chin_weight(root),
         )
     # Sparse pale muzzle hairs, fanning out along the cheek plane.
     for j in range(96):
@@ -430,7 +445,7 @@ def build(arm, var, paint):
         p.x *= s
         p.z += rng.uniform(-1.9, 1.9)
         d = Vector((s * rng.uniform(3, 9), rng.uniform(-1, 2), rng.uniform(-4, 1)))
-        h.face([h.point(v, "head", "lock") for v in (p, p + Vector((0, 0, 0.27)), p + d)], skin)
+        h.face([h.point(v, chin_weight(p), "lock") for v in (p, p + Vector((0, 0, 0.27)), p + d)], skin)
 
     # Fit lip rolls and oral fissure to the sculpted cheek surface.
     def front(x, k):
@@ -440,28 +455,52 @@ def build(arm, var, paint):
                 return a.y + (b.y - a.y) * (abs(x) - a.x) / (b.x - a.x)
         raise ValueError(x)
 
-    # Shared vermilion edges avoid crossing tubes at the corners.
+    muzzle.node_tree.nodes.get("Principled BSDF").inputs["Specular IOR Level"].default_value = 0.16
+    # The inner lips part with the jaw but meet at the commissures.
+    # Keep the dark recessed lining separate from the glossy outer rim.
+    lining = mat("oral", (0.006, 0.001, 0.001), rough=0.94)
+    tongue = mat("tongue", (0.073, 0.014, 0.016), rough=0.69)
+    for material in (lining, tongue):
+        material.node_tree.nodes.get("Principled BSDF").inputs[
+            "Specular IOR Level"
+        ].default_value = 0.055
+    # Height, projection and jaw influence at the center of each band.
+    bands = [
+        (-3.55, -3.95, 0.98),
+        (-1.15, 0.65, 0.97),
+        (-0.52, 0.73, 0.96),
+        (-0.36, -0.18, 0.9),
+        (-0.21, -0.65, 0.765),
+        (0, -0.66, 0.47),
+        (0.32, -0.4, 0.085),
+        (0.45, 0.34, 0.035),
+        (1.12, 0.65, 0.025),
+        (2.45, -1.1, 0.015),
+    ]
     previous = None
-    for x in range(-15, 16):
-        f = 1 - (x / 15.1) ** 2
+    for j in range(-8, 9):
+        x = 15 * sin(j * TAU / 32)
+        f = 1 - (x / 15.08) ** 2
         strip = []
-        for dz, depth in [
-            (-1.6, -0.24),
-            (-0.8, 0.48),
-            (-0.29, 0.53),
-            (0.28, 0.52),
-            (0.96, 0.63),
-            (2, -0.35),
-        ]:
+        for dz, depth, weight in bands:
             z = 351 + 0.004 * x * x - 0.23 * exp(-((x / 3.8) ** 2)) + dz * f
             y = front(x, 3) + (front(x, 4) - front(x, 3)) * ((z - 349) / 6)
-            strip.append(h.point((x, y + depth * f + 0.23, z), blend("head", "jaw", 0.5 - dz * 0.21)))
+            jaw = 0.215 + (weight - 0.215) * f**0.58
+            strip.append(h.point((x, y + depth * f + 0.21, z), blend("head", "jaw", jaw)))
         if previous:
-            for i in range(5):
-                h.face(
-                    [previous[i], previous[i + 1], strip[i + 1], strip[i]], line if i == 2 else muzzle
-                )
+            for i in range(len(strip) - 1):
+                material = tongue if i == 3 and -3 < j <= 3 else lining if 2 <= i <= 6 else muzzle
+                h.face([previous[i], previous[i + 1], strip[i + 1], strip[i]], material)
         previous = strip
+    # Let the chin follow the lower lip. Recess the cheek surface so it
+    # cannot come through the lining when the mandible rotates.
+    for k in (3, 4):
+        for i in face[k][14:19]:
+            q = h.v[i]
+            center = clamp(1 - (q.x / 16.5) ** 2)
+            q.y -= (3.45 if k == 3 else 1.9) * center
+            if k == 3:
+                h.w[i] = blend("head", "jaw", 0.25 + 0.72 * center)
     base = front(0, 5)
     h.loft(
         [
