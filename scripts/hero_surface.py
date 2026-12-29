@@ -515,7 +515,8 @@ class Surface:
         for i, v in enumerate(bm.verts):
             v.index = i
         if express:
-            deltas = [express(p, t) for p, t in zip(self.v, self.tags)]
+            # A head can supply precomputed offsets when the pose also uses skin weights.
+            deltas = [express(p, t) for p, t in zip(self.v, self.tags)] if callable(express) else express
         if express or self.groom_normals:
             layer = bm.verts.layers.int.new("source_index")
             for i, v in enumerate(bm.verts):
@@ -693,7 +694,7 @@ def facial_offsets(p, tag, human):
             if smile > 2:
                 squint = 0.12
             else:
-                smile, squint, tilt = 0.88, 0.56, -0.13
+                smile, squint, tilt = 1.68, 0.49, -0.13
         dz = (
             smile * corner
             + max(0, smile) * (0.62 if smile > 2 and human else 0.33) * cheek

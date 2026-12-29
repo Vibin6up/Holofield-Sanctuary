@@ -2,7 +2,7 @@
 """Callithrix jacchus. Profile coordinates in mm at Momo scale."""
 
 from scripts.hero_fur import tuft_texture
-from scripts.hero_surface import Surface, blend, clamp, digits, eyes, facial_offsets, TAU
+from scripts.hero_surface import EXPRESSIONS, Surface, blend, clamp, digits, eyes, facial_offsets, TAU
 from rigs.skeleton_schema import MARMOSET_BONES
 from mathutils import Vector
 from math import sin, cos, sqrt, exp
@@ -25,6 +25,43 @@ def attach(m, hole, ring, mat):
     ordered = min(opts, key=lambda r: sum((m.v[a] - m.v[b]).length_squared for a, b in zip(hole, r)))
     m.join(hole, ordered, mat)
     return ordered
+
+
+def expression_offsets(p, tag, weights):
+    """Marmoset-specific cues, in mm. The eyeballs and jaw controls stay live."""
+    offsets = facial_offsets(p, tag, False)
+    x, y, z = p
+    side = -1 if x < 0 else 1
+    u, v = abs(x) - 18, z - 376
+    for i, name in enumerate(EXPRESSIONS):
+        dx, dy, dz = offsets[i]
+        if name == "scared":
+            # An intake of breath. Carry the tongue, lip rolls and chin hairs
+            # with the mandible, tapering the stretch towards the cheeks.
+            jaw = weights.get("jaw", 0)
+            # Keep the shared corners anchored while the lower lip parts.
+            jaw *= 1 - 0.65 * clamp((abs(x) - 4) / 7) * exp(-(((z - 351) / 6) ** 2))
+            dz -= 5.6 * jaw
+            dy -= 0.84 * jaw
+            if tag != "lock":
+                tension = exp(-(((abs(x) - 12) / 8) ** 2) - ((z - 351) / 6) ** 2) * clamp((y - 54) / 15)
+                dx += side * 0.60 * tension
+                dz -= 2.56 * tension
+        if tag == "lid":
+            # Keep the canthi nearly pinned. The raised upper lid exposes
+            # more iris without enlarging or rotating the eye itself.
+            arc = exp(-((u / 8.8) ** 4) - (v / 9.8) ** 4)
+            if name == "scared":
+                dz = (3.06 if v > 0 else -1.88) * clamp(abs(v) / 3.8) * arc
+                dy = -v * dz / 7.4
+            elif name in ("mad", "sad") and v > 0:
+                # Opposite slopes at the inside corner replace a drawn brow.
+                slope = 1.16 * (u / 7.4 - 0.36) if name == "mad" else -1.27 * (u / 7.4 + 0.16)
+                lift = slope * arc * clamp(v / 3)
+                dz += lift
+                dy -= v * lift / 7.4
+        offsets[i] = (dx, dy, dz)
+    return offsets
 
 
 def build(arm, var, paint):
@@ -1102,7 +1139,8 @@ def build(arm, var, paint):
     from scripts.hero_relief import bake
 
     torso = m.finish("Marmoset_" + var.name + "_Body", arm, var.scale)
-    head = h.finish("head_mesh", arm, var.scale, lambda p, t: facial_offsets(p, t, False))
+    deltas = [expression_offsets(p, t, w) for p, t, w in zip(h.v, h.tags, h.w)]
+    head = h.finish("head_mesh", arm, var.scale, deltas)
     bake(torso, var.scale, idx)
     bake(head, var.scale, idx)
     eyes(
