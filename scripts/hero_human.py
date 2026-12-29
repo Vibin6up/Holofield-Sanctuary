@@ -496,6 +496,7 @@ def build(arm, var, paint):
     portrait(h, m, paint)
 
     garment_start = len(m.v)
+    trouser_rows = []
 
     def trunk(z):
         if z < 1060:
@@ -709,6 +710,7 @@ def build(arm, var, paint):
 
         outlet = seat[0][:13] + seam[-2:0:-1] if s < 0 else seat[0][12:] + seam[:4]
         attach(m, outlet, leg[0], dark)
+        trouser_rows.extend(leg)
         boot_start = len(m.v)
         piece(
             [
@@ -837,6 +839,29 @@ def build(arm, var, paint):
                 x, y, z = m.v[i]
                 m.uv[corner + j] = ((x + 0.37 * y) / 430, z / 430)
         corner += len(face)
+
+    # Tailor the completed garments together so the belt, placket and
+    # fasteners follow the waist. Stop below the bust and above the hips.
+    def ease(t):
+        t = clamp(t)
+        return t * t * (3 - 2 * t)
+
+    for i in range(garment_start, len(m.v)):
+        v = m.v[i]
+        if 928 < v.z < 1270 and any(key.startswith(("pelvis", "spine")) for key in m.w[i]):
+            amount = ease((v.z - 928) / 175) * ease((1270 - v.z) / 110)
+            v.x *= 1 - 0.06 * amount
+            v.y *= 1 - 0.04 * amount
+
+    # Narrow each leg around its own centerline, fading out at seat and boot.
+    for row in trouser_rows:
+        center = sum((m.v[i] for i in row), Vector()) / len(row)
+        amount = ease((center.z - 215) / 125) * ease((820 - center.z) / 90)
+        for i in row:
+            v = m.v[i]
+            v.x += (center.x - v.x) * 0.025 * amount
+            v.y += (center.y - v.y) * 0.025 * amount
+
     m.finish(
         "Caregiver_Body",
         arm,
