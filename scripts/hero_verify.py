@@ -226,6 +226,20 @@ def check(path, human):
         assert ids.min() >= 0 and ids.max() < len(joints)
         if name.startswith("eye_"):
             assert np.all(ids[w > 0] == joints.index(name[:5]))
+            if not human:
+                # Check the actual globe and the projection on all visible
+                # corneal samples. The pupil must stay centered on +Y.
+                center = bind_xforms[joints.index(name[:5])].ExtractTranslation()
+                radius = 0.0095 * eye_span / 0.036
+                unit = (np.asarray(p.GetAttribute("points").Get()) - center) / radius
+                assert np.allclose(np.linalg.norm(unit, axis=1), 1, atol=1e-5)
+                corners = unit[np.asarray(p.GetAttribute("faceVertexIndices").Get())]
+                st = UsdGeom.PrimvarsAPI(p).GetPrimvar("st")
+                assert st.GetInterpolation() == UsdGeom.Tokens.faceVarying
+                uv = np.asarray(st.ComputeFlattened())
+                front = corners[:, 1] > 0.45
+                assert front.any() and corners[:, 1].max() > 0.99999
+                assert np.allclose(uv[front], (1 + corners[front][:, [0, 2]]) / 2, atol=1e-5)
         targets = NAMES if name == "head_mesh" else GRIPS if name == "Caregiver_Body" else []
         if targets:
             assert list(b.GetBlendShapesAttr().Get()) == targets

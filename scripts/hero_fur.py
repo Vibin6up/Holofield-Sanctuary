@@ -15,9 +15,13 @@ def underfur(x, y, kind, rng):
     field = np.zeros_like(x)
     count = size * size // 10
     u, v, length, bend, tilt, tip, pigment = rng.random((7, count), dtype="f")
-    if kind == "face":
+    angle = np.pi * 2 * (u - 0.5)
+    if kind == "tail":
+        dx = 0.035 * np.sin(angle * 4)
+        dy = 1
+        length = 0.022 + 0.039 * length
+    elif kind == "face":
         # Radiate outwards from the bridge, comb over the crown and down at the jaw.
-        angle = np.pi * 2 * (u - 0.5)
         brow = np.exp(-(((v - 0.59) / 0.13) ** 2))
         side = np.tanh(20 * angle)
         dx = side * np.exp(-((angle / 1.48) ** 2)) * (0.62 + 0.48 * brow)
@@ -25,7 +29,6 @@ def underfur(x, y, kind, rng):
         length = 0.012 + 0.035 * length
     else:
         # Split at the sternum, splay across the shoulders, then fall along the flank.
-        angle = np.pi * 2 * (u - 0.5)
         dx = (0.34 + 0.65 * np.exp(-(((v - 0.72) / 0.18) ** 2))) * np.sin(2 * angle)
         dy = -1
         length = 0.019 + 0.056 * length
@@ -85,7 +88,7 @@ def tuft_texture(paint, color, name="fans"):
     # Fill transparent texels with shaft color to protect filtered edges.
     base = np.asarray(color) if fan else np.sqrt(color) * (0.79 if name == "ruff" else 0.85)
     rgba[:, :, :3] = base * np.where(opacity > 0, rgb, 0.86)[:, :, None]
-    rgba[:, :, 3] = fade * opacity * (0.81 if fan else 0.79)
+    rgba[:, :, 3] = fade * opacity * (0.76 if fan else 0.67)
     im = bpy.data.images.new(mat.name, 512, 512, alpha=True)
     im.pixels.foreach_set(rgba.ravel())
     im.filepath_raw = str(paint.path / (mat.name + ".png"))

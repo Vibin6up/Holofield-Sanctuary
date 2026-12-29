@@ -63,40 +63,72 @@ class Paint:
         rng = np.random.default_rng(321)
         noise = rng.standard_normal(x.shape, dtype="f")
         if kind == "eye":
-            # Equatorial +Y meridian, circular iris in the frontal projection.
-            u = (x - 0.5) * TAU
-            v = (y - 0.5) * pi
-            r = np.hypot(np.sin(u) * np.cos(v), np.sin(v))
-            a = np.arctan2(np.sin(v), np.sin(u) * np.cos(v))
             if self.name == "caregiver":
-                r = r * 1.59
-            dark = np.array([0.003, 0.002, 0.002])
-            strands = (
-                0.78 + 0.19 * np.sin(78 * a + 9 * r) + 0.11 * np.sin(137 * a - 17 * r) + 0.08 * noise
-            )
-            iris = strands[:, :, None] * color
-            iris *= np.clip((0.75 - r) * 17, 0.07, 1)[:, :, None]
-            iris[r < (0.36 if self.name == "caregiver" else 0.343)] = dark
-            rgb = np.where(
-                ((r < 0.755) & (abs(u) < 1.57))[:, :, None],
-                iris,
-                [0.51, 0.465, 0.4] if self.name == "caregiver" else [0.147, 0.094, 0.065],
-            )
-            if self.name != "caregiver":
-                # Radial iris striae with a soft limbal ring and uneven collarette.
-                ring = np.exp(-(((r - 0.475 - 0.012 * np.sin(31 * a)) / 0.059) ** 2))
-                fibers = 0.9 + 0.12 * np.sin(147 * a + 3 * r + np.sin(39 * a))
-                # Let the iris fall into shadow under the upper lid.
-                shade = np.clip(0.83 - 0.32 * np.sin(v) + 0.12 * np.sin(3 * a + 1.3 * r), 0.43, 1.1)
-                rgb *= ((fibers + 0.28 * ring) * shade)[:, :, None]
-                rgb += (0.022 * np.exp(-(((r - 0.42) / 0.046) ** 2)))[:, :, None] * (1, 0.52, 0.19)
-            if self.name == "caregiver":
+                # Equatorial +Y meridian, circular iris in the frontal projection.
+                u = (x - 0.5) * TAU
+                v = (y - 0.5) * pi
+                r = np.hypot(np.sin(u) * np.cos(v), np.sin(v))
+                a = np.arctan2(np.sin(v), np.sin(u) * np.cos(v))
+                r *= 1.59
+                dark = np.array([0.003, 0.002, 0.002])
+                strands = (
+                    0.78 + 0.19 * np.sin(78 * a + 9 * r) + 0.11 * np.sin(137 * a - 17 * r) + 0.08 * noise
+                )
+                iris = strands[:, :, None] * color
+                iris *= np.clip((0.75 - r) * 17, 0.07, 1)[:, :, None]
+                iris[r < 0.36] = dark
+                rgb = np.where(
+                    ((r < 0.755) & (abs(u) < 1.57))[:, :, None],
+                    iris,
+                    [0.51, 0.465, 0.4],
+                )
                 rgb += (0.13 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
-            # Preserve a small wet corneal reflection without obscuring the pupil.
-            if self.name != "caregiver":
-                shader.inputs["Specular IOR Level"].default_value = 0.29
-            shader.inputs["Coat Weight"].default_value = 1 if self.name == "caregiver" else 0.19
-            shader.inputs["Coat Roughness"].default_value = 0.045
+                shader.inputs["Coat Weight"].default_value = 1
+                shader.inputs["Coat Roughness"].default_value = 0.045
+            else:
+                # Orthographic corneal UVs. Feather the pupil and limbus, retaining
+                # a narrow amber collarette and broken, branching stromal fibres.
+                xx, zz = 2 * x - 1, 2 * y - 1
+                r = np.hypot(xx, zz)
+                a = np.arctan2(zz, xx)
+                jitter = np.sin(19 * a + 2 * r) + 0.56 * np.sin(47 * a - 3 * r)
+                rim = r + 0.009 * jitter
+                fibers = (
+                    0.82
+                    + 0.13 * np.sin(108 * a + 11 * r + jitter)
+                    + 0.10 * np.sin(163 * a - 17 * r)
+                    + 0.055 * noise
+                )
+                stroma = fibers * (0.47 + 0.53 * np.exp(-(((rim - 0.51) / 0.14) ** 2)))
+                stroma += 0.32 * np.exp(-(((rim - 0.428 - 0.008 * np.cos(24 * a)) / 0.033) ** 2))
+                stroma *= np.clip((0.742 - rim) * 10, 0.12, 1)
+                # Gradual pigment falloff, no painted catchlight or fixed gaze.
+                stroma *= np.clip(1 - 1.16 * zz + 0.14 * np.sin(5 * a), 0.30, 1.46)
+                # Irregular pigment crypts, projected radially from the pupil.
+                knots = np.zeros_like(r)
+                for _ in range(60):
+                    azimuth, length, value = rng.uniform((0, 0.018, -0.4), (TAU, 0.075, 0.27))
+                    at = rng.uniform(0.405, 0.68)
+                    knots += value * np.exp(
+                        -(((r - at) / length) ** 2)
+                        - ((np.sin(a - azimuth) + 0.016 * jitter) / 0.053) ** 2
+                    )
+                stroma *= 0.79 + knots
+                pupil = np.clip((r - 0.319 + 0.003 * noise + 0.004 * jitter) * 48, 0, 1)
+                iris = stroma[:, :, None] * color * [0.86, 1.0, 1.21] * pupil[:, :, None] + [
+                    0.004,
+                    0.002,
+                    0.0015,
+                ]
+                edge = np.clip((r - 0.713) * 12, 0, 1)[:, :, None]
+                rgb = iris * (1 - edge) + edge * [0.095, 0.052, 0.037]
+                shader.inputs["IOR"].default_value = 1.28
+                # Keep the additional coat subtle. A full second reflection
+                # obscures the iris when glTF drops the coat IOR.
+                shader.inputs["Coat Weight"].default_value = 0.065
+                shader.inputs["Coat IOR"].default_value = 1.11
+                shader.inputs["Coat Roughness"].default_value = 0.155
+                shader.inputs["Specular IOR Level"].default_value = 0.25
         else:
             if kind == "skin":
                 field = noise * 0.044
@@ -150,11 +182,10 @@ class Paint:
                 field += 0.12 * noise
                 if kind == "agouti":
                     field *= 0.68
-            if kind in ("face", "coat", "agouti"):
                 from scripts.hero_fur import underfur
 
                 strand = underfur(x, y, kind, rng)
-                field = 0.48 * field + 0.36 * strand
+                field = (0.37 if kind == "coat" else 0.48) * field + 0.36 * strand
                 shader.inputs["IOR"].default_value = 1.33
             rgb = (1 + field[:, :, None]) * color
             if kind == "oral":
@@ -166,7 +197,9 @@ class Paint:
                 slope = (0.26 + 0.62 * np.sin(np.pi * y)) * (
                     1 - 0.19 * np.exp(-(((x - 0.5) / 0.052) ** 2))
                 )
-                rgb *= (0.18 + fade * slope)[:, :, None]
+                rgb *= (0.18 + fade * slope * (1 + 0.056 * noise + 0.024 * np.sin(x * 134 + y * 14)))[
+                    :, :, None
+                ]
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
                 rgb *= 1 + (0.16 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
@@ -180,40 +213,44 @@ class Paint:
                 silver = np.clip((field - 0.13) * 1.9, 0, 1)
                 if kind == "coat":
                     silver *= 1 - 0.58 * ruff
-                rgb = rgb * 0.82 + silver[:, :, None] * [0.174, 0.185, 0.196]
+                rgb = rgb * 0.82 + silver[:, :, None] * [0.178, 0.161, 0.142]
                 if kind == "agouti":
                     # Feather the dark upper sleeve into the chest and rump.
                     fade = np.clip((y + 0.125 * field) * 2.4, 0, 1)
-                    rgb = rgb * (0.28 + 0.68 * fade[:, :, None]) + np.array(color) * 0.15
+                    rgb = rgb * (0.68 + 0.29 * fade[:, :, None]) + np.array(color) * 0.15
                     rgb *= 1 - 0.35 * np.clip((y - 0.76) * 4, 0, 1)[:, :, None]
             if kind == "tail":
                 f = np.clip(
-                    2.0
+                    1.12
                     * np.sin(
                         10.5 * TAU * y
                         + 0.34 * np.sin(17 * y + self.star * 71)
                         + 0.24 * np.sin(13 * x)
-                        + field * 1.15
+                        + field * 1.18
+                        + 0.34 * strand
                     )
                     + 0.5,
                     0,
                     1,
                 )[:, :, None]
                 f *= np.clip((y - 0.03) * 9, 0, 1)[:, :, None]
-                rgb = rgb * (1 - f) + self.light * f * (1 + field[:, :, None])
+                rgb = rgb * (1 - f) + self.light * f * (1 + 0.69 * field[:, :, None])
+                rgb += (0.018 * strand + 0.012)[:, :, None]
             if kind == "face":
                 # Radial charcoal eye patches, pale forehead plume, warm bare muzzle.
                 dx = x - 0.5
                 u = np.abs(dx)
-                fuzz = field * 0.018 + 0.004 * np.sin(65 * x + 4 * np.sin(11 * y))
+                fuzz = field * 0.022 + 0.009 * strand + 0.005 * np.sin(65 * x + 4 * np.sin(11 * y))
                 sw = 0.008 * np.sin(23 * y + self.star * 50)
                 star = np.clip(
                     (
-                        self.star * (1 - ((y - 0.656) * 11.1) ** 2 + 0.13 * np.sin(71 * y + 13 * x))
+                        1.09
+                        * self.star
+                        * (1 - ((y - 0.672) * 10.55) ** 2 + 0.13 * np.sin(71 * y + 13 * x))
                         + fuzz
                         - np.abs(dx + sw)
                     )
-                    * 43,
+                    * 24,
                     0,
                     1,
                 )
@@ -236,12 +273,15 @@ class Paint:
                 rgb += (((0.115 if self.name == "luna" else 0.073) * brow + 0.114 * chin) * (1 + field))[
                     :, :, None
                 ] * [1, 0.75, 0.52]
-                rgb = rgb * (1 - star[:, :, None]) + (0.54 * (1 + field * 0.57) * star)[:, :, None]
+                rgb = rgb * (1 - star[:, :, None]) + (0.51 * (1 + field * 0.60) * star)[:, :, None]
             if kind in ("face", "agouti", "coat"):
                 # The saved albedo PNGs encode sRGB. Keep low-value underfur
                 # above black in open shade without clipping the white blaze.
                 rgb = np.maximum(rgb, 0) ** (0.81 if kind == "face" else 0.88)
                 rgb += (0.021 + 0.014 * strand)[:, :, None]
+                if kind != "face":
+                    # Warm terminal ticking among the cooler guard hairs.
+                    rgb += np.maximum(0, strand)[:, :, None] * [0.042, 0.025, 0.009]
             group = (kind, size, rough)
             if group not in self.maps:
                 dy, dx = np.gradient(
@@ -463,18 +503,53 @@ def relax_morph(base, offset, faces):
 
 
 def eyes(arm, bones, scale, paint, color, human=False):
-    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.08)
+    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.146)
     for b in bones:
         if not b.name.startswith("eye_"):
             continue
         surf = Surface()
         center = Vector(b.head) * 1000
         r = b.radius * 1000
-        rows = []
-        for i in range(13):
-            th = (i - 6) * pi / 13
-            rows.append((center + Vector((0, 0, r * sin(th))), r * cos(th), r * cos(th), b.name))
-        surf.loft(rows, 20, mat)
+        if human:
+            rows = []
+            for i in range(13):
+                th = (i - 6) * pi / 13
+                rows.append((center + Vector((0, 0, r * sin(th))), r * cos(th), r * cos(th), b.name))
+            surf.loft(rows, 20, mat)
+        else:
+            # Concentrate samples around +Y. Rear rings are hidden even at the
+            # gaze limits. Use an independent island there to avoid iris bleed.
+            apex = surf.point(center + Vector((0, r, 0)), b.name)
+            back = surf.point(center - Vector((0, r, 0)), b.name)
+            uv = {apex: (0.5, 0.5), back: (0.5, 0.5)}
+
+            def patch(ids, rear=False):
+                surf.face(
+                    ids,
+                    mat,
+                    [(0.94 + 0.08 * (uv[i][0] - 0.5), 0.94 + 0.08 * (uv[i][1] - 0.5)) for i in ids]
+                    if rear
+                    else [uv[i] for i in ids],
+                )
+
+            n = 20
+            previous = None
+            for theta in (0.18, 0.36, 0.54, 0.72, 0.90, 1.12, 1.42, 1.88, 2.51):
+                ring = []
+                for j in range(n):
+                    a = j * TAU / n
+                    x, z = sin(theta) * cos(a), sin(theta) * sin(a)
+                    i = surf.point(center + r * Vector((x, cos(theta), z)), b.name)
+                    uv[i] = (0.5 + 0.5 * x, 0.5 + 0.5 * z)
+                    ring.append(i)
+                for j in range(n):
+                    if previous is None:
+                        patch([apex, ring[j], ring[j - 1]])
+                    else:
+                        patch([previous[j - 1], previous[j], ring[j], ring[j - 1]], theta > 1.5)
+                previous = ring
+            for j in range(n):
+                patch([back, ring[j - 1], ring[j]], True)
         surf.finish(b.name + "_mesh", arm, scale, hidden=human)
 
 
@@ -562,14 +637,14 @@ def digits(m, s, side, skin, nail, foot=False):
         radius = 2.8 if i == 0 else 2.45 - 0.10 * abs(i - 2)
         if foot:
             x = 30 + 5.0 * i
-            p = (s * x, 26, 9.5)
+            p = (s * (x + 0.9), 25, 8.35)
             q = (s * x, 44, 7.2)
             r = (s * (x + 1), 60 - 2.3 * (i - 2) ** 2, 3.25)
             if i == 0:
                 p, q, r = (s * 33, 19, 10), (s * 24, 31, 8), (s * 21, 39, 4.3)
         else:
             x = 92 + 4.8 * i
-            p = (s * x, 68, 178 + 0.7 * (i - 2) ** 2)
+            p = (s * x, 67, 179 + 0.55 * (i - 2) ** 2)
             q = (s * (x + 2), 82 - 0.7 * (i - 2) ** 2, 169 + 1.2 * (i - 2) ** 2)
             r = (s * (x + 3), 78.5 - 1.1 * (i - 2) ** 2, 154 + 1.55 * (i - 2) ** 2)
             if i == 0:
@@ -577,9 +652,9 @@ def digits(m, s, side, skin, nail, foot=False):
         p, q, r = map(Vector, (p, q, r))
         m.loft(
             [
-                (p, radius * 1.4, radius * 1.45, palm),
-                (p.lerp(q, 0.42), radius * 1.13, radius * 1.17, blend(palm, bone_name, 0.57)),
-                (q, radius, radius, bone_name),
+                (p, radius * 1.33, radius * 1.39, palm),
+                (p.lerp(q, 0.42), radius * 1.16, radius * 1.24, blend(palm, bone_name, 0.57)),
+                (q.lerp(p, 0.06), radius * 1.02, radius * 1.07, bone_name),
                 (
                     q.lerp(r, 0.53) + Vector((0, 2.3 if not foot else 1.7, 1.75)),
                     radius * 0.89,

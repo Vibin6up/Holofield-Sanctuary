@@ -42,11 +42,17 @@ Realism pass from d164024f82186c03b315bd8883ddfac6dbb57eb4. Keep the original ri
 
 | Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Pip | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Kiki | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Luna | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Momo | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Pip | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Kiki | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Luna | 7,518 | 6,760 | 360 | 14,998 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
 | Caregiver | 9,022 | 14,822 | 516 | 24,876 | 512 × 9, 1024 × 5, 2048 × 2 |
+
+### Facial proportions and articulation
+
+The four marmosets retain their 40 original bind transforms. The scalp slopes back above the eye sockets and the muzzle projects forward. The iris uses a frontal projection at the +Y pole. The visible hemisphere has denser rings than the back. The export verifier checks sphere radii, ownership and the corneal UVs in USD, plus the front pole in glTF. For these marmosets the authored eye roughness is 0.146 with 0.065 coat weight. Full coat made the window reflection obscure the pupil on GLB reimport. Gaze and facial shapes stay live.
+
+The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.30–1.32 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
 
 ### Sunlight comparison
 
