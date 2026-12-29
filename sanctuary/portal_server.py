@@ -66,7 +66,7 @@ class PortalBridge:
             "day_length_sec": 900.0,
         }
         self._move_delta = [0.0, 0.0, 0.0]
-        self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False}
+        self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False}
 
     def update_media(
         self,
@@ -122,7 +122,7 @@ class PortalBridge:
         with self._lock:
             out = dict(self._avatar_input)
             out["crouch"] = bool(self._controls.get("avatar_crouch", False))
-            self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False}
+            self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False}
             return out
 
     def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -186,6 +186,8 @@ class PortalBridge:
                 self._controls["avatar_crouch"] = bool(payload["avatar_crouch"])
             if payload.get("avatar_wave"):
                 self._avatar_input["wave"] = True
+            if payload.get("avatar_toss_fruit"):
+                self._avatar_input["toss_fruit"] = True
             if "avatar_dyaw" in payload:
                 self._avatar_input["dyaw"] += max(-0.8, min(0.8, float(payload["avatar_dyaw"])))
 
@@ -362,7 +364,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.8</span></div>
+    <div class="brand">Holofield Sanctuary <span class="badge">v0.6.0</span></div>
     <div class="pills">
       <span id="b-engine" class="badge">Isaac Sim 6.3</span>
       <span id="b-fps" class="badge">0.0 FPS</span>
@@ -414,6 +416,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <button data-hold="turnR">↻</button>
               <button id="fs-kneel">Kneel (X)</button>
               <button id="fs-wave">Wave (F)</button>
+              <button id="fs-toss">🍎 Fruit (G)</button>
               <button id="fs-door">Door</button>
             </div>
             <div class="fs-group">
@@ -423,6 +426,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <button data-wx="clear">Clear</button>
               <button data-wx="rain">Rain</button>
               <button data-wx="snow">Snow</button>
+              <button id="fs-sound" type="button" title="Toggle WebAudio Soundscape (M)">🔇</button>
               <button id="btn-fs-hide">Hide HUD (H)</button>
               <button id="btn-fs-exit">✕ Exit</button>
             </div>
@@ -455,6 +459,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-hold="turnR">↻ Turn R</button>
         <button id="btn-kneel">Kneel (X)</button>
         <button id="btn-wave">Wave / Call (F)</button>
+        <button id="btn-toss" type="button" title="Toss a fruit treat toward the troop (G)">🍎 Toss Fruit (G)</button>
         <span id="b-avatar" class="badge">Standing</span>
       </div>
 
@@ -475,6 +480,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-wx="rain">Rain</button>
         <button data-wx="snow">Snow</button>
         <button id="btn-door">Human Door: Closed</button>
+        <button id="btn-sound" type="button" title="Toggle WebAudio Soundscape (M)">🔇 Sound: Off</button>
         <button id="btn-pause">Pause</button>
         <button id="btn-fs-bar" type="button">⛶ Fullscreen</button>
       </div>
@@ -506,6 +512,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const btnCycle = document.getElementById('btn-cycle');
   const btnKneel = document.getElementById('btn-kneel');
   const btnWave = document.getElementById('btn-wave');
+  const btnToss = document.getElementById('btn-toss');
+  const btnSound = document.getElementById('btn-sound');
   const vpHint = document.getElementById('vp-hint');
   const fsHud = document.getElementById('fs-hud');
   const btnFs = document.getElementById('btn-fs');
@@ -515,6 +523,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const btnFsRestore = document.getElementById('btn-fs-restore');
   const fsKneel = document.getElementById('fs-kneel');
   const fsWave = document.getElementById('fs-wave');
+  const fsToss = document.getElementById('fs-toss');
+  const fsSound = document.getElementById('fs-sound');
   const fsDoor = document.getElementById('fs-door');
   const btnMpov = document.getElementById('btn-mpov');
   const fsMpov = document.getElementById('fs-mpov');
@@ -528,6 +538,197 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   let stateCrouch = false;
   let stateCam = 'visitor';
   let stateMpov = '3p';
+
+  // Pure-WebAudio procedural Sanctuary soundscape (zero external audio files!)
+  const SanctuaryAudio = {
+    ctx: null,
+    enabled: false,
+    lastSeq: 0,
+    master: null,
+    gains: {},
+    timer: null,
+    init() {
+      if (this.ctx) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      this.ctx = ctx;
+      const master = ctx.createGain();
+      master.gain.value = 0.0;
+      master.connect(ctx.destination);
+      this.master = master;
+
+      const makeNoise = (sec, pink) => {
+        const len = Math.floor(ctx.sampleRate * sec);
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const ch = buf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < len; i++) {
+          const w = Math.random() * 2 - 1;
+          if (pink) {
+            b0 = 0.997 * b0 + w * 0.029;
+            b1 = 0.985 * b1 + w * 0.032;
+            b2 = 0.950 * b2 + w * 0.048;
+            ch[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + w * 0.05) * 1.6));
+          } else {
+            ch[i] = w;
+          }
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        return src;
+      };
+
+      const brookSrc = makeNoise(3.0, true);
+      const brookFilt = ctx.createBiquadFilter();
+      brookFilt.type = 'bandpass';
+      brookFilt.frequency.value = 680;
+      brookFilt.Q.value = 1.4;
+      const brookGain = ctx.createGain();
+      brookGain.gain.value = 0.08;
+      brookSrc.connect(brookFilt).connect(brookGain).connect(master);
+      brookSrc.start();
+
+      const rainSrc = makeNoise(2.5, false);
+      const rainFilt = ctx.createBiquadFilter();
+      rainFilt.type = 'highpass';
+      rainFilt.frequency.value = 950;
+      const rainGain = ctx.createGain();
+      rainGain.gain.value = 0.0;
+      rainSrc.connect(rainFilt).connect(rainGain).connect(master);
+      rainSrc.start();
+
+      const windSrc = makeNoise(3.5, true);
+      const windFilt = ctx.createBiquadFilter();
+      windFilt.type = 'lowpass';
+      windFilt.frequency.value = 340;
+      const windGain = ctx.createGain();
+      windGain.gain.value = 0.02;
+      windSrc.connect(windFilt).connect(windGain).connect(master);
+      windSrc.start();
+
+      const fireSrc = makeNoise(2.5, true);
+      const fireFilt = ctx.createBiquadFilter();
+      fireFilt.type = 'lowpass';
+      fireFilt.frequency.value = 220;
+      const fireGain = ctx.createGain();
+      fireGain.gain.value = 0.03;
+      fireSrc.connect(fireFilt).connect(fireGain).connect(master);
+      fireSrc.start();
+
+      this.gains = { brook: brookGain, rain: rainGain, wind: windGain, fire: fireGain };
+      this.timer = setInterval(() => this._ambientPop(), 550);
+    },
+    toggle() {
+      this.init();
+      if (!this.ctx) return;
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      this.enabled = !this.enabled;
+      this.master.gain.setTargetAtTime(this.enabled ? 0.55 : 0.0, this.ctx.currentTime, 0.12);
+      btnSound.textContent = this.enabled ? '🔊 Sound: On' : '🔇 Sound: Off';
+      btnSound.className = this.enabled ? 'active' : '';
+      fsSound.textContent = this.enabled ? '🔊' : '🔇';
+      fsSound.className = this.enabled ? 'active' : '';
+      showCamToast(this.enabled ? 'Soundscape On' : 'Soundscape Muted');
+    },
+    update(s) {
+      if (!this.ctx || !this.enabled) return;
+      const wx = s.weather || {};
+      const t = this.ctx.currentTime;
+      const cam = (s.controls && s.controls.camera_mode) || 'visitor';
+      const inside = cam === 'cabin' || ((cam === 'avatar' || cam === 'avatar_3p') && s.caregiver && s.caregiver.inside_cabin);
+      const streamBoost = cam === 'stream' ? 0.24 : (inside ? 0.03 : 0.09);
+      this.gains.brook.gain.setTargetAtTime(streamBoost, t, 0.25);
+      this.gains.fire.gain.setTargetAtTime(inside ? 0.16 : 0.015, t, 0.25);
+      const rainTarget = wx.weather === 'rain' ? (inside ? 0.07 : 0.18) : 0.0;
+      const windTarget = wx.weather === 'snow' ? (inside ? 0.03 : 0.11) : 0.025;
+      this.gains.rain.gain.setTargetAtTime(rainTarget, t, 0.25);
+      this.gains.wind.gain.setTargetAtTime(windTarget, t, 0.25);
+      this._lastInside = inside;
+      this._lastNight = (wx.sun_elev !== undefined ? wx.sun_elev < -0.05 : false);
+      const calls = s.recent_calls || [];
+      for (const ev of calls) {
+        const seq = ev.seq || 0;
+        if (seq > this.lastSeq) {
+          this.lastSeq = seq;
+          if (ev.kind === 'phee') this.playPhee();
+          else this.playTrill();
+        }
+      }
+    },
+    _ambientPop() {
+      if (!this.ctx || !this.enabled) return;
+      const now = this.ctx.currentTime;
+      if (this._lastInside && Math.random() < 0.45) {
+        const o = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        o.type = 'triangle';
+        o.frequency.setValueAtTime(900 + Math.random() * 1400, now);
+        o.frequency.exponentialRampToValueAtTime(220, now + 0.035);
+        g.gain.setValueAtTime(0.06, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+        o.connect(g).connect(this.master);
+        o.start(now); o.stop(now + 0.045);
+      } else if (this._lastNight && Math.random() < 0.35) {
+        const o = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        o.type = 'sine';
+        o.frequency.setValueAtTime(4200 + Math.random() * 350, now);
+        g.gain.setValueAtTime(0.018, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+        o.connect(g).connect(this.master);
+        o.start(now); o.stop(now + 0.10);
+      }
+    },
+    playPhee() {
+      if (!this.ctx || !this.enabled) return;
+      const now = this.ctx.currentTime;
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(2800, now);
+      o.frequency.exponentialRampToValueAtTime(3600, now + 0.22);
+      o.frequency.exponentialRampToValueAtTime(3250, now + 0.58);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.065, now + 0.06);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.62);
+      o.connect(g).connect(this.master);
+      o.start(now); o.stop(now + 0.64);
+    },
+    playTrill() {
+      if (!this.ctx || !this.enabled) return;
+      const now = this.ctx.currentTime;
+      const o = this.ctx.createOscillator();
+      const lfo = this.ctx.createOscillator();
+      const lfoG = this.ctx.createGain();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(2350 + Math.random() * 250, now);
+      lfo.frequency.value = 26;
+      lfoG.gain.value = 180;
+      lfo.connect(lfoG).connect(o.frequency);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.055, now + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+      o.connect(g).connect(this.master);
+      o.start(now); lfo.start(now);
+      o.stop(now + 0.28); lfo.stop(now + 0.28);
+    },
+    playToss() {
+      if (!this.ctx || !this.enabled) return;
+      const now = this.ctx.currentTime;
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(240, now);
+      o.frequency.exponentialRampToValueAtTime(520, now + 0.09);
+      g.gain.setValueAtTime(0.09, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+      o.connect(g).connect(this.master);
+      o.start(now); o.stop(now + 0.12);
+    },
+  };
 
   function showCamToast(text) {
     camToast.textContent = text;
@@ -654,6 +855,10 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     } else if (k === 'f' || k === ' ') {
       sendControl({ avatar_wave: true });
       e.preventDefault();
+    } else if (k === 'g') {
+      tossFruit();
+    } else if (k === 'm') {
+      SanctuaryAudio.toggle();
     } else if (k === 'v') {
       toggleViewMode();
     } else if (k === 'h' && isInFullscreen()) {
@@ -697,6 +902,11 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     sendControl({ avatar_crouch: stateCrouch });
   }
   function triggerWave() { sendControl({ avatar_wave: true }); }
+  function tossFruit() {
+    sendControl({ avatar_toss_fruit: true });
+    SanctuaryAudio.playToss();
+    showCamToast('Tossed a fruit!');
+  }
   function toggleDoor() {
     stateDoorOpen = !stateDoorOpen;
     sendControl({ human_door_open: stateDoorOpen });
@@ -736,6 +946,10 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   fsKneel.addEventListener('click', toggleKneel);
   btnWave.addEventListener('click', triggerWave);
   fsWave.addEventListener('click', triggerWave);
+  btnToss.addEventListener('click', tossFruit);
+  fsToss.addEventListener('click', tossFruit);
+  btnSound.addEventListener('click', () => SanctuaryAudio.toggle());
+  fsSound.addEventListener('click', () => SanctuaryAudio.toggle());
   fsDoor.addEventListener('click', toggleDoor);
   btnMpov.addEventListener('click', toggleViewMode);
   fsMpov.addEventListener('click', toggleViewMode);
@@ -873,6 +1087,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         document.getElementById('fs-avatar').textContent = posTxt;
       }
 
+      SanctuaryAudio.update(s);
       const al = document.getElementById('agent-list');
       al.innerHTML = (s.agents || []).map(a => `
         <div class="agent-card">

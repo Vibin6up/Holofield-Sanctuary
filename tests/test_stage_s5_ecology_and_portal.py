@@ -95,6 +95,9 @@ def test_s5_03_portal_http_server_api() -> None:
             assert "cycleCharacter" in html
             assert "toggleViewMode" in html
             assert "cam-toast" in html
+            assert "btn-toss" in html
+            assert "btn-sound" in html
+            assert "SanctuaryAudio" in html
 
         for media_path in ("/frame.jpg", "/eyes.jpg"):
             with urllib.request.urlopen(f"{base}{media_path}", timeout=5) as r:
@@ -144,5 +147,15 @@ def test_s5_03_portal_http_server_api() -> None:
             body2 = json.loads(r.read().decode("utf-8"))
             assert body2["controls"]["camera_mode"] == "momo"
             assert body2["controls"]["marmoset_pov"] == "1p"
+
+        req3 = urllib.request.Request(
+            f"{base}/api/control",
+            data=json.dumps({"avatar_toss_fruit": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req3, timeout=5) as r:
+            assert r.status == 200
+        assert bridge.consume_avatar_input()["toss_fruit"] is True
     finally:
         srv.close()

@@ -38,6 +38,17 @@ TREE_TRUNKS: Tuple[Tuple[float, float, float], ...] = (
     (-0.40, -4.10, 0.38),
     (5.20, -2.70, 0.36),
 )
+# Exact leaning trunk & primary branch specs matching scene_builder.py
+TREE_SPECS: Tuple[Tuple[float, float, float], ...] = (
+    (1.30, 3.30, 1.00),
+    (-0.40, -4.10, 0.92),
+    (5.20, -2.70, 0.88),
+)
+BRANCH_OFFSETS: Tuple[Tuple[Tuple[float, float, float], Tuple[float, float, float], float, float], ...] = (
+    ((0.05, 0.0, 1.85), (1.35, 0.65, 2.75), 0.12, 0.07),
+    ((0.08, -0.04, 2.15), (-1.15, 0.92, 3.05), 0.11, 0.065),
+    ((0.10, -0.06, 2.45), (0.35, -1.28, 3.35), 0.10, 0.06),
+)
 BUSH_CENTERS: Tuple[Tuple[float, float], ...] = (
     (1.75, 1.65), (-0.85, -3.15), (5.35, 2.25),
     (2.65, 2.65), (-2.55, 3.45), (4.95, -0.85),
@@ -112,6 +123,14 @@ class AgentKinematics:
     social_calls: int = 0
     max_joint_deg: float = 0.0
     last_call_event: dict = field(default_factory=dict)
+    arboreal_mode: str = ""  # "", "trunk", "branch"
+    arboreal_tree_idx: int = -1
+    arboreal_branch_idx: int = -1
+    arboreal_u: float = 0.0
+    arboreal_az: float = 0.0
+    arboreal_dir: float = 1.0
+    arboreal_dwell_s: float = 0.0
+    arboreal_cooldown_s: float = 0.0
 
 
 @dataclass
@@ -184,6 +203,7 @@ class UsdSkelTroopDriver:
         self._eye_cams: Dict[str, tuple[UsdGeom.XformOp, UsdGeom.XformOp, UsdGeom.XformOp, UsdGeom.XformOp]] = {}
         self._fruits: list[dict] = []
         self._gums: list[tuple[float, float, float]] = []
+        self._gum_cooldowns: list[float] = []
         self._door_angle_deg: float = 0.0
         self._pet_door_rot_op: Optional[UsdGeom.XformOp] = None
         flap_prim = stage.GetPrimAtPath("/World/Cabin/PetDoorFlap")
@@ -200,6 +220,9 @@ class UsdSkelTroopDriver:
         self._solid_aabbs: list[_AABB] = []
         self._obstacles: list[_CylObstacle] = []
         self._call_queue: list[dict] = []
+        self._call_seq: int = 0
+        self._treats: list[dict] = []
+        self._treat_cursor: int = 0
         self._sim_time: float = 0.0
         self.recent_call_events: list[dict] = []
 
@@ -276,11 +299,33 @@ class UsdSkelTroopDriver:
                         }
                     )
 
+        # Cache reusable Caregiver Treat toss pool (/World/Treats/Treat_0..5)
+        treats_root = stage.GetPrimAtPath("/World/Treats")
+        if treats_root.IsValid():
+            for tp in treats_root.GetChildren():
+                txf = UsdGeom.Xformable(tp)
+                tops = txf.GetOrderedXformOps()
+                t_op = tops[0] if tops else txf.AddTranslateOp()
+                tk = tp.GetAttribute("holofield:treatKind").Get() or "apple"
+                self._treats.append(
+                    {
+                        "prim": tp,
+                        "t_op": t_op,
+                        "kind": str(tk),
+                        "active": False,
+                        "pos": [0.0, 0.0, -5.0],
+                        "vel": [0.0, 0.0, 0.0],
+                        "landed": False,
+                        "age_s": 0.0,
+                    }
+                )
+
         for prim in stage.Traverse():
             if str(prim.GetPath()).startswith("/World/Trees/") and prim.GetAttribute("holofield:gumPatch").Get() is True:
                 gp = prim.GetAttribute("holofield:gumPos").Get()
                 if gp is not None:
                     self._gums.append((float(gp[0]), float(gp[1]), float(gp[2])))
+                    self._gum_cooldowns.append(0.0)
 
         # Pose all 4 marmosets into authentic crouched quadrupedal/perch pose at frame 0!
         from sanctuary.primate_motor import PrimateMotorController
@@ -633,11 +678,147 @@ class UsdSkelTroopDriver:
         if ag.call_timer <= 0.0:
             ag.call_kind = ""
         ag.call_cooldown = max(0.0, ag.call_cooldown - dt)
+        ag.arboreal_cooldown_s = max(0.0, ag.arboreal_cooldown_s - dt)
         if ag.leap_timer > 0.0:
             ag.leap_timer = max(0.0, ag.leap_timer - dt)
 
-        # Track indoor & bush dwell timers for symmetric shelter/foraging balance
+        old_x, old_y, old_z = ag.x, ag.y, ag.z
         in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
+        wants_shelter = (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
+
+        # ── Real 3D Arboreal Tree-Trunk & Branch Climbing ──
+        if ag.arboreal_mode == "trunk" and 0 <= ag.arboreal_tree_idx < len(TREE_SPECS):
+            ti = ag.arboreal_tree_idx
+            tx, ty, sc = TREE_SPECS[ti]
+            tz = _terrain_height(tx, ty) - 0.03
+            r0_t, r1_t, h_t = 0.27 * sc, 0.15 * sc, 3.2 * sc
+            ag.arboreal_dwell_s += dt
+            if wants_shelter or ag.arboreal_dwell_s > 9.0:
+                ag.arboreal_dir = -1.0
+            if ag.eating_timer <= 0.0:
+                ag.arboreal_u += ag.arboreal_dir * max(0.32, abs(float(fwd))) * dt
+            frac = min(1.0, max(0.0, ag.arboreal_u / h_t))
+            cx_t = tx + 0.12 * sc * frac
+            cy_t = ty - 0.08 * sc * frac
+            r_h = (r0_t + (r1_t - r0_t) * frac) + 0.09
+            nx = cx_t + math.cos(ag.arboreal_az) * r_h
+            ny = cy_t + math.sin(ag.arboreal_az) * r_h
+            nz = tz + max(0.08, ag.arboreal_u)
+            ag.yaw_rad = math.atan2(-(cx_t - nx), cy_t - ny)
+            ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - old_z) / dt)
+            ag.distance_m += math.sqrt((nx - old_x) ** 2 + (ny - old_y) ** 2 + (nz - old_z) ** 2)
+            ag.x, ag.y, ag.z = nx, ny, nz
+            ag.bumped = False
+            ag.in_bush = False
+            ag.at_pet_door = False
+            ag.climbing = True
+            ag.climb_pitch_rad = 0.16
+            ag.perched = False
+            ag.sleeping = False
+            ag.head_yaw = float(head_yaw)
+            ag.head_pitch = float(head_pitch)
+            ag.vergence_rad = float(vergence_rad)
+            ag.reward_pending = 0.0
+            if ag.eating_timer <= 0.0:
+                for gi, (gx, gy, gz) in enumerate(self._gums):
+                    if self._gum_cooldowns[gi] <= 0.0 and math.sqrt((ag.x - gx) ** 2 + (ag.y - gy) ** 2 + (ag.z - gz) ** 2) < 0.42:
+                        self._gum_cooldowns[gi] = 25.0
+                        ag.eating_timer = 1.4
+                        ag.reward_pending += 0.45
+                        ag.fruits_eaten += 1
+                        break
+            if ag.arboreal_dir > 0.0 and ag.arboreal_u >= 1.82 * sc:
+                bi = (ti + sum(ord(ch) for ch in name)) % len(BRANCH_OFFSETS)
+                ag.arboreal_mode = "branch"
+                ag.arboreal_branch_idx = bi
+                ag.arboreal_u = 0.06
+                ag.arboreal_dir = 1.0
+                ag.arboreal_dwell_s = 0.0
+            elif ag.arboreal_dir < 0.0 and ag.arboreal_u <= 0.14:
+                ag.arboreal_mode = ""
+                ag.arboreal_tree_idx = -1
+                ag.arboreal_branch_idx = -1
+                ag.climbing = False
+                ag.arboreal_cooldown_s = 12.0
+                ag.leap_timer = 0.25
+                dism_r = 0.40 * sc + AGENT_RADIUS + 0.20
+                ag.x = tx + math.cos(ag.arboreal_az) * dism_r
+                ag.y = ty + math.sin(ag.arboreal_az) * dism_r
+                ag.z = self._ground_z(ag.x, ag.y)
+            if behavior_name:
+                ag.behavior = behavior_name
+            if name in self._roots:
+                t_op, r_op = self._roots[name]
+                t_op.Set(Gf.Vec3d(ag.x, ag.y, ag.z))
+                r_op.Set(math.degrees(ag.yaw_rad))
+            if joint_deltas is not None:
+                self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
+            return ag
+
+        if ag.arboreal_mode == "branch" and 0 <= ag.arboreal_tree_idx < len(TREE_SPECS) and 0 <= ag.arboreal_branch_idx < len(BRANCH_OFFSETS):
+            ti, bi = ag.arboreal_tree_idx, ag.arboreal_branch_idx
+            tx, ty, sc = TREE_SPECS[ti]
+            tz = _terrain_height(tx, ty) - 0.03
+            s_off, e_off, r0_b, r1_b = BRANCH_OFFSETS[bi]
+            p0 = (tx + s_off[0] * sc, ty + s_off[1] * sc, tz + s_off[2] * sc)
+            p1 = (tx + e_off[0] * sc, ty + e_off[1] * sc, tz + e_off[2] * sc)
+            b_len = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+            ag.arboreal_dwell_s += dt
+            if wants_shelter or ag.arboreal_dwell_s > 7.5:
+                ag.arboreal_dir = -1.0
+            perch_pause = (ag.arboreal_dir > 0.0 and ag.arboreal_u >= 0.76) or (ag.eating_timer > 0.0)
+            if not perch_pause:
+                ag.arboreal_u = max(0.0, min(0.80, ag.arboreal_u + ag.arboreal_dir * (0.28 / max(b_len, 0.5)) * dt))
+            u = ag.arboreal_u
+            r_limb = (r0_b * (1.0 - u) + r1_b * u) * sc
+            nx = p0[0] + (p1[0] - p0[0]) * u
+            ny = p0[1] + (p1[1] - p0[1]) * u
+            nz = p0[2] + (p1[2] - p0[2]) * u + r_limb + 0.01
+            dir_s = 1.0 if ag.arboreal_dir >= 0.0 else -1.0
+            ag.yaw_rad = math.atan2(-dir_s * (p1[0] - p0[0]), dir_s * (p1[1] - p0[1]))
+            ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - old_z) / dt)
+            spd_3d = math.sqrt(ag.vel_xyz[0] ** 2 + ag.vel_xyz[1] ** 2 + ag.vel_xyz[2] ** 2)
+            ag.distance_m += spd_3d * dt
+            ag.x, ag.y, ag.z = nx, ny, nz
+            ag.bumped = False
+            ag.in_bush = False
+            ag.at_pet_door = False
+            ag.climbing = False
+            ag.perched = spd_3d < 0.05
+            ag.sleeping = False
+            ag.head_yaw = float(head_yaw)
+            ag.head_pitch = float(head_pitch)
+            ag.vergence_rad = float(vergence_rad)
+            ag.reward_pending = 0.0
+            for fruit in self._fruits:
+                if fruit["available"]:
+                    fxp, fyp, fzp = fruit["pos"]
+                    if math.sqrt((ag.x - fxp) ** 2 + (ag.y - fyp) ** 2 + (ag.z - fzp) ** 2) < 0.65:
+                        fruit["available"] = False
+                        fruit["regrow_timer"] = 45.0
+                        UsdGeom.Imageable(fruit["prim"]).MakeInvisible()
+                        ag.reward_pending += 1.0
+                        ag.fruits_eaten += 1
+                        ag.eating_timer = 1.6
+                        break
+            if ag.arboreal_dir < 0.0 and ag.arboreal_u <= 0.05:
+                ag.arboreal_mode = "trunk"
+                ag.arboreal_u = max(0.25, p0[2] - tz)
+                ag.arboreal_dir = -1.0
+                ag.arboreal_dwell_s = 10.0
+                ag.climbing = True
+                ag.perched = False
+            if behavior_name:
+                ag.behavior = behavior_name
+            if name in self._roots:
+                t_op, r_op = self._roots[name]
+                t_op.Set(Gf.Vec3d(ag.x, ag.y, ag.z))
+                r_op.Set(math.degrees(ag.yaw_rad))
+            if joint_deltas is not None:
+                self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
+            return ag
+
+        # Track indoor & bush dwell timers for symmetric shelter/foraging balance
         if in_cabin:
             ag.indoor_dwell_s += dt
         elif ag.x > -0.95:
@@ -689,6 +870,45 @@ class UsdSkelTroopDriver:
             err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
             ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
             eff_fwd = max(eff_fwd, 0.28)
+        elif not wants_shelter and not ag.sleeping and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
+            # Gentle attraction to nearby Caregiver-tossed fruit treats
+            nearest_treat = None
+            nearest_td = 2.6
+            for tr in self._treats:
+                if tr["active"] and tr["landed"]:
+                    d_t = math.hypot(tr["pos"][0] - ag.x, tr["pos"][1] - ag.y)
+                    if d_t < nearest_td:
+                        nearest_td = d_t
+                        nearest_treat = tr
+            if nearest_treat is not None:
+                tx_t, ty_t = nearest_treat["pos"][0], nearest_treat["pos"][1]
+                tgt_yaw = math.atan2(-(tx_t - ag.x), ty_t - ag.y)
+                err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+                ag.yaw_rad += max(-0.16, min(0.16, err * 0.40))
+                eff_fwd = max(eff_fwd, 0.30)
+
+        # Ground -> Trunk climb latch when awake & moving toward a Sanctuary tree trunk!
+        if (
+            ag.arboreal_mode == ""
+            and ag.arboreal_cooldown_s <= 0.0
+            and not ag.sleeping
+            and not wants_shelter
+            and ag.eating_timer <= 0.0
+            and ag.groom_timer <= 0.0
+            and sun_elev > 0.05
+            and abs(eff_fwd) > 0.08
+        ):
+            for ti, (tx, ty, tr) in enumerate(TREE_TRUNKS):
+                if math.hypot(ag.x - tx, ag.y - ty) <= tr + AGENT_RADIUS + 0.10:
+                    ag.arboreal_mode = "trunk"
+                    ag.arboreal_tree_idx = ti
+                    ag.arboreal_az = math.atan2(ag.y - ty, ag.x - tx)
+                    ag.arboreal_u = 0.22
+                    ag.arboreal_dir = 1.0
+                    ag.arboreal_dwell_s = 0.0
+                    ag.climbing = True
+                    ag.climb_pitch_rad = 0.16
+                    break
 
         # Freeze planar locomotion while curled asleep or doing stationary FAPs (zero sleep-sliding!)
         if ag.sleeping or ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0:
@@ -737,6 +957,24 @@ class UsdSkelTroopDriver:
         ag.climbing = on_east_ramp or (near_tree_climb and abs(eff_fwd) > 0.12)
         ag.climb_pitch_rad = 0.92 if on_east_ramp else 0.16
 
+        # Caregiver-tossed fruit treats (high reward + happy trill!)
+        for tr in self._treats:
+            if tr["active"]:
+                fxp, fyp, fzp = tr["pos"]
+                if math.hypot(ag.x - fxp, ag.y - fyp) < 0.48 and abs(ag.z - fzp) < 0.50:
+                    tr["active"] = False
+                    tr["landed"] = False
+                    tr["t_op"].Set(Gf.Vec3d(0.0, 0.0, -5.0))
+                    UsdGeom.Imageable(tr["prim"]).MakeInvisible()
+                    ag.reward_pending += 1.5
+                    ag.fruits_eaten += 1
+                    ag.eating_timer = 1.8
+                    ag.call_timer = 0.85
+                    ag.call_kind = "trill"
+                    ag.social_calls += 1
+                    self._record_call(ag, "trill")
+                    break
+
         # Innate FAP #2: Harvestable fruits & amber bark gum foraging
         for fruit in self._fruits:
             if fruit["available"]:
@@ -750,8 +988,9 @@ class UsdSkelTroopDriver:
                     ag.eating_timer = 1.6
                     break
         if ag.eating_timer <= 0.0:
-            for gx, gy, gz in self._gums:
-                if gz < 1.05 and math.hypot(ag.x - gx, ag.y - gy) < 0.42 and ag.call_cooldown <= 1.0:
+            for gi, (gx, gy, gz) in enumerate(self._gums):
+                if self._gum_cooldowns[gi] <= 0.0 and gz < 1.05 and math.hypot(ag.x - gx, ag.y - gy) < 0.42:
+                    self._gum_cooldowns[gi] = 25.0
                     ag.eating_timer = 1.4
                     ag.reward_pending += 0.45
                     ag.fruits_eaten += 1
@@ -779,10 +1018,76 @@ class UsdSkelTroopDriver:
             self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
         return ag
 
+    def _record_call(self, ag: AgentKinematics, kind: str) -> dict:
+        self._call_seq += 1
+        rec = {"seq": self._call_seq, "caller": ag.name, "kind": kind, "t": round(self._sim_time, 1)}
+        ag.last_call_event = rec
+        self.recent_call_events = (self.recent_call_events + [rec])[-8:]
+        return rec
+
+    def drop_caregiver_treat(self) -> Optional[dict]:
+        """Toss a pre-authored fruit treat from Caregiver's hand with parabolic arc."""
+        if not self._treats:
+            return None
+        tr = self._treats[self._treat_cursor % len(self._treats)]
+        self._treat_cursor += 1
+        cg = self.caregiver
+        fx, fy = -math.sin(cg.yaw_rad), math.cos(cg.yaw_rad)
+        start_x = cg.x + 0.36 * fx
+        start_y = cg.y + 0.36 * fy
+        start_z = cg.z + max(0.45, cg.eye_height - 0.36)
+        tr["active"] = True
+        tr["landed"] = False
+        tr["age_s"] = 0.0
+        tr["pos"] = [start_x, start_y, start_z]
+        tr["vel"] = [1.45 * fx, 1.45 * fy, 1.05]
+        tr["t_op"].Set(Gf.Vec3d(start_x, start_y, start_z))
+        UsdGeom.Imageable(tr["prim"]).MakeVisible()
+        cg.wave_timer = max(cg.wave_timer, 0.9)
+        for ag in self.agents.values():
+            if math.hypot(cg.x - ag.x, cg.y - ag.y) < 5.5:
+                ag.head_yaw = max(-0.75, min(0.75, math.atan2(-(cg.x - ag.x), cg.y - ag.y) - ag.yaw_rad))
+                if ag.call_timer <= 0.0 and not ag.sleeping:
+                    ag.call_timer = 0.8
+                    ag.call_kind = "trill"
+                    ag.social_calls += 1
+                    self._record_call(ag, "trill")
+        return tr
+
     def step_world_props(self, dt: float = 0.06) -> None:
         self._sim_time += dt
 
-        # Regrow eaten fruits after 45 s
+        # Simulate Caregiver-tossed fruit treats under gravity
+        for tr in self._treats:
+            if not tr["active"]:
+                continue
+            tr["age_s"] += dt
+            if tr["age_s"] > 90.0:
+                tr["active"] = False
+                tr["landed"] = False
+                tr["t_op"].Set(Gf.Vec3d(0.0, 0.0, -5.0))
+                UsdGeom.Imageable(tr["prim"]).MakeInvisible()
+                continue
+            if not tr["landed"]:
+                px, py, pz = tr["pos"]
+                vx, vy, vz = tr["vel"]
+                vz -= 9.81 * dt
+                nx = max(-6.7, min(6.7, px + vx * dt))
+                ny = max(-6.7, min(6.7, py + vy * dt))
+                nz = pz + vz * dt
+                gz = self._ground_z(nx, ny) + 0.045
+                if nz <= gz:
+                    nz = gz
+                    vx = vy = vz = 0.0
+                    tr["landed"] = True
+                tr["pos"] = [nx, ny, nz]
+                tr["vel"] = [vx, vy, vz]
+                tr["t_op"].Set(Gf.Vec3d(nx, ny, nz))
+
+        # Regrow eaten fruits after 45 s & bark gum patches after 25 s
+        for gi in range(len(self._gum_cooldowns)):
+            if self._gum_cooldowns[gi] > 0.0:
+                self._gum_cooldowns[gi] = max(0.0, self._gum_cooldowns[gi] - dt)
         for fruit in self._fruits:
             if not fruit["available"]:
                 fruit["regrow_timer"] -= dt
@@ -837,9 +1142,7 @@ class UsdSkelTroopDriver:
                 rx.call_kind = ev["kind"]
                 rx.social_calls += 1
                 rx.call_cooldown = 7.0
-                rec = {"caller": rx.name, "kind": ev["kind"], "t": round(self._sim_time, 1)}
-                rx.last_call_event = rec
-                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+                self._record_call(rx, ev["kind"])
 
         for a in self.agents.values():
             if a.call_timer > 0.0 or a.call_cooldown > 0.0 or a.sleeping:
@@ -858,9 +1161,7 @@ class UsdSkelTroopDriver:
                 a.call_kind = "phee"
                 a.call_cooldown = 8.5
                 a.social_calls += 1
-                rec = {"caller": a.name, "kind": "phee", "t": round(self._sim_time, 1)}
-                a.last_call_event = rec
-                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+                self._record_call(a, "phee")
                 if nearest:
                     self._call_queue.append({"target": nearest, "kind": "phee", "time": self._sim_time + 0.75})
             elif 0.65 < min_d < 1.85 and a.eating_timer > 0.0:
@@ -868,9 +1169,7 @@ class UsdSkelTroopDriver:
                 a.call_kind = "trill"
                 a.call_cooldown = 7.5
                 a.social_calls += 1
-                rec = {"caller": a.name, "kind": "trill", "t": round(self._sim_time, 1)}
-                a.last_call_event = rec
-                self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+                self._record_call(a, "trill")
 
     def step_caregiver(
         self,
@@ -881,6 +1180,7 @@ class UsdSkelTroopDriver:
         dpitch: float = 0.0,
         crouch: bool = False,
         trigger_wave: bool = False,
+        trigger_toss_fruit: bool = False,
         dt: float = 0.06,
     ) -> CaregiverKinematics:
         """Move, look, kneel & wave with the embodied Caregiver avatar (+ auto-open Human Door)."""
@@ -991,6 +1291,10 @@ class UsdSkelTroopDriver:
                         ag.call_kind = "trill"
                         ag.social_calls += 1
                         ag.reward_pending += 0.2
+                        self._record_call(ag, "trill")
+
+        if trigger_toss_fruit:
+            self.drop_caregiver_treat()
 
         # Push root transform + light procedural 36-bone walk/kneel/wave animation
         if self._cg_root is not None:

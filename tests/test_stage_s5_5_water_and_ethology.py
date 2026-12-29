@@ -328,3 +328,91 @@ def test_s5_5_06_pet_and_human_doors_swing_and_pass_through(tmp_path: Path) -> N
     assert abs(luna.yaw_rad - yaw0) < 1e-4, f"Luna rotated while sleeping: yaw={luna.yaw_rad:.3f} vs {yaw0:.3f}"
 
 
+def test_s5_5_07_arboreal_climbing_and_caregiver_treats(tmp_path: Path) -> None:
+    from pxr import UsdGeom
+
+    stage_copy = tmp_path / "world_arboreal.usdc"
+    shutil.copy2(USDC_PATH, stage_copy)
+    stage = Usd.Stage.Open(str(stage_copy))
+
+    # 1) /World/Treats pool has 6 reusable pre-authored treats starting invisible
+    treats_root = stage.GetPrimAtPath("/World/Treats")
+    assert treats_root.IsValid()
+    treat_prims = list(treats_root.GetChildren())
+    assert len(treat_prims) == 6
+    for tp in treat_prims:
+        assert UsdGeom.Imageable(tp).ComputeVisibility() == UsdGeom.Tokens.invisible
+
+    driver = UsdSkelTroopDriver(stage)
+
+    # 2) Marmoset approaches Tree_0 (1.30, 3.30), latches onto trunk, climbs > 1.5 m,
+    #    transitions onto a 3D branch, and climbs cleanly back down to the ground!
+    momo = driver.agents["momo"]
+    momo.x, momo.y, momo.z = 1.30, 2.75, 0.0
+    momo.yaw_rad = 0.0  # facing +Y straight into Tree_0
+    saw_trunk = False
+    saw_branch = False
+    max_z = 0.0
+    for _ in range(520):
+        driver.step_agent(
+            "momo",
+            fwd=0.40,
+            strafe=0.0,
+            body_dyaw=0.0,
+            head_yaw=0.0,
+            head_pitch=0.0,
+            vergence_rad=0.03,
+            outdoor_temp_c=21.0,
+            coat_wet=0.0,
+            sun_elev=0.8,
+            dt=0.06,
+        )
+        if momo.arboreal_mode == "trunk":
+            saw_trunk = True
+        if momo.arboreal_mode == "branch":
+            saw_branch = True
+        max_z = max(max_z, momo.z)
+        if saw_branch and momo.arboreal_mode == "":
+            break
+    assert saw_trunk, "Momo never latched onto Tree_0 trunk"
+    assert saw_branch, f"Momo never transitioned onto a 3D branch (max_z={max_z:.2f})"
+    assert max_z > 1.5, f"Momo didn't climb high enough: max_z={max_z:.2f}"
+    assert momo.arboreal_mode == "", f"Momo never descended cleanly back to ground: mode={momo.arboreal_mode}, z={momo.z:.2f}"
+    assert momo.z < 0.35, f"Momo ended elevated after descent: z={momo.z:.2f}"
+
+    # 3) Caregiver tosses a fruit treat -> parabolic landing -> attracts & feeds Pip -> trill logged with seq
+    driver.caregiver.x, driver.caregiver.y, driver.caregiver.yaw_rad = 1.0, -2.0, 0.0  # facing +Y
+    tr = driver.drop_caregiver_treat()
+    assert tr is not None and tr["active"] is True
+    assert UsdGeom.Imageable(tr["prim"]).ComputeVisibility() != UsdGeom.Tokens.invisible
+    for _ in range(30):
+        driver.step_world_props(dt=0.05)
+    assert tr["landed"] is True
+
+    pip = driver.agents["pip"]
+    pip.x, pip.y = tr["pos"][0] + 0.9, tr["pos"][1]
+    pip.yaw_rad = math.pi * 0.5
+    pip.arboreal_cooldown_s = 10.0
+    fruits_before = pip.fruits_eaten
+    for _ in range(90):
+        driver.step_agent(
+            "pip",
+            fwd=0.0,
+            strafe=0.0,
+            body_dyaw=0.0,
+            head_yaw=0.0,
+            head_pitch=0.0,
+            vergence_rad=0.03,
+            outdoor_temp_c=21.0,
+            coat_wet=0.0,
+            sun_elev=0.8,
+            dt=0.06,
+        )
+        driver.step_world_props(dt=0.06)
+        if not tr["active"]:
+            break
+    assert pip.fruits_eaten > fruits_before, "Pip did not eat the Caregiver-tossed fruit treat"
+    assert not tr["active"], "Tossed fruit treat should hide once eaten"
+    assert any("seq" in ev and ev["kind"] == "trill" for ev in driver.recent_call_events), "Expected trill call with monotonic seq"
+
+

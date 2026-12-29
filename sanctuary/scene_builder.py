@@ -2115,6 +2115,26 @@ def _build_harvestable_fruits(stage: Usd.Stage, stem_mat: UsdShade.Material) -> 
         prim.CreateAttribute("holofield:socketPos", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*pos))
         prim.CreateAttribute("holofield:regrowSec", Sdf.ValueTypeNames.Float).Set(45.0)
 
+    # Pre-authored reusable Caregiver Treat toss pool (separate from exact 9 /World/Fruits!)
+    UsdGeom.Xform.Define(stage, "/World/Treats")
+    treat_cycle = (
+        ("apple", "food_apple_01.usdc", 0.78),
+        ("pear", "pear_single.usdc", 1.00),
+        ("banana", "banana_cluster.usdc", 0.95),
+    )
+    for ti in range(6):
+        kind, fname, sc = treat_cycle[ti % len(treat_cycle)]
+        src = PROPS_DIR / fname
+        tp = UsdGeom.Xform.Define(stage, f"/World/Treats/Treat_{ti}")
+        if src.exists():
+            tm = UsdGeom.Xform.Define(stage, f"/World/Treats/Treat_{ti}/Mesh")
+            tm.GetPrim().GetReferences().AddReference(str(src))
+            tm.GetPrim().SetInstanceable(True)
+            UsdGeom.Xformable(tm.GetPrim()).AddScaleOp().Set(Gf.Vec3f(sc, sc, sc))
+        UsdGeom.Xformable(tp.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -5.0))
+        tp.GetPrim().CreateAttribute("holofield:treatKind", Sdf.ValueTypeNames.String).Set(kind)
+        UsdGeom.Imageable(tp.GetPrim()).MakeInvisible()
+
 
 def _build_fauna(
     stage: Usd.Stage,

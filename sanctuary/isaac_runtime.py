@@ -1550,6 +1550,7 @@ def run_s5_portal(
                 dpitch=float(av["dpitch"]),
                 crouch=bool(av["crouch"]),
                 trigger_wave=bool(av["wave"]),
+                trigger_toss_fruit=bool(av.get("toss_fruit", False)),
                 dt=dt,
             )
             door_open = bool(controls.get("human_door_open", False)) or bool(driver.caregiver_near_human_door)
@@ -1606,7 +1607,11 @@ def run_s5_portal(
                         sun_elev=float(w.sun_elev),
                         dt=dt_sim,
                     )
-                    real_speed = math.hypot(ag_now.vel_xyz[0], ag_now.vel_xyz[1])
+                    real_speed = math.sqrt(
+                        ag_now.vel_xyz[0] ** 2
+                        + ag_now.vel_xyz[1] ** 2
+                        + ag_now.vel_xyz[2] ** 2
+                    )
 
                     # 2) Synthesize limb gait & FAP pose from realized speed + fresh contact state
                     lp_phase = 1.0 - (ag_now.leap_timer / max(1e-3, ag_now.leap_duration)) if ag_now.leap_timer > 0.0 else 0.0
@@ -1728,6 +1733,8 @@ def run_s5_portal(
                         "crouching": bool(driver.caregiver.crouching),
                         "inside_cabin": bool(-5.45 <= driver.caregiver.x <= -1.55 and -2.45 <= driver.caregiver.y <= 2.45),
                     },
+                    "recent_calls": list(driver.recent_call_events),
+                    "active_treats": sum(1 for t in driver._treats if t["active"]),
                     "agents": [
                         {
                             "name": name.title(),
