@@ -58,6 +58,19 @@ def check_soles(points):
             assert abs(z[region].min()) < 1e-6, (side, low, z[region].min())
 
 
+def check_mask_clearance(mesh, points, faces, scale, expression):
+    """Probe the skin around each eye, excluding the intentional inner lid overlap."""
+    (mask,) = [UsdGeom.Subset(q) for q in mesh.GetChildren() if q.GetName().endswith("_mask")]
+    triangles = points[faces[np.asarray(mask.GetIndicesAttr().Get())]] * (1000 / scale)
+    # Include triangle interiors and edge midpoints. A vertex-only check
+    # misses the edge crossing the globe on the angry brow.
+    grid = np.array([(i, j, 8 - i - j) for i in range(9) for j in range(9 - i)]) / 8
+    samples = (grid @ triangles).reshape(-1, 3)
+    samples[:, 0] = abs(samples[:, 0])
+    distance = np.linalg.norm(samples - (18, 68, 376), axis=1).min()
+    assert distance >= 9.5, (mesh.GetPath(), expression, distance)
+
+
 def check(path, human):
     data = path.with_suffix(".glb").read_bytes()
     size = struct.unpack_from("<I", data, 12)[0]
@@ -182,6 +195,12 @@ def check(path, human):
     skel = next(UsdSkel.Skeleton(p) for p in stage.Traverse() if p.IsA(UsdSkel.Skeleton))
     joints = [x.split("/")[-1] for x in skel.GetJointsAttr().Get()]
     assert set(bones) == set(joints)
+    # Skin is in scaled bind coordinates. Recover scale from the pupil spacing.
+    bind_xforms = skel.GetBindTransformsAttr().Get()
+    eye_span = (
+        bind_xforms[joints.index("eye_L")].ExtractTranslation()
+        - bind_xforms[joints.index("eye_R")].ExtractTranslation()
+    ).GetLength()
     for p in stage.Traverse():
         file = p.GetAttribute("inputs:file").Get()
         if file:
@@ -225,6 +244,10 @@ def check(path, human):
                     check_grip(points, faces, full, label)
                 else:
                     check_morph(points, faces, full)
+                    if not human:
+                        if label == targets[0]:
+                            check_mask_clearance(p, points, faces, eye_span / 0.036, "Basis")
+                        check_mask_clearance(p, points + full, faces, eye_span / 0.036, label)
     assert active == set(joints), set(joints) - active
     assert names == set(counts) and HIDDEN <= names and tex
     sizes = {}

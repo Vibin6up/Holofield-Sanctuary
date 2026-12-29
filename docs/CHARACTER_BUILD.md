@@ -25,7 +25,7 @@ mkdir -p assets/downloaded/hero
 )
 ```
 
-Build and verify with the pinned toolchain. The preview renderer uses CPU Cycles at 20 samples with seed 71. The coat seed is 321. Tuft geometry uses 31 plus the variant index, tuft opacity uses 713 and flyaways use 601. Outputs stay in assets/generated. USD files require the adjacent textures directory. GLBs embed their images. Keep generated files out of Git.
+Build and verify with the pinned toolchain. The preview renderer uses CPU Cycles at 20 samples with seed 71. The coat seed is 321. Tuft geometry uses 31 plus the variant index, tuft opacity uses 713. Outputs stay in assets/generated. USD files require the adjacent textures directory. GLBs embed their images. Keep generated files out of Git.
 
 ```bash
 set -e
@@ -42,11 +42,23 @@ Realism pass from d164024f82186c03b315bd8883ddfac6dbb57eb4. Keep the original ri
 
 | Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo | 7,694 | 6,167 | 516 | 14,893 | 256 × 9, 512 × 14, 1024 × 3 |
-| Pip | 7,694 | 6,218 | 516 | 14,944 | 256 × 9, 512 × 14, 1024 × 3 |
-| Kiki | 7,694 | 6,199 | 516 | 14,925 | 256 × 9, 512 × 14, 1024 × 3 |
-| Luna | 7,694 | 6,220 | 516 | 14,946 | 256 × 9, 512 × 14, 1024 × 3 |
+| Momo | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Pip | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Kiki | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Luna | 7,218 | 6,736 | 516 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
 | Caregiver | 9,022 | 14,822 | 516 | 24,876 | 512 × 9, 1024 × 5, 2048 × 2 |
+
+### Sunlight comparison
+
+The coat uses directional underfur and banded, tapered outer strands. The face has a closer-fitting eye surround, smaller muzzle, jaw-weighted chin and shaded mouth with a narrow painted incisor edge. The verifier samples the orbital mask against the eye sphere in neutral and each expression. Intentional inner lid overlap is excluded.
+
+With the V9 action library available, render the exported GLBs on the shared action rig. Set ACTIONS to the absolute path to SanctuaryActions.blend. The script normalizes scale for comparison in memory. It writes seven PNGs per animal, including paired studio and hard sun views for call_phee frame 16, idle_perch_sit frame 28 and walk_quad frame 6. The seventh image uses softer daylight. These CPU Cycles images test the model. Check RTX shadows and opacity separately in the build.
+
+```bash
+for name in momo pip kiki luna; do
+  ~/.local/bin/blender -b "$ACTIONS" -t 5 --python-exit-code 1 -P scripts/preview_marmoset_coat.py -- assets/generated "$name" full
+done
+```
 
 ### Driving the controls
 

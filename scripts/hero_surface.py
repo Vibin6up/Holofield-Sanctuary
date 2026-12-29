@@ -76,22 +76,32 @@ class Paint:
             )
             iris = strands[:, :, None] * color
             iris *= np.clip((0.75 - r) * 17, 0.07, 1)[:, :, None]
-            iris[r < (0.36 if self.name == "caregiver" else 0.395)] = dark
+            iris[r < (0.36 if self.name == "caregiver" else 0.343)] = dark
             rgb = np.where(
                 ((r < 0.755) & (abs(u) < 1.57))[:, :, None],
                 iris,
                 [0.51, 0.465, 0.4] if self.name == "caregiver" else [0.147, 0.094, 0.065],
             )
+            if self.name != "caregiver":
+                # Radial iris striae with a soft limbal ring and uneven collarette.
+                ring = np.exp(-(((r - 0.475 - 0.012 * np.sin(31 * a)) / 0.059) ** 2))
+                fibers = 0.9 + 0.12 * np.sin(147 * a + 3 * r + np.sin(39 * a))
+                # Let the iris fall into shadow under the upper lid.
+                shade = np.clip(0.83 - 0.32 * np.sin(v) + 0.12 * np.sin(3 * a + 1.3 * r), 0.43, 1.1)
+                rgb *= ((fibers + 0.28 * ring) * shade)[:, :, None]
+                rgb += (0.022 * np.exp(-(((r - 0.42) / 0.046) ** 2)))[:, :, None] * (1, 0.52, 0.19)
             if self.name == "caregiver":
                 rgb += (0.13 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
             # Preserve a small wet corneal reflection without obscuring the pupil.
             if self.name != "caregiver":
                 shader.inputs["Specular IOR Level"].default_value = 0.29
-            shader.inputs["Coat Weight"].default_value = 1 if self.name == "caregiver" else 0.31
+            shader.inputs["Coat Weight"].default_value = 1 if self.name == "caregiver" else 0.19
             shader.inputs["Coat Roughness"].default_value = 0.045
         else:
             if kind == "skin":
                 field = noise * 0.044
+            elif kind in ("tongue", "oral"):
+                field = noise * 0.042
             elif kind == "cloth":
                 rough = 0.82
                 shader.inputs["Specular IOR Level"].default_value = 0.21
@@ -140,7 +150,23 @@ class Paint:
                 field += 0.12 * noise
                 if kind == "agouti":
                     field *= 0.68
+            if kind in ("face", "coat", "agouti"):
+                from scripts.hero_fur import underfur
+
+                strand = underfur(x, y, kind, rng)
+                field = 0.48 * field + 0.36 * strand
+                shader.inputs["IOR"].default_value = 1.33
             rgb = (1 + field[:, :, None]) * color
+            if kind == "oral":
+                # Soft bounced light near the lower lip, occlusion at the palate.
+                well = np.exp(-(((x - 0.49) / 0.27) ** 2) - ((y - 0.56) / 0.19) ** 2)
+                rgb *= (0.79 - 0.53 * well + 0.07 * np.cos(x * 22 + y * 5))[:, :, None]
+            if kind == "tongue":
+                fade = np.clip(1 - (2 * x - 1) ** 4 - 0.85 * (2 * y - 1) ** 4, 0, 1)
+                slope = (0.26 + 0.62 * np.sin(np.pi * y)) * (
+                    1 - 0.19 * np.exp(-(((x - 0.5) / 0.052) ** 2))
+                )
+                rgb *= (0.18 + fade * slope)[:, :, None]
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
                 rgb *= 1 + (0.16 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
@@ -149,11 +175,11 @@ class Paint:
                 # Dorsal ticking fades toward the belly where the coat lies flat.
                 rgb *= (0.56 + 0.64 * band * (1 - belly) + 0.32 * belly)[:, :, None]
                 ruff = np.clip((y - 0.47 + field * 0.13) * 3.9, 0, 1)
-                rgb = rgb * (1 - 0.57 * ruff[:, :, None])
+                rgb = rgb * (1 - 0.45 * ruff[:, :, None])
             if kind in ("agouti", "coat"):
                 silver = np.clip((field - 0.13) * 1.9, 0, 1)
                 if kind == "coat":
-                    silver *= 1 - 0.85 * ruff
+                    silver *= 1 - 0.58 * ruff
                 rgb = rgb * 0.82 + silver[:, :, None] * [0.174, 0.185, 0.196]
                 if kind == "agouti":
                     # Feather the dark upper sleeve into the chest and rump.
@@ -182,25 +208,46 @@ class Paint:
                 fuzz = field * 0.018 + 0.004 * np.sin(65 * x + 4 * np.sin(11 * y))
                 sw = 0.008 * np.sin(23 * y + self.star * 50)
                 star = np.clip(
-                    (self.star * (1 - ((y - 0.656) * 11.1) ** 2) + fuzz - np.abs(dx + sw)) * 43, 0, 1
+                    (
+                        self.star * (1 - ((y - 0.656) * 11.1) ** 2 + 0.13 * np.sin(71 * y + 13 * x))
+                        + fuzz
+                        - np.abs(dx + sw)
+                    )
+                    * 43,
+                    0,
+                    1,
                 )
                 orbit = np.exp(-(((u - 0.064) / 0.069) ** 2) - ((y - 0.475) / 0.158) ** 2)
                 temple = np.exp(-(((u - 0.184) / 0.077) ** 2) - ((y - 0.38) / 0.32) ** 2)
-                rgb *= (1 - 0.82 * orbit + (1.12 if self.name == "luna" else 0.59) * temple)[:, :, None]
-                skin = np.clip((0.089 - np.hypot(dx, (y - 0.235) * 0.59) + fuzz * 0.42) * 29, 0, 1)
+                rgb *= (1 - 0.3 * orbit + (1.12 if self.name == "luna" else 0.59) * temple)[:, :, None]
+                skin = np.clip((0.090 - np.hypot(dx, (y - 0.235) * 0.59) + fuzz * 0.42) * 29, 0, 1)
                 rgb = (
                     rgb * (1 - skin[:, :, None])
-                    + np.array([0.184, 0.119, 0.092]) * ((1 + 0.15 * field) * skin)[:, :, None]
+                    + np.array([0.17, 0.124, 0.111])
+                    * ((1 + 0.32 * field + 0.045 * noise) * skin)[:, :, None]
                 )
-                brow = np.exp(-(((u - 0.065) / 0.055) ** 2) - ((y - 0.58) / 0.042) ** 2)
+                # Bare skin and fine creases under the orbit soften the dark mask.
+                trough = np.hypot((u - 0.066) * 3.15, (y - 0.47))
+                margin = np.exp(-(((trough - 0.093) / 0.044) ** 2))
+                creases = 0.014 * np.cos(trough * 316 + noise * 0.34)
+                rgb += (margin * (0.085 + creases + 0.011 * noise))[:, :, None] * [1, 0.76, 0.63]
+                brow = np.exp(-(((u - 0.065) / 0.055) ** 2) - ((y - 0.568) / 0.05) ** 2)
                 chin = np.exp(-((u / 0.07) ** 2) - ((y - 0.14) / 0.056) ** 2)
-                rgb += (((0.173 if self.name == "luna" else 0.108) * brow + 0.165 * chin) * (1 + field))[
+                rgb += (((0.115 if self.name == "luna" else 0.073) * brow + 0.114 * chin) * (1 + field))[
                     :, :, None
                 ] * [1, 0.75, 0.52]
-                rgb = rgb * (1 - star[:, :, None]) + (0.62 * (1 + field) * star)[:, :, None]
+                rgb = rgb * (1 - star[:, :, None]) + (0.54 * (1 + field * 0.57) * star)[:, :, None]
+            if kind in ("face", "agouti", "coat"):
+                # The saved albedo PNGs encode sRGB. Keep low-value underfur
+                # above black in open shade without clipping the white blaze.
+                rgb = np.maximum(rgb, 0) ** (0.81 if kind == "face" else 0.88)
+                rgb += (0.021 + 0.014 * strand)[:, :, None]
             group = (kind, size, rough)
             if group not in self.maps:
-                dy, dx = np.gradient(field * (0.29 if kind in ("face", "coat", "agouti", "tail") else 1))
+                dy, dx = np.gradient(
+                    field
+                    * (0.43 if kind in ("face", "coat", "agouti") else 0.29 if kind == "tail" else 1)
+                )
                 n = np.stack((-dx, -dy, np.ones_like(x)), axis=2)
                 n = 0.5 + 0.5 * n / np.linalg.norm(n, axis=2, keepdims=True)
                 prefix = f"{self.name}_{kind}{size}_{round(rough * 100)}"
@@ -233,6 +280,7 @@ class Surface:
     def __init__(self):
         self.v, self.w, self.faces, self.uv, self.mats, self.ids = [], [], [], [], [], []
         self.tags = []
+        self.groom_normals = {}
 
     def point(self, p, w, tag=""):
         self.v.append(Vector(p))
@@ -330,6 +378,7 @@ class Surface:
             v.index = i
         if express:
             deltas = [express(p, t) for p, t in zip(self.v, self.tags)]
+        if express or self.groom_normals:
             layer = bm.verts.layers.int.new("source_index")
             for i, v in enumerate(bm.verts):
                 v[layer] = i
@@ -340,9 +389,25 @@ class Surface:
         bm.free()
         for f in mesh.polygons:
             f.use_smooth = True
-        if express:
+        if express or self.groom_normals:
             idx = [x.value for x in mesh.attributes["source_index"].data]
             mesh.attributes.remove(mesh.attributes["source_index"])
+        if self.groom_normals:
+            # Copy the underlying hair-bed normal toward the roots of each
+            # card. Keep the sense of the computed two-sided mesh normal.
+            mesh.update()
+            normals = []
+            for v, original in zip(mesh.vertices, idx):
+                normal = v.normal
+                root = self.groom_normals.get(original)
+                if root is not None:
+                    outward, amount = root
+                    normal = normal.lerp(
+                        outward if outward.dot(normal) > 0 else -outward, amount
+                    ).normalized()
+                normals.append(normal[:])
+            mesh.normals_split_custom_set_from_vertices(normals)
+        if express:
             ob.shape_key_add(name="Basis")
             triangles = np.array([f.vertices[:] for f in mesh.polygons])
             base = np.array([v.co[:] for v in mesh.vertices])
@@ -398,7 +463,7 @@ def relax_morph(base, offset, faces):
 
 
 def eyes(arm, bones, scale, paint, color, human=False):
-    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.091)
+    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.08)
     for b in bones:
         if not b.name.startswith("eye_"):
             continue
@@ -457,16 +522,22 @@ def facial_offsets(p, tag, human):
             + brow * (raise_brow + tilt * u / 8)
             - v * squint * lid
         )
+        if not human and smile > 2:
+            # Raise the cheeks on a smile and keep the affectionate squint softer.
+            dz += 0.50 * cheek + 0.35 * corner
         if human and smile > 0:
             dz += smile * (0.18 * lid * clamp((-v + 0.2) / 2) + 0.09 * corner * side)
         dx = side * unit * (abs(smile) * 0.52 * corner)
         dy = unit * (0.3 * cheek * smile + 0.75 * lid * squint)
+        if not human and raise_brow < 0:
+            # The supraorbital fold rolls forward as it lowers.
+            dy += 0.85 * brow
         if not human and tag == "lid":
             # All five rings share a smooth radial field. Move along the sphere
             # tangent without collapsing the recess into the anterior ring.
             squeeze = squint * (0.76 if squint > 0 else 0.59)
             dz = -v * squeeze * exp(-((u / 9.6) ** 4) - (v / 8.4) ** 4) + 0.24 * brow * raise_brow
-            dy = -v * dz / 6.9
+            dy = -v * dz / 6.9 + 0.29 * brow * max(0, -raise_brow)
             dx = 0
         elif human and abs(u) < 7.5 and abs(v) < 4.5 and front > 0.9:
             # Move the lid on the globe, preserving the recess of its inner edge.
