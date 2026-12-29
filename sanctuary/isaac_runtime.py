@@ -740,6 +740,8 @@ def run_s3(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    apply_fur_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -993,6 +995,8 @@ def run_s4_tcp_server(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    apply_fur_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1330,6 +1334,8 @@ def run_s5_portal(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    apply_fur_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)

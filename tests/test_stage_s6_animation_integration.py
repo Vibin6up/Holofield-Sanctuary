@@ -412,3 +412,49 @@ def test_s6_09_perched_upper_body_eat_and_call_blend(tmp_path: Path) -> None:
         assert dot > 0.999, f"Perched lower-body bone {jname} drifted during call_phee overlay: dot={dot:.5f}"
     i_jaw = ctrl.joint_index["jaw"]
     assert abs(float(np.dot(call_pose.rotations[i_jaw], q_sit2[i_jaw]))) < 0.999, "Expected jaw articulation from call_phee overlay"
+
+
+def test_s6_10_fur_material_overrides_and_reversibility(tmp_path: Path) -> None:
+    from pxr import UsdShade
+    from sanctuary.fur_material_overrides import (
+        DEFAULT_FUR_MODE,
+        MONO_MODE_ALPHA,
+        apply_fur_material_overrides,
+        revert_fur_material_overrides,
+    )
+
+    stage, _ = _load_stage_driver(tmp_path, name="world_fur.usdc")
+    momo_fans_pbr = UsdShade.Shader(stage.GetPrimAtPath("/World/Troop/momo/_materials/momo_fans/Principled_BSDF"))
+    assert momo_fans_pbr.GetInput("opacityThreshold").Get() is None
+    orig_rough = float(momo_fans_pbr.GetInput("roughness").Get())
+    orig_ior = float(momo_fans_pbr.GetInput("ior").Get())
+
+    rec = apply_fur_material_overrides(stage, mode=DEFAULT_FUR_MODE)
+    # 4 marmosets * 4 fur layers + 2 caregiver hair layers = 18 materials
+    assert rec["count"] == 18
+    names = {e["mat_name"] for e in rec["entries"]}
+    for who in ("momo", "pip", "kiki", "luna"):
+        for suf in ("_fans", "_ruff", "_guard", "_whisker"):
+            assert f"{who}{suf}" in names
+    assert "caregiver_ponytail01" in names
+    assert "caregiver_eyebrow001" in names
+
+    # Check OmniPBR MDL wiring uses base::mono_alpha + fractional cutout (0.0) + matte roughness
+    momo_fans_mat = UsdShade.Material(stage.GetPrimAtPath("/World/Troop/momo/_materials/momo_fans"))
+    mdl_out = momo_fans_mat.GetSurfaceOutput("mdl")
+    assert mdl_out and mdl_out.HasConnectedSource()
+    mdl_sh = UsdShade.Shader(stage.GetPrimAtPath("/World/Troop/momo/_materials/momo_fans/FurOmniPBR"))
+    assert mdl_sh.GetInput("enable_opacity").Get() is True
+    assert mdl_sh.GetInput("enable_opacity_texture").Get() is True
+    assert mdl_sh.GetInput("opacity_mode").Get() == MONO_MODE_ALPHA
+    assert float(mdl_sh.GetInput("opacity_threshold").Get()) == 0.0
+    assert float(mdl_sh.GetInput("reflection_roughness_constant").Get()) >= 0.84
+    assert float(mdl_sh.GetInput("specular_level").Get()) <= 0.12
+
+    # Revert restores original UsdPreviewSurface state and removes FurOmniPBR cleanly
+    restored = revert_fur_material_overrides(stage, rec)
+    assert restored == 18
+    assert not stage.GetPrimAtPath("/World/Troop/momo/_materials/momo_fans/FurOmniPBR").IsValid()
+    assert momo_fans_pbr.GetInput("opacityThreshold").Get() is None
+    assert abs(float(momo_fans_pbr.GetInput("roughness").Get()) - orig_rough) < 1e-5
+    assert abs(float(momo_fans_pbr.GetInput("ior").Get()) - orig_ior) < 1e-5

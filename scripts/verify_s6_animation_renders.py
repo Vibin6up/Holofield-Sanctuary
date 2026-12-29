@@ -157,6 +157,8 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
     parser.add_argument("--artifact-dir", type=Path, default=None)
     parser.add_argument("--settle-frames", type=int, default=14)
+    parser.add_argument("--fur-mode", choices=("omni_pbr", "usd_preview", "none"), default="omni_pbr")
+    parser.add_argument("--prefix", default="s6")
     args = parser.parse_args()
 
     from isaacsim import SimulationApp  # type: ignore[import-not-found]
@@ -178,7 +180,8 @@ def main() -> int:
 
     from sanctuary.animation_library import compute_skeleton_fk
     from sanctuary.env_sensors import SanctuaryEnvSensors, circadian_weather_state
-    from sanctuary.isaac_runtime import _EnvironmentRig, _configure_rtx_settings
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    from sanctuary.isaac_runtime import EYE_RES, _EnvironmentRig, _configure_rtx_settings
     from sanctuary.usd_skel_driver import UsdSkelTroopDriver
 
     t_start = time.perf_counter()
@@ -190,6 +193,8 @@ def main() -> int:
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
+    fur_rec = apply_fur_material_overrides(stage, mode=args.fur_mode)
+    print(f"[verify-s6] fur_mode={args.fur_mode} overridden={fur_rec.get('count', 0)}", flush=True)
 
     sensors = SanctuaryEnvSensors(args.usdc)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -236,11 +241,7 @@ def main() -> int:
         arr = np.asarray(arr, dtype=np.uint8)
         return arr[:, :, :3].copy() if arr.ndim == 3 and arr.shape[2] >= 3 else arr
 
-    def _settle_and_save(filename: str) -> dict:
-        for k in range(args.settle_frames):
-            env_rig.apply(weather, 0.0, tick=10 + k, step_precip=False)
-            app.update()
-        img = _read_rgb()
+    def _save_img(filename: str, img: np.ndarray) -> dict:
         out_path = args.out_dir / filename
         Image.fromarray(img).save(out_path)
         if args.artifact_dir is not None:
@@ -254,6 +255,19 @@ def main() -> int:
         }
         print(f"[verify-s6] Saved {filename} mean={stats['mean']} std={stats['std']}", flush=True)
         return stats
+
+    def _settle_and_save(filename: str) -> dict:
+        t_f0 = time.perf_counter()
+        for k in range(args.settle_frames):
+            env_rig.apply(weather, 0.0, tick=10 + k, step_precip=False)
+            app.update()
+        ms_per_frame = (time.perf_counter() - t_f0) * 1000.0 / max(1, args.settle_frames)
+        img = _read_rgb()
+        stats = _save_img(filename, img)
+        stats["avg_frame_ms"] = round(ms_per_frame, 2)
+        return stats
+
+    px = args.prefix
 
     # Bright clear midday lighting for crisp anatomical inspection
     weather = circadian_weather_state(0.45, weather_override="clear", precip_override=0.0, outdoor_temp_override=22.0)
@@ -309,7 +323,7 @@ def main() -> int:
         (mx + 0.05 * mfx, my + 0.05 * mfy, mz + 0.16),
         focal_mm=34.0,
     )
-    renders["s6_forage_eat_closeup.png"] = _settle_and_save("s6_forage_eat_closeup.png")
+    renders[f"{px}_forage_eat_closeup.png"] = _settle_and_save(f"{px}_forage_eat_closeup.png")
     driver._release_held_food(momo)
     momo.eating_timer = 0.0
 
@@ -355,7 +369,7 @@ def main() -> int:
         (mid_x, mid_y, mid_z + 0.16),
         focal_mm=30.0,
     )
-    renders["s6_groom_pair_closeup.png"] = _settle_and_save("s6_groom_pair_closeup.png")
+    renders[f"{px}_groom_pair_closeup.png"] = _settle_and_save(f"{px}_groom_pair_closeup.png")
 
     # ── Shot 3: s6_call_phee_closeup.png ─────────────────────────────────────
     _park_others(driver, {"momo"})
@@ -375,7 +389,7 @@ def main() -> int:
     print(f"[verify-s6] metrics call_phee: {metrics['call_phee']}", flush=True)
     # Tight portrait (~0.38 m, 45 mm lens) slightly to the right-front to see open mouth, oral lining & flared tufts
     _aim_cam((float(eye_tgt[0]) + 0.17, float(eye_tgt[1]) + 0.34, float(eye_tgt[2]) + 0.02), tuple(float(c) for c in eye_tgt), focal_mm=45.0)
-    renders["s6_call_phee_closeup.png"] = _settle_and_save("s6_call_phee_closeup.png")
+    renders[f"{px}_call_phee_closeup.png"] = _settle_and_save(f"{px}_call_phee_closeup.png")
 
     # ── Shot 4: s6_caregiver_kneel_wave.png ──────────────────────────────────
     _park_others(driver, {"momo", "caregiver"})
@@ -400,7 +414,7 @@ def main() -> int:
     print(f"[verify-s6] metrics caregiver_kneel_wave: {metrics['caregiver_kneel_wave']}", flush=True)
     # Wide 3/4 framing showing full kneeling Caregiver (boots, knees, head, waving hand) AND Momo
     _aim_cam((cg_x + 2.15, cg_y + 2.20, cg_z + 1.05), (cg_x - 0.05, cg_y + 0.25, cg_z + 0.68), focal_mm=24.0)
-    renders["s6_caregiver_kneel_wave.png"] = _settle_and_save("s6_caregiver_kneel_wave.png")
+    renders[f"{px}_caregiver_kneel_wave.png"] = _settle_and_save(f"{px}_caregiver_kneel_wave.png")
 
     # ── Shot 5: s6_perched_forage_eat.png ────────────────────────────────────
     _park_others(driver, {"luna"})
@@ -434,17 +448,64 @@ def main() -> int:
         (lx + 0.04 * lfx, ly + 0.04 * lfy, lz + 0.14),
         focal_mm=32.0,
     )
-    renders["s6_perched_forage_eat.png"] = _settle_and_save("s6_perched_forage_eat.png")
+    renders[f"{px}_perched_forage_eat.png"] = _settle_and_save(f"{px}_perched_forage_eat.png")
     driver._release_held_food(luna)
     luna.eating_timer = 0.0
 
+    # ── Shot 6: Caregiver eyebrows & ponytail close-up ───────────────────────
+    _park_others(driver, {"caregiver"})
+    chx, chy = 1.35, -1.25
+    ch_yaw = math.radians(-125.0)
+    _set_caregiver_root(driver, chx, chy, driver._ground_z(chx, chy), ch_yaw)
+    _pose_caregiver_exact(driver, "cg_idle", 0.0)
+    chz = driver.caregiver.z
+    cfx, cfy = -math.sin(ch_yaw), math.cos(ch_yaw)
+    crx, cry = math.cos(ch_yaw), math.sin(ch_yaw)
+    _aim_cam(
+        (chx + 0.34 * cfx + 0.56 * crx, chy + 0.34 * cfy + 0.56 * cry, chz + 1.66),
+        (chx + 0.02 * cfx, chy + 0.02 * cfy, chz + 1.62),
+        focal_mm=45.0,
+    )
+    renders[f"{px}_caregiver_hair_closeup.png"] = _settle_and_save(f"{px}_caregiver_hair_closeup.png")
+
+    # ── Shot 7: Actual 64x64 stereo eye camera pair (Pip looking at Momo call_phee) ──
+    _park_others(driver, {"momo", "pip"})
+    _set_agent_root(driver, "momo", mx3, my3, mz3, 0.0)
+    _pose_agent_exact(driver, "momo", "call_phee", 16.0, vergence_rad=0.03)
+    # Place Pip ~0.34 m in front of Momo facing directly at Momo's face
+    _set_agent_root(driver, "pip", mx3 + 0.06, my3 + 0.42, driver._ground_z(mx3 + 0.06, my3 + 0.42), math.radians(172.0))
+    _pose_agent_exact(driver, "pip", "idle_quad_alert", 4.0, vergence_rad=0.08)
+
+    stereo_rp = rep.create.render_product_tiled(
+        cameras=["/World/Troop/pip/eye_L_cam", "/World/Troop/pip/eye_R_cam"],
+        tile_resolution=(EYE_RES, EYE_RES),
+    )
+    stereo_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+    stereo_annot.attach([stereo_rp])
+    for k in range(args.settle_frames):
+        env_rig.apply(weather, 0.0, tick=20 + k, step_precip=False)
+        app.update()
+    st_arr = np.asarray(stereo_annot.get_data(), dtype=np.uint8)[:, :, :3].copy()
+    # Normalize tile layout to side-by-side 128x64 (L | R)
+    if st_arr.shape[0] >= EYE_RES * 2 and st_arr.shape[1] < EYE_RES * 2:
+        pair_lr = np.concatenate([st_arr[:EYE_RES, :EYE_RES], st_arr[EYE_RES : EYE_RES * 2, :EYE_RES]], axis=1)
+    else:
+        pair_lr = st_arr[:EYE_RES, : EYE_RES * 2]
+    renders[f"{px}_stereo_64x64.png"] = _save_img(f"{px}_stereo_64x64.png", pair_lr)
+    upscaled = np.asarray(Image.fromarray(pair_lr).resize((pair_lr.shape[1] * 6, pair_lr.shape[0] * 6), Image.Resampling.NEAREST))
+    renders[f"{px}_stereo_64x64_upscaled.png"] = _save_img(f"{px}_stereo_64x64_upscaled.png", upscaled)
+
+    avg_ms = round(float(np.mean([v["avg_frame_ms"] for v in renders.values() if "avg_frame_ms" in v])), 2)
     report = {
+        "fur_mode": args.fur_mode,
+        "fur_overridden_count": int(fur_rec.get("count", 0)),
+        "avg_frame_ms": avg_ms,
         "elapsed_s": round(time.perf_counter() - t_start, 2),
         "renders": renders,
         "metrics": metrics,
     }
-    (args.out_dir / "s6_verify_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"[verify-s6] DONE in {report['elapsed_s']}s", flush=True)
+    (args.out_dir / f"{px}_verify_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[verify-s6] DONE ({args.fur_mode}) avg_frame_ms={avg_ms} elapsed={report['elapsed_s']}s", flush=True)
 
     app.close()
     return 0
