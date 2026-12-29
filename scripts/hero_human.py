@@ -100,7 +100,7 @@ def grasp_offsets(sign, a, b, c, centers):
     return zero
 
 
-def forearms(body, verts, groups, uv, material, mask):
+def forearms(body, verts, groups, uv, material, mask, nail):
     """Refit the CC0 hands in a wrist frame. Collapse each arm before skinning."""
 
     def marker(name):
@@ -138,7 +138,7 @@ def forearms(body, verts, groups, uv, material, mask):
     source = bpy.data.objects.new("Hand fit", mesh)
     bpy.context.collection.objects.link(source)
     mod = source.modifiers.new("Retain knuckles", "DECIMATE")
-    mod.ratio = min(1, 1610 / (2 * len(selected)))
+    mod.ratio = min(1, 1820 / (2 * len(selected)))
     mod.use_collapse_triangulate = True
     tmp = source.evaluated_get(bpy.context.evaluated_depsgraph_get())
     simplified = tmp.data
@@ -166,6 +166,11 @@ def forearms(body, verts, groups, uv, material, mask):
             Z = 940 + c + 47.76 * t + height - (c - 192.24)
             # Keep the hand in the native relaxed shape. The index and
             # middle digits diverge from their metacarpal heads, not the wrist.
+            if a < -43:
+                # Add volume to the thumb pad and reduce the shear at the tip.
+                pad = clamp((-a - 43) / 8) * clamp((reach - 54) / 11)
+                lateral += pad * (lateral - 54) * 0.15
+                palm += pad * (0.14 * (b - 43) - 0.32 * (reach - 58))
             if reach > 76:
                 lateral += 0.09 * (reach - 76) if a > 0 else 0
             if reach > 85 and -39 < a < -11:
@@ -220,6 +225,14 @@ def forearms(body, verts, groups, uv, material, mask):
         for step in range(4):
             key = step if s < 0 else step + 4
             target = rest + np.array([body.tags[i][key][:] for i in mapping])
+            # Ease the ridge at the outer knuckles in the grip samples.
+            distal = (rest[:, 2] < 849) & (np.linalg.norm(target - rest, axis=1) > 5)
+            for _ in range(2):
+                avg = np.zeros_like(target)
+                np.add.at(avg, i0, target[i1])
+                np.add.at(avg, i1, target[i0])
+                avg /= np.bincount(edge_indices.ravel(), minlength=len(avg))[:, None]
+                target[distal] += 0.14 * (avg - target)[distal]
             for _ in range(20):
                 delta = target[i0] - target[i1]
                 actual = np.linalg.norm(delta, axis=1)
@@ -268,6 +281,91 @@ def forearms(body, verts, groups, uv, material, mask):
                 material,
                 [tuple(simplified.uv_layers.active.data[i].uv) for i in face.loop_indices],
             )
+        # Drape small nail plates on the fitted distal phalanges. Sampling
+        # barycentric weights keeps the keratin attached through grip morphs.
+        from mathutils.bvhtree import BVHTree
+        from mathutils.geometry import barycentric_transform
+
+        surface = BVHTree.FromPolygons(
+            [v.co for v in simplified.vertices],
+            [f.vertices[:] for f in simplified.polygons],
+            all_triangles=True,
+        )
+        thumb = [
+            Vector((marker(f"finger-1-{j}") - wrist) @ np.array([x, -y, z]).T * 92) for j in (1, 2, 3, 4)
+        ]
+        for digit, chain in enumerate([thumb, *centers]):
+            axis = (chain[-1] - chain[-2]).normalized()
+            out = Vector((-1, -0.32, 0) if not digit else (0, -1, 0))
+            across = axis.cross(out).normalized()
+            out = across.cross(axis)
+            tip = chain[-1].lerp(chain[-2], 0.39)
+            width = [4.05, 3.5, 3.65, 3.4, 2.92][digit]
+            rows = []
+            for length, f in ((-1, 0.57), (-0.56, 1), (0.58, 0.97), (1, 0.68)):
+                row = []
+                for off in (-1, 0, 1):
+                    p = tip + axis * (length * width * 1.33) + across * (width * off * f)
+                    hit, _, poly, _ = surface.ray_cast(p + out * 11, -out, 18)
+                    if hit is None:
+                        break
+                    ids = simplified.polygons[poly].vertices
+                    weights = barycentric_transform(
+                        hit,
+                        *(simplified.vertices[i].co for i in ids),
+                        Vector((1, 0, 0)),
+                        Vector((0, 1, 0)),
+                        Vector((0, 0, 1)),
+                    )
+                    refs = [mapping[i] for i in ids]
+
+                    def interpolate(values):
+                        return sum((a * v for a, v in zip(weights, values)), Vector())
+
+                    center = interpolate([body.v[i] for i in refs])
+                    normal = (
+                        (body.v[refs[1]] - body.v[refs[0]])
+                        .cross(body.v[refs[2]] - body.v[refs[0]])
+                        .normalized()
+                    )
+                    if (
+                        normal.dot(
+                            Vector(
+                                (
+                                    s * (-cos(1.36) * out.x - sin(1.36) * out.y),
+                                    -sin(1.36) * out.x + cos(1.36) * out.y,
+                                    out.z,
+                                )
+                            )
+                        )
+                        < 0
+                    ):
+                        normal.negate()
+                    w = {}
+                    for a, i in zip(weights, refs):
+                        for bone, value in body.w[i].items():
+                            w[bone] = w.get(bone, 0) + a * value
+                    tags = [interpolate([body.tags[i][k] for i in refs]) for k in range(8)]
+                    row.append(body.point(center + normal * (0.24 + 0.49 * (1 - abs(off))), w, tags))
+                rows.append(row)
+            # Fit the rigid rotation of the plate to each moving patch.
+            # Single-sample normal offsets otherwise stretch in a closed grip.
+            ids = [i for row in rows for i in row]
+            assert len(ids) == 12
+            plate = np.array([body.v[i][:] for i in ids])
+            for k in range(8):
+                moves = np.array([body.tags[i][k][:] for i in ids])
+                if not np.any(moves):
+                    continue
+                target = plate + moves
+                relative = plate - plate.mean(0)
+                u, _, vt = np.linalg.svd(relative.T @ (target - target.mean(0)))
+                u[:, -1] *= np.linalg.det(u @ vt)
+                for i, off in zip(ids, relative @ u @ vt + target.mean(0) - plate):
+                    body.tags[i][k] = Vector(off)
+            for before, after in zip(rows, rows[1:]):
+                for i in range(min(len(before), len(after)) - 1):
+                    body.face([before[i], before[i + 1], after[i + 1], after[i]], nail)
     bpy.data.objects.remove(source, do_unlink=True)
     bpy.data.meshes.remove(mesh)
 
@@ -284,7 +382,9 @@ def portrait(h, body, paint):
     path = Path(__file__).resolve().parents[1] / "assets/downloaded/hero"
     verts, groups, uv = anatomy(path)
     mask = np.zeros((2048, 2048), dtype=bool)
-    forearms(body, verts, groups, uv, complexion, mask)
+    forearms(
+        body, verts, groups, uv, complexion, mask, paint.mat("nail", (0.253, 0.126, 0.092), rough=0.39)
+    )
     center = verts[np.unique(groups["joint-l-eye"])].mean(0)
     coords = (verts - [0, center[1], center[2]]) * [34 / center[0], 99, 98] + [0, 104, 1662]
     mapping = {}
@@ -388,8 +488,8 @@ def build(arm, var, paint):
     h = Surface()
     mat = paint.mat
     cloth = mat("field", (0.153, 0.235, 0.56), "cloth", 1024)
-    fold = mat("trim", (0.074, 0.11, 0.242), "cloth", 512)
-    dark = mat("canvas", (0.042, 0.05, 0.08), "cloth", 512)
+    fold = mat("trim", (0.105, 0.16, 0.357), "cloth", 512)
+    dark = mat("canvas", (0.083, 0.096, 0.125), "cloth", 512)
     leather = mat("leather", (0.105, 0.045, 0.022), "skin", 512)
     sole = mat("tread", (0.018, 0.014, 0.011))
     brass = mat("snap", (0.36, 0.22, 0.08), rough=0.31)
@@ -408,11 +508,11 @@ def build(arm, var, paint):
 
     def wrinkle(k, t, q):
         return q + Vector((sin(t), cos(t), 0.5)) * (
-            2.1 * sin(t * 7 + k * 0.67)
-            + 1.75 * cos(3 * t - k * 1.7)
-            + 4.7 * sin(k * 2.8 + 2 * t) * max(0, -cos(t)) * exp(-(((q.z - 489) / 52) ** 2))
-            + 5.1 * cos(k * 2.9 + 3 * t) * exp(-(((q.z - 206) / 46) ** 2))
-            + 3.9 * cos(k * 2.3 + t * 6) * exp(-(((q.z - 1340) / 110) ** 2))
+            3.4 * sin(t * 7 + k * 0.67)
+            + 2.5 * cos(3 * t - k * 1.7)
+            + 6.5 * sin(k * 2.8 + 2 * t) * max(0, -cos(t)) * exp(-(((q.z - 489) / 52) ** 2))
+            + 5.8 * cos(k * 2.9 + 3 * t) * exp(-(((q.z - 206) / 46) ** 2))
+            + 5.1 * cos(k * 2.3 + t * 6) * exp(-(((q.z - 1340) / 110) ** 2))
         )
 
     def torso(rows, material, n=28):
@@ -455,12 +555,21 @@ def build(arm, var, paint):
             (1450, 2, 208, 98),
             (1470, 0, 195, 86),
             (1491, 0, 147, 71),
-            (1509, 0, 86, 63),
-            (1518, 0, 62, 54),
+            (1504, 0, 79, 57),
+            (1508, 0, 58, 44),
         ],
         cloth,
     )
-    torso([(1486, 5, 88, 80), (1492, 5, 91, 82), (1533, 6, 73, 67), (1536, 6, 70, 64)], fold)
+    # The stand drops at the throat and stays higher at the nape.
+    m.loft(
+        [
+            ((0, 3, z), r, d, "upper_chest")
+            for z, r, d in [(1480, 91, 82), (1493, 94, 83), (1529, 80, 73), (1532, 78, 71)]
+        ],
+        24,
+        fold,
+        warp=lambda k, t, p: p - Vector((0, 0, 14 * max(0, cos(t)) ** 4)),
+    )
     # Press studs, center seam and two flap pockets on the field shirt.
     placket = [
         (1048, 121),
@@ -476,7 +585,13 @@ def build(arm, var, paint):
         (1480, 90),
     ]
     m.loft([((0, y, z), 10, 2, trunk(z)) for z, y in placket], 8, fold)
-    for z, y in placket[1::2] + [(1029, 118)]:
+    m.loft(
+        [((0, y, 1028), r, d, "pelvis") for y, r, d in [(116, 25, 14), (123, 26, 14), (124, 20, 9)]],
+        8,
+        brass,
+        (0, 1, 0),
+    )
+    for z, y in placket[1::2]:
         m.loft(
             [((0, y + d, z), r, r, trunk(z)) for d, r in [(0, 5), (3, 5), (5, 4)]], 10, brass, (0, 1, 0)
         )
@@ -496,29 +611,41 @@ def build(arm, var, paint):
 
         for offset in (0, 1):
             rows = (
-                [(1308, 146, 37), (1325, 152, 48), (1371, 143, 48), (1383, 137, 47)]
+                [(1302, 139, 30), (1313, 144, 44), (1350, 148, 45), (1380, 136, 45)]
                 if not offset
-                else [(1352, 156, 23), (1368, 153, 51), (1384, 143, 51)]
+                else [(1351, 152, 12), (1363, 150, 47), (1382, 139, 47)]
             )
             piece(
-                [(85, y, z, r, 3.8, trunk(z)) for z, y, r in rows],
+                [(85, y, z, r, 2.5, trunk(z)) for z, y, r in rows],
                 fold if offset else cloth,
                 10,
                 lambda k, t, q: Vector(
-                    (q.x, q.y - 0.39 * (s * q.x - 85) + 0.002 * (s * q.x - 85) ** 2, q.z)
+                    (q.x, q.y - 0.422 * (s * q.x - 85) - 0.0024 * (s * q.x - 85) ** 2, q.z)
                 ),
             )
         piece(
             [
-                (48, 115, 1421, 5, 4, "upper_chest"),
-                (56, 95, 1462, 29, 4, "upper_chest"),
-                (53, 67, 1495, 37, 4, "upper_chest"),
-                (42, 56, 1532, 24, 4, "upper_chest"),
+                (71, 109, 1431, 4, 2, "upper_chest"),
+                (57, 99, 1456, 23, 3, "upper_chest"),
+                (52, 79, 1489, 33, 3, "upper_chest"),
+                (42, 68, 1521, 27, 2, "upper_chest"),
             ],
             fold,
+            warp=lambda k, t, p: Vector((p.x, p.y - 0.36 * (abs(p.x) - 53), p.z)),
+        )
+        # Belt keepers and a reinforced hem on each folded sleeve.
+        piece(
+            [
+                (94, 101, 1004, 9, 3, "pelvis"),
+                (94, 104, 1026, 9, 4, "pelvis"),
+                (94, 99, 1050, 9, 3, "pelvis"),
+            ],
+            dark,
+            6,
+            warp=lambda k, t, p: Vector((p.x, p.y - 0.44 * (abs(p.x) - 94), p.z)),
         )
         m.loft(
-            [((s * 85, 158 + d, 1363), r, r, trunk(1363)) for d, r in [(0, 5), (4, 5), (6, 3)]],
+            [((s * 85, 153 + d, 1366), r, r, trunk(1363)) for d, r in [(0, 5), (4, 5), (6, 3)]],
             10,
             brass,
             (0, 1, 0),
@@ -569,8 +696,8 @@ def build(arm, var, paint):
                     (110, -5, 351, 76, 80, shin),
                     (110, -3, 241, 63, 65, shin),
                     (110, 0, 213, 72, 73, shin),
-                    (110, 1, 193, 62, 63, shin),
-                    (110, 0, 156, 59, 60, shin),
+                    (110, 1, 196, 58, 59, shin),
+                    (110, 0, 161, 46, 47, shin),
                 ]
             ],
             16,
@@ -591,38 +718,43 @@ def build(arm, var, paint):
                 (110, 70, 33, 66, 146, foot),
             ],
             sole,
-            20,
+            18,
         )
         piece(
             [
                 (110, 70, 28, 66, 145, foot),
                 (110, 70, 49, 67, 145, foot),
-                (110, 70, 67, 65, 143, foot),
+                (110, 70, 67, 65, 142, foot),
                 (110, 58, 84, 63, 128, foot),
                 (110, 23, 107, 61, 90, blend(foot, shin, 0.36)),
                 (110, 4, 143, 60, 68, shin),
-                (110, 0, 177, 65, 69, shin),
-                (110, 0, 192, 68, 73, shin),
+                (110, 0, 177, 69, 73, shin),
+                (110, 0, 194, 71, 75, shin),
             ],
             leather,
-            20,
+            18,
         )
         for j in range(boot_start, len(m.v)):
             v = m.v[j]
+            v.x = s * 110 + (v.x - s * 110) * 0.89
+            v.y = 14 + (v.y - 14) * 0.91
+            if v.z < 100:
+                v.z *= 0.88
             if v.y > 104 and v.z <= 85:
                 m.w[j] = blend(foot, b("toes"), (v.y - 104) / 67)
         for i in range(5):
             for d in (-1, 1):
-                m.spindle(
-                    (s * 110 - 33, 128 - 14 * i, 98 + 16 * i),
-                    (s * 110 + 33, 128 - 14 * i, 98 + 16 * i + d * 13),
-                    3,
-                    3,
-                    sole,
-                    blend(foot, shin, i / 4),
-                    4,
-                    tip=0.65,
-                )
+                # Flat woven laces lie close to the curved vamp.
+                prev = None
+                for t in (-1, 0, 1):
+                    z = 100 + i * 15 + d * 6 * t
+                    y = 125 - 1.36 * (z - 100) + 0.006 * (z - 100) ** 2 - 10 * t * t
+                    row = [
+                        m.point((s * 110 + 29 * t, y, z + o), blend(foot, shin, i / 4)) for o in (-2, 2)
+                    ]
+                    if prev:
+                        m.face([*prev, *row[::-1]], sole)
+                    prev = row
     # A closer-cut field shirt and trousers. Keep the sleeve centerlines over
     # the shoulder pivots and preserve cuff clearance around the forearm.
     for vertex_id, (v, w) in enumerate(zip(m.v, m.w)):
@@ -662,6 +794,41 @@ def build(arm, var, paint):
         for i, target in smooth.items():
             if m.v[i].z > 1300:
                 m.v[i] = m.v[i].lerp(target, 0.42)
+    # Diagonal compression folds bunch above the belt, cuffs and knees.
+    for v in m.v[garment_start:]:
+        x, y, z = v
+        if abs(x) < 170 and 1055 < z < 1260:
+            v.y += sin(z * 0.143 + x * 0.041 + sin(x * 0.052)) * 5.4 * exp(-(((z - 1108) / 62) ** 2))
+        if 186 < z < 765:
+            v.y += (
+                sin(z * 0.132 + x * 0.037)
+                * 3.5
+                * (exp(-(((z - 492) / 71) ** 2)) + exp(-(((z - 232) / 55) ** 2)))
+            )
+    # Diffuse sharp ridges around knee and ankle folds without smoothing
+    # across the waist or the top edge of the boots.
+    for face in m.faces:
+        if not all(193 < m.v[i].z < 628 for i in face):
+            continue
+        for j, i in enumerate(face):
+            neighbor.setdefault(i, set()).update([face[j - 1], face[(j + 1) % len(face)]])
+    for _ in range(2):
+        updates = {}
+        for i, adj in neighbor.items():
+            v = m.v[i]
+            if 200 < v.z < 569:
+                target = sum((m.v[j] for j in adj), Vector()) / len(adj)
+                target.z = v.z
+                updates[i] = v.lerp(target, 0.25)
+        for i, v in updates.items():
+            m.v[i] = v
+    # The shoulders compress into the cap of each sleeve.
+    for j in neighbor:
+        v = m.v[j]
+        if v.z > 1412:
+            v.z += 10 * exp(-(((v.z - 1452) / 31) ** 2))
+        if 1200 < v.z < 1296:
+            v.z += 0.14 * (abs(v.x) - 255)
     # A shared cloth projection avoids resetting weave density at the leg outlets.
     corner = 0
     for face, material in zip(m.faces, m.ids):

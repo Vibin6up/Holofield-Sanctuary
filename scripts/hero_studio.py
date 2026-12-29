@@ -30,8 +30,8 @@ def pose(arm, human, index=0):
 
     # In this +Y bind pose positive X closes the jaw. Start relaxed.
     turn("jaw", x, 0)
-    turn("eye_L", z, -3 if human else -2)
-    turn("eye_R", z, 3 if human else 2)
+    turn("eye_L", z, -3 if human else [-6, 2, -5, -8][index])
+    turn("eye_R", z, 3 if human else [-2, 6, -1, -4][index])
     if human:
         turn("head", y, 6)
         turn("neck", z, 14)
@@ -48,28 +48,29 @@ def pose(arm, human, index=0):
         turn("index_tip_R", x, 4)
         turn("index_R", x, 1)
         turn("fingers_R", x, 1)
-        turn("thigh_R", x, -3)
-        turn("shin_R", x, 1)
-        turn("foot_R", x, -5)
-        turn("toes_R", x, 7)
+        turn("thigh_R", x, -4)
+        turn("shin_R", x, 3)
+        turn("foot_R", x, 1)
+        turn("toes_R", x, 0)
         return
 
-    lean = [63, 67, 69, 71][index]
-    turn("spine_01", x, -28)
-    turn("spine_02", x, -24)
-    turn("chest", x, 52 - lean)
-    turn("neck", x, 32)
-    turn("head", x, lean - 35, [-7, 9, -12, 5][index])
+    lean = [92, 87, 96, 90][index]
+    turn("pelvis", x, -53)
+    turn("spine_01", x, -16)
+    turn("spine_02", x, -13)
+    turn("chest", x, 82 - lean)
+    turn("neck", x, 42)
+    turn("head", x, lean - [48, 41, 49, 46][index], [-19, 1, -25, -19][index])
     for sign, side in [(-1, "_L"), (1, "_R")]:
         # Flex within the signed elbow/knee limits. The bind limbs are bent already.
-        hip = [39, 42, 46, 51][index]
+        hip = [63, 60, 64, 61][index]
         turn("thigh" + side, x, hip)
         turn("shin" + side, x, -10)
-        turn("foot" + side, x, 10 - hip)
-        turn("toes" + side, x, -4)
-        turn("upperarm" + side, x, lean - 10, sign * [18, 22, 18, 26][index] + (4 if index == 1 else 0))
+        turn("foot" + side, x, 68 - hip)
+        turn("toes" + side, x, -15)
+        turn("upperarm" + side, x, lean - 10, sign * [21, 25, 19, 26][index])
         turn("forearm" + side, x, 9)
-        turn("hand" + side, x, 7)
+        turn("hand" + side, x, -4)
         turn("fingers" + side, x, -10)
         turn("thumb" + side, y, -sign * 21)
         turn("tuft" + side, y, sign * (4 + index))
@@ -81,7 +82,119 @@ def pose(arm, human, index=0):
             [4, -9, -19, -14, 9, 18, 26],
         )[index]
     ):
-        turn("tail_%02d" % (i + 1), x, angle, [6, -4, 6, -7][index])
+        turn("tail_%02d" % (i + 1), x, angle + (50 if i == 0 else 0), [6, -4, 6, -7][index])
+
+
+def fit_branches(arm, mesh, index):
+    """Fit the two studio crossbars, then hold them fixed through digit release.
+
+    Distances are in armature space, transverse to each bar's X axis. The
+    closest point on any projected triangle is on an edge unless inside it.
+    """
+    import numpy as np
+
+    def evaluated():
+        bpy.context.view_layer.update()
+        ob = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        points = np.empty(3 * len(ob.data.vertices), dtype="f")
+        ob.data.vertices.foreach_get("co", points)
+        return points.reshape(-1, 3)[:, 1:].astype(float)
+
+    points = evaluated()
+    faces = np.array([f.vertices[:] for f in mesh.data.polygons])
+    groups = np.array(
+        [
+            mesh.vertex_groups[max(v.groups, key=lambda g: g.weight).group].name
+            for v in mesh.data.vertices
+        ]
+    )
+
+    def patch(prefixes, side):
+        mask = np.isin(groups, [p + "_" + side for p in prefixes])
+        return faces[mask[faces].any(axis=1)]
+
+    def clearance(triangles, centers):
+        q = points[triangles]
+        a = q.reshape(-1, 2)
+        d = np.roll(q, -1, axis=1).reshape(-1, 2) - a
+        delta = centers[:, None, :] - a
+        cross = (delta[:, :, 0] * d[:, 1] - delta[:, :, 1] * d[:, 0]).reshape(len(centers), -1, 3)
+        inside = (cross.min(axis=2) > 0) | (cross.max(axis=2) < 0)
+        t = np.clip((delta * d).sum(axis=2) / np.maximum((d * d).sum(axis=1), 1e-16), 0, 1)
+        dist = np.linalg.norm(delta - t[:, :, None] * d, axis=2).min(axis=1)
+        return np.where(inside.any(axis=1), 0, dist)
+
+    bars = []
+    for front in (True, False):
+        pads = ("hand",) if front else ("foot",)
+        tips = ("fingers",) if front else ("toes",)
+        all_parts = pads + tips + (("thumb",) if front else ())
+        patches = [patch(all_parts, s) for s in ("L", "R")]
+        ends = points[patch(tips, "L")].reshape(-1, 2)
+        origin = np.array([ends[:, 0].max(), ends[:, 1].min()]) + (
+            [-0.019, 0.014] if front else [-0.035, -0.026]
+        )
+        desired = 0.010 if front else 0.028
+        offsets = np.mgrid[-6:7, -6:7].reshape(2, -1).T
+        for step in (0.001, 0.00016):
+            centers = origin + offsets * step
+            r = np.minimum(*[clearance(p, centers) for p in patches])
+            palm = clearance(patch(pads, "L"), centers)
+            tip = clearance(patch(tips, "L"), centers)
+            loss = (
+                palm
+                + tip
+                - 2 * r
+                + 0.25 * abs(r - desired)
+                + 0.04 * np.linalg.norm(centers - origin, axis=1)
+            )
+            best = loss.argmin()
+            origin = centers[best]
+        radius = r[best]
+        assert radius > (0.005 if front else 0.018)
+        print(
+            "Perch",
+            index,
+            *origin,
+            radius,
+            "pad and claw gap (mm)",
+            1000 * (palm[best] - radius),
+            1000 * (tip[best] - radius),
+        )
+        bars.append((origin, radius, patches))
+    claws = []
+    for tip in ("fingers", "toes"):
+        for side in ("L", "R"):
+            tris = patch((tip,), side)
+            # The distal third of each digit group, clear of the palm web.
+            heights = points[tris, 1].mean(axis=1)
+            claws.append(tris[heights <= np.quantile(heights, 0.33)])
+    controls = []
+    for name, angle in (("fingers", 31), ("toes", 26)):
+        for side in ("L", "R"):
+            bone = arm.pose.bones[name + "_" + side]
+            frame = bone.bone.matrix_local.to_quaternion()
+            axis = frame.inverted() @ Vector((1, 0, 0))
+            controls.append((bone, bone.rotation_quaternion.copy(), axis, angle))
+    for fraction in (0, 0.25, 0.5, 0.75, 1, 0):
+        for bone, rest, axis, angle in controls:
+            bone.rotation_quaternion = rest @ Quaternion(axis, radians(angle * fraction))
+        points = evaluated()
+        gaps = [
+            1000 * (clearance(tris, center[None, :])[0] - radius)
+            for center, radius, parts in bars
+            for tris in parts
+        ]
+        print("Release", index, fraction, "hand L/R foot L/R (mm)", *gaps, flush=True)
+        assert min(gaps) > -0.1
+        distal = [
+            1000 * (clearance(tris, bars[idx // 2][0][None, :])[0] - bars[idx // 2][1])
+            for idx, tris in enumerate(claws)
+        ]
+        print("Distal", index, fraction, *distal, flush=True)
+        if fraction == 0:
+            assert max(map(abs, gaps)) < 0.1
+    return [(Vector((0, *center)), radius) for center, radius, _ in bars]
 
 
 def studio(out, arms, human):
@@ -90,6 +203,7 @@ def studio(out, arms, human):
     scene.cycles.device = "CPU"
     scene.cycles.samples = 20
     scene.cycles.max_bounces = 3
+    scene.cycles.transparent_max_bounces = 16
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
     scene.cycles.denoising_use_gpu = False
@@ -150,10 +264,10 @@ def studio(out, arms, human):
         for side in (-1, 1):
             glint = obj(bpy.data.lights.new("Softbox", "AREA"))
             glint.data.shape = "DISK"
-            glint.data.size = 0.11
+            glint.data.size = 0.095
             glint.location = (side * 0.72, 0.61, 0.55)
             glint.rotation_euler = Vector((0, -0.61, -0.23)).to_track_quat("-Z", "Y").to_euler()
-            glint.data.energy = 2.15
+            glint.data.energy = 2.85
 
     def render(label, center, angle, width, w, h):
         camera.data.ortho_scale = width
@@ -169,9 +283,9 @@ def studio(out, arms, human):
     def group(posed):
         n = len(arms)
         for i, arm in enumerate(arms):
-            arm.rotation_euler.z = radians(20 if not posed else 33)
+            arm.rotation_euler.z = radians(20 if not posed else 33 if human else [38, 27, 41, 32][i])
             arm.location.x = ((n - 1) * 0.5 - i) * (0.475 if posed else 0.337)
-            arm.location.z = 0
+            arm.location.z = 0 if human else 0.006
             if posed:
                 bpy.context.view_layer.update()
                 mesh = next(o for o in arm.children if "Body" in o.name)
@@ -184,7 +298,7 @@ def studio(out, arms, human):
                     )
 
                 if human:
-                    # Balance the pelvis over the planted sole and the pushing toe.
+                    # Balance the pelvis over both planted soles.
                     # Keep the free joint in charge, leaving limb lengths unchanged.
                     root = arm.pose.bones["pelvis"]
                     root.rotation_mode = "QUATERNION"
@@ -209,53 +323,59 @@ def studio(out, arms, human):
                     print("Tail clearance", clearance)
                     assert clearance > 0
 
-                    # Fit a studio-only branch to the evaluated curled hands.
-                    def support(prefixes, dy, dz, radius):
-                        import math
+                    (a, r), (b, t) = fit_branches(arm, mesh, i)
+                    bark = bpy.data.materials.new("Bark")
+                    bark.use_nodes = True
+                    tree = bark.node_tree
+                    bsdf = tree.nodes.get("Principled BSDF")
+                    noise = tree.nodes.new("ShaderNodeTexNoise")
+                    noise.inputs["Scale"].default_value = 12
+                    noise.inputs["Detail"].default_value = 5
+                    noise.inputs["Roughness"].default_value = 0.72
+                    ramp = tree.nodes.new("ShaderNodeValToRGB")
+                    ramp.color_ramp.elements[0].position = 0.32
+                    ramp.color_ramp.elements[0].color = (0.021, 0.013, 0.008, 1)
+                    ramp.color_ramp.elements[1].position = 0.68
+                    ramp.color_ramp.elements[1].color = (0.255, 0.178, 0.108, 1)
+                    bump = tree.nodes.new("ShaderNodeBump")
+                    bump.inputs["Distance"].default_value = 0.002
+                    tree.links.new(noise.outputs[0], ramp.inputs[0])
+                    tree.links.new(noise.outputs[0], bump.inputs["Height"])
+                    tree.links.new(ramp.outputs[0], bsdf.inputs["Base Color"])
+                    tree.links.new(bump.outputs[0], bsdf.inputs["Normal"])
 
-                        groups = {g.index for g in obj.vertex_groups if g.name.startswith(prefixes)}
-                        pts = [
-                            v.co
-                            for v in obj.data.vertices
-                            if any(g.group in groups and g.weight > 0.25 for g in v.groups)
-                        ]
-                        y = sum(p.y for p in pts) / len(pts) + dy
-                        z = min(p.z for p in pts) + dz
-                        r = min(math.hypot(p.y - y, p.z - z) for p in pts)
-                        r = min(r, radius)
-                        bpy.ops.mesh.primitive_cylinder_add(vertices=36, radius=r, depth=0.258)
-                        log = bpy.context.object
-                        log.parent = arm
-                        log.location = (0, y, z)
-                        log.rotation_euler.y = radians(90)
-                        bark = bpy.data.materials.new("Perch")
-                        bark.diffuse_color = (0.12, 0.064, 0.035, 1)
-                        log.data.materials.append(bark)
-                        print("Perch", i, y, z, r)
-                        return z - r
-
-                    low = support(("hand_", "fingers_", "thumb_"), -0.015, 0.004, 0.025)
-                    rear = support(("foot_", "toes_"), 0.0, -0.021, 0.03)
-                    # Join the two rungs, with supports extending to the floor.
-                    arm.location.z = -min(rear, low)
-                    bars = [o for o in arm.children if o.name.startswith("Cylinder")]
-                    a, b = [o.location.copy() for o in bars]
-                    for sign in (-1, 1):
-                        bpy.ops.mesh.primitive_cylinder_add(
-                            vertices=24, radius=0.008, depth=(a - b).length
+                    def limb(start, end, r1, r2):
+                        bpy.ops.mesh.primitive_cone_add(
+                            vertices=48, radius1=r1, radius2=r2, depth=(end - start).length
                         )
-                        post = bpy.context.object
-                        post.parent = arm
-                        post.location = (a + b) * 0.5 + Vector((sign * 0.114, 0, 0))
-                        post.rotation_euler = (a - b).to_track_quat("Z", "Y").to_euler()
-                        post.data.materials.append(bars[0].data.materials[0])
+                        log = bpy.context.object
+                        log.name = "Cylinder_branch"
+                        log.parent = arm
+                        log.location = (start + end) * 0.5
+                        log.rotation_euler = (end - start).to_track_quat("Z", "Y").to_euler()
+                        log.data.materials.append(bark)
+
+                    # Forked perch on a broad stump. Only present in the studio.
+                    base = Vector((0, b.y + 0.033, min(b.z - t, a.z - r) - 0.041))
+                    arm.location.z = -base.z
+                    for center, radius in ((a, r), (b, t)):
+                        span = Vector((0.138 if center is a else 0.096, 0, 0))
+                        limb(center - span, center + span, radius, radius)
+                    limb(base, Vector((0, base.y, b.z - 0.026)), 0.081, 0.055)
+                    limb(base + Vector((0, 0, 0.023)), a, 0.034, r * 0.86)
+                    bpy.context.view_layer.update()
+                    actor = mesh.name.split("_")[1]
+                    focus = arm.matrix_world @ arm.pose.bones["head"].tail
+                    render(
+                        actor + "_perched", focus - Vector((0, 0, 0.044)), (0, 5, 0.39), 0.218, 580, 518
+                    )
                     if i == 0:
                         bpy.context.view_layer.update()
                         render(
                             "perch_side",
-                            arm.location + Vector((-0.04, 0.05, 0.155)),
-                            (-4, -2.6, 0.25),
-                            0.75,
+                            arm.location + Vector((-0.04, 0.05, 0.13)),
+                            (-4, -3.05, 0.69),
+                            0.795,
                             1040,
                             648,
                         )
@@ -264,11 +384,11 @@ def studio(out, arms, human):
         else:
             render(
                 label + ("_posed" if posed else ""),
-                (0.033 if posed else 0, 0, 0.22 if posed else 0.21),
-                (0, 8, 0.72),
-                max(0.72 if posed else 0.53, n * (0.523 if posed else 0.358)),
-                max(720, 448 * n),
-                720 if n < 3 else 648,
+                (0.035 if posed else 0, 0, 0.168 if posed else 0.214),
+                (0, 8, 1.33 if posed else 0.72),
+                max(0.72 if posed else 0.53, n * (0.529 if posed else 0.358)),
+                max(720, 562 * n),
+                720 if n < 3 else 637 if posed else 775,
             )
 
     if human:
@@ -299,6 +419,10 @@ def studio(out, arms, human):
         block.value = 0
     for i, arm in enumerate(arms):
         pose(arm, human, i)
+        if not human:
+            face = next(o for o in arm.children if o.name.startswith("head_mesh"))
+            key, amount = [("loving", 0.16), ("scared", 0.27), ("happy", 0.25), ("loving", 0.11)][i]
+            face.data.shape_keys.key_blocks["expr_" + key].value = amount
     if human:
         body = next(o for o in arm.children if "Body" in o.name)
         body.data.shape_keys.key_blocks["grip_L_100"].value = 1
@@ -320,6 +444,10 @@ def studio(out, arms, human):
         for other in arms:
             other.location.x = 5
         arm.location = (0, 0, 0)
+        if not human:
+            face = next(o for o in arm.children if o.name.startswith("head_mesh"))
+            for block in face.data.shape_keys.key_blocks[1:]:
+                block.value = 0
         arm.rotation_euler.z = 0
         for b in arm.pose.bones:
             b.matrix_basis = b.matrix_basis.Identity(4)

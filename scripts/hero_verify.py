@@ -84,16 +84,21 @@ def check(path, human):
         return base
 
     bones = [doc["nodes"][i]["name"] for i in doc["skins"][0]["joints"]]
+    # Blender 4.2 can export white unit sheen despite a tiny BSDF weight.
+    # That washes out dark coats and indigo panels on a GLB round trip.
+    cards = ("ponytail01", "eyebrow001") if human else ("fans", "guard", "ruff", "whisker")
+    materials = {m["name"].rsplit("_", 1)[-1]: m for m in doc["materials"]}
+    for material in materials.values():
+        assert "KHR_materials_sheen" not in material.get("extensions", {})
+    for suffix in cards:
+        m = materials[suffix]
+        assert m.get("alphaMode") == "BLEND" and m.get("doubleSided")
     if human:
-        for suffix in ("ponytail01", "eyebrow001"):
-            m = next(m for m in doc["materials"] if m["name"] == "caregiver_" + suffix)
-            assert m.get("alphaMode") == "BLEND" and m.get("doubleSided")
+        assert "nail" in materials
     else:
-        assert {"fans", "nose", "skin", "muzzle"} <= {m["name"].split("_")[-1] for m in doc["materials"]}
+        assert {"fans", "nose", "skin", "muzzle"} <= materials.keys()
         for material in doc["materials"]:
             suffix = material["name"].split("_")[-1]
-            if suffix == "fans":
-                assert material.get("alphaMode") == "BLEND" and material.get("doubleSided")
             if suffix not in ("nose", "skin", "muzzle"):
                 continue
             pbr = material["pbrMetallicRoughness"]
@@ -154,10 +159,11 @@ def check(path, human):
     assert 12000 <= total <= 25000 if human else 8000 <= total <= 15000
     stage = Usd.Stage.Open(str(path.with_suffix(".usdc")))
     assert UsdGeom.GetStageMetersPerUnit(stage) == 1
-    if human:
-        for suffix in ("ponytail01", "eyebrow001"):
-            shader = stage.GetPrimAtPath("/root/_materials/caregiver_" + suffix + "/Principled_BSDF")
-            assert shader.GetAttribute("inputs:opacity").GetConnections()
+    for suffix in cards:
+        shader = stage.GetPrimAtPath(
+            "/root/_materials/" + materials[suffix]["name"] + "/Principled_BSDF"
+        )
+        assert shader.GetAttribute("inputs:opacity").GetConnections()
     names = set()
     tex = set()
     skel = next(UsdSkel.Skeleton(p) for p in stage.Traverse() if p.IsA(UsdSkel.Skeleton))

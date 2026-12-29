@@ -76,11 +76,11 @@ class Paint:
             )
             iris = strands[:, :, None] * color
             iris *= np.clip((0.75 - r) * 17, 0.07, 1)[:, :, None]
-            iris[r < (0.36 if self.name == "caregiver" else 0.455)] = dark
+            iris[r < (0.36 if self.name == "caregiver" else 0.395)] = dark
             rgb = np.where(
                 ((r < 0.755) & (abs(u) < 1.57))[:, :, None],
                 iris,
-                [0.51, 0.465, 0.4] if self.name == "caregiver" else [0.205, 0.139, 0.095],
+                [0.51, 0.465, 0.4] if self.name == "caregiver" else [0.147, 0.094, 0.065],
             )
             if self.name == "caregiver":
                 rgb += (0.13 * np.exp(-((u - 0.124) ** 2 + (v - 0.14) ** 2) / 0.0032))[:, :, None]
@@ -90,7 +90,19 @@ class Paint:
             if kind == "skin":
                 field = noise * 0.044
             elif kind == "cloth":
+                rough = 0.82
+                shader.inputs["Specular IOR Level"].default_value = 0.21
+
                 field = noise * 0.070 + 0.048 * np.sin(x * TAU * size / 4) * np.sin(y * TAU * size / 4)
+                # Faint double-needle topstitching along the panel edges.
+                hem = np.minimum(y, 1 - y)
+                field += 0.10 * (np.cos(118 * TAU * x) > 0.05) * np.exp(-(((hem - 0.024) / 0.004) ** 2))
+                field -= 0.085 * np.exp(-(((hem - 0.015) / 0.009) ** 2))
+                fold = np.sin(13 * x + 7 * y) + 0.33 * np.cos(21 * x - 6 * y)
+                if key == "canvas":
+                    field = noise * 0.061 + 0.024 * fold
+                elif key == "field":
+                    field += 0.018 * np.sin(49 * y + 3 * fold) + 0.026 * fold
             else:
                 # Anisotropic multi-scale streaks, broken along the hair shaft.
                 field = np.zeros_like(x)
@@ -118,12 +130,32 @@ class Paint:
                     # Mottled dark tips over a warm undercoat.
                     islands = np.sin(72 * x + 3 * np.cos(y * 19)) + np.sin(53 * y + np.sin(43 * x) * 3)
                     field += 0.13 * islands + 0.15 * np.sin(129 * y + islands * 3 + field * 8)
-                shader.inputs["Sheen Weight"].default_value = 0.022 if kind == "face" else 0.065
+
+            if kind in ("face", "coat", "agouti", "tail"):
+                shader.inputs["Specular IOR Level"].default_value = 0.14
+                rough = 0.78
+                field += 0.12 * noise
+                if kind == "agouti":
+                    field *= 0.68
             rgb = (1 + field[:, :, None]) * color
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
                 rgb *= 1 + (0.22 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
                 rgb = rgb * (1 - belly[:, :, None]) + self.belly * ((1 + field) * belly)[:, :, None]
+                band = 0.5 + 0.5 * np.sin(58 * y + 2 * np.sin(18 * x) + field * 2.9 + np.sin(77 * x))
+                rgb = rgb * (0.57 + 0.59 * band[:, :, None])
+                ruff = np.clip((y - 0.47 + field * 0.13) * 3.9, 0, 1)
+                rgb = rgb * (1 - 0.62 * ruff[:, :, None])
+            if kind in ("agouti", "coat"):
+                silver = np.clip((field - 0.13) * 1.9, 0, 1)
+                if kind == "coat":
+                    silver *= 1 - 0.85 * ruff
+                rgb = rgb * 0.82 + silver[:, :, None] * [0.174, 0.185, 0.196]
+                if kind == "agouti":
+                    # Feather the dark upper sleeve into the chest and rump.
+                    fade = np.clip((y + 0.125 * field) * 2.4, 0, 1)
+                    rgb = rgb * (0.28 + 0.68 * fade[:, :, None]) + np.array(color) * 0.15
+                    rgb *= 1 - 0.35 * np.clip((y - 0.76) * 4, 0, 1)[:, :, None]
             if kind == "tail":
                 f = np.clip(
                     2.0
@@ -146,20 +178,25 @@ class Paint:
                 fuzz = field * 0.018 + 0.004 * np.sin(65 * x + 4 * np.sin(11 * y))
                 sw = 0.008 * np.sin(23 * y + self.star * 50)
                 star = np.clip(
-                    (self.star * (1 - ((y - 0.694) * 6.7) ** 2) + fuzz - np.abs(dx + sw)) * 43, 0, 1
+                    (self.star * (1 - ((y - 0.656) * 11.1) ** 2) + fuzz - np.abs(dx + sw)) * 43, 0, 1
                 )
                 orbit = np.exp(-(((u - 0.064) / 0.069) ** 2) - ((y - 0.475) / 0.158) ** 2)
                 temple = np.exp(-(((u - 0.184) / 0.077) ** 2) - ((y - 0.38) / 0.32) ** 2)
-                rgb *= (1 - 0.82 * orbit + 0.59 * temple)[:, :, None]
-                skin = np.clip((0.108 - np.hypot(dx, (y - 0.235) * 0.47) + fuzz * 0.42) * 29, 0, 1)
+                rgb *= (1 - 0.82 * orbit + (1.12 if self.name == "luna" else 0.59) * temple)[:, :, None]
+                skin = np.clip((0.089 - np.hypot(dx, (y - 0.235) * 0.59) + fuzz * 0.42) * 29, 0, 1)
                 rgb = (
                     rgb * (1 - skin[:, :, None])
-                    + np.array([0.154, 0.075, 0.054]) * ((1 + 0.15 * field) * skin)[:, :, None]
+                    + np.array([0.184, 0.119, 0.092]) * ((1 + 0.15 * field) * skin)[:, :, None]
                 )
-                rgb = rgb * (1 - star[:, :, None]) + (0.73 * (1 + field) * star)[:, :, None]
+                brow = np.exp(-(((u - 0.065) / 0.055) ** 2) - ((y - 0.58) / 0.042) ** 2)
+                chin = np.exp(-((u / 0.07) ** 2) - ((y - 0.14) / 0.056) ** 2)
+                rgb += (((0.173 if self.name == "luna" else 0.108) * brow + 0.165 * chin) * (1 + field))[
+                    :, :, None
+                ] * [1, 0.75, 0.52]
+                rgb = rgb * (1 - star[:, :, None]) + (0.62 * (1 + field) * star)[:, :, None]
             group = (kind, size, rough)
             if group not in self.maps:
-                dy, dx = np.gradient(field)
+                dy, dx = np.gradient(field * (0.29 if kind in ("face", "coat", "agouti", "tail") else 1))
                 n = np.stack((-dx, -dy, np.ones_like(x)), axis=2)
                 n = 0.5 + 0.5 * n / np.linalg.norm(n, axis=2, keepdims=True)
                 prefix = f"{self.name}_{kind}{size}_{round(rough * 100)}"
@@ -167,7 +204,14 @@ class Paint:
                     bitmap(self.path / (prefix + "_n.png"), n, True),
                     bitmap(
                         self.path / (prefix + "_r.png"),
-                        np.repeat((rough - 0.24 * field)[:, :, None], 3, axis=2),
+                        np.repeat(
+                            (
+                                rough
+                                - (0.085 if kind in ("coat", "agouti", "tail", "face") else 0.24) * field
+                            )[:, :, None],
+                            3,
+                            axis=2,
+                        ),
                         True,
                     ),
                 )
@@ -445,16 +489,16 @@ def digits(m, s, side, skin, nail, foot=False):
             x = 30 + 5.0 * i
             p = (s * x, 26, 9.5)
             q = (s * x, 44, 8)
-            r = (s * (x + 1), 61 - 2.3 * (i - 2) ** 2, 3.5)
+            r = (s * (x + 1), 60 - 2.3 * (i - 2) ** 2, -1.7)
             if i == 0:
                 p, q, r = (s * 33, 19, 10), (s * 24, 31, 8), (s * 21, 39, 4.3)
         else:
             x = 92 + 4.8 * i
             p = (s * x, 68, 178 + 0.7 * (i - 2) ** 2)
             q = (s * (x + 2), 82 - 0.7 * (i - 2) ** 2, 169 + 1.2 * (i - 2) ** 2)
-            r = (s * (x + 3), 85 - 1.1 * (i - 2) ** 2, 154 + 1.55 * (i - 2) ** 2)
+            r = (s * (x + 3), 78.5 - 1.1 * (i - 2) ** 2, 154 + 1.55 * (i - 2) ** 2)
             if i == 0:
-                p, q, r = (s * 99, 64, 184), (s * 89, 71, 176), (s * 86, 72, 167)
+                p, q, r = (s * 99, 64, 184), (s * 90, 62, 176), (s * 88, 54, 166)
         p, q, r = map(Vector, (p, q, r))
         m.loft(
             [
@@ -462,7 +506,7 @@ def digits(m, s, side, skin, nail, foot=False):
                 (p.lerp(q, 0.42), radius * 1.13, radius * 1.17, blend(palm, bone_name, 0.57)),
                 (q, radius, radius, bone_name),
                 (
-                    q.lerp(r, 0.53) + Vector((0, 1.1 if not foot else 0, 1)),
+                    q.lerp(r, 0.53) + Vector((0, 2.3 if not foot else 1.7, 1.75)),
                     radius * 0.89,
                     radius * 0.92,
                     bone_name,

@@ -38,12 +38,15 @@ done
 
 ## Refinement pass • 28 December 2026
 
-Baseline commit 63f8e1cf6b08073d9acc02c4ad2f1851a5ccdcc1. Keep the original rig schema unchanged. The Blender studio checks every posed hinge against its signed range, ball rotation against its cone and each local quaternion against its rest frame. The mouth rests closed. The positive-X jaw limit points toward closure in the authored frame. An open-jaw physics motion still needs separate validation.
+Realism pass from d164024f82186c03b315bd8883ddfac6dbb57eb4. Keep the original rig schema unchanged. The Blender studio checks every posed hinge against its signed range, ball rotation against its cone and each local quaternion against its rest frame. The mouth rests closed. The positive-X jaw limit points toward closure in the authored frame. An open-jaw physics motion still needs separate validation.
 
 | Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo, Pip, Kiki and Luna each | 6,690 | 6,408 | 516 | 14,130 | 256 × 12, 512 × 11, 1024 × 3 |
-| Caregiver | 9,038 | 14,822 | 516 | 24,892 | 512 × 9, 1024 × 5, 2048 × 2 |
+| Momo | 7,694 | 6,167 | 516 | 14,893 | 256 × 9, 512 × 14, 1024 × 3 |
+| Pip | 7,694 | 6,218 | 516 | 14,944 | 256 × 9, 512 × 14, 1024 × 3 |
+| Kiki | 7,694 | 6,199 | 516 | 14,925 | 256 × 9, 512 × 14, 1024 × 3 |
+| Luna | 7,694 | 6,220 | 516 | 14,946 | 256 × 9, 512 × 14, 1024 × 3 |
+| Caregiver | 9,022 | 14,822 | 516 | 24,876 | 512 × 9, 1024 × 5, 2048 × 2 |
 
 ### Driving the controls
 
@@ -61,6 +64,10 @@ The four bodies vary in girth, facial contour, coat, ear span and tail tip. The 
 
 All 14 Stage S2 tests passed in the character checkout. The separate verifier checks both exports for weighted joints, separate eye ownership, first-person flags, morph names, isolated face orientation at 25, 50, 75 and 100 percent, and grip side and edge lengths. It checks GLB nose, lip and skin roughness separately. Final CPU checks also included the scene animation binding in the integration checkout.
 
-Three critics rescored the exported characters and still noted angular fingertips, a stiff shirt collar and sleeves, forefoot-heavy balance, bright cheek hairs and imperfect toe wrapping. The mesh uses overlapping cloth and alpha cards. No watertightness, physical grasp, open jaw, live Isaac playback, real-time memory or photorealism claim is implied.
+The studio poses rotate the pelvis to bring the torso near horizontal. Each animal has its own eye, head, tail and expression settings. See `pose` in scripts/hero_studio.py. The grip diagnostic fits transverse cylinders to the deformed palm and sole geometry once per animal. It holds the cylinders fixed for five finger and toe angles, then returns to the closed pose. The log gives the minimum projected triangle clearance in millimetres for each limb and a separate diagnostic for the lowest third of the digit triangles. It tests geometric clearance in this pose only. It does not measure contact force, friction or motion in Isaac.
+
+The coat uses alpha-mapped curved layers with separate root, band and tip pigmentation. The verifier checks opacity in both exports. Blender 4.2.23 exported a white sheen factor of 1 even with low shader weights. The builder leaves that extension off and uses baked coat color, normals and roughness. The caregiver’s nails inherit the local skin weights, with a rigid fit at each finger curl sample to limit distortion. Both heels stay down in the studio point.
+
+The three critics identified angular fingertips, stiff garment panels and visible fur transitions in close views. The mesh uses overlapping cloth and alpha cards. No watertightness, physical grasp, open jaw, live Isaac playback, real-time memory or photorealism claim is implied.
 
 Compared the generated caregiver against publisher descriptions for [three](https://mint.gg/free-3d-models/brazilian-woman-character) [finished](https://mint.gg/free-3d-models/realistic-young-black-woman) [alternatives](https://mint.gg/free-3d-models/realistic-middle-aged-woman). Their single-mesh listings did not establish separate gaze, pointing or expression controls. No Mint files were used. Tested several CC0 complexions and rendered ponytail01, bob02, braid01, long01 and short02 on the same head. The ponytail exposes both eyes and keeps the hair away from the front collar.
