@@ -55,6 +55,20 @@ USD crates and `manifest.json` go in `assets/generated/animations`.
   a ball joint to its MJCF cone. These files are for skeletal playback.
   Live physics control still needs its own axis conversion and collision checks.
 
+## Mouth and food contacts
+
+The marmoset head uses jaw weights across the lip edges, dark oral lining
+and chin hair. Both calls use only the existing jaw joint for mouth opening.
+The contact check requires the revised marmoset heroes with the oral
+material subset. Older hero meshes can still bind the clips but will not
+show the revised lip opening.
+
+The wrist targets for `forage_eat` follow a common fruit center in the
+skeleton frame. The nominal diameter is 32 mm for Momo. Scale this reference
+by the same factor as the character. No prop or attachment is included in
+the animation. The lift leads into three short bites around frames 15, 22
+and 29.
+
 ## Checks
 
 The exporter checks every sample for the reference joint order, frame grid,
@@ -68,7 +82,10 @@ Run `.venv-sanctuary/bin/python scripts/check_motion_contacts.py` to check
 the skinned hero surfaces on an in-memory USD stage. Supply the same
 `--assets` directory as the exporter. The checks cover takeoff drift, landing
 order and descent, sleep support, bound suspension, crawl clearance, grip depth, boot
-support and kneeling. The 1 mm contact tolerance accounts for the finite vertex
+support and kneeling. They also check lip opening and closing during
+calls, inward finger and toe placement during feeding, relative
+forepaw and hind-foot travel during the walk, and claw travel
+at the vertical grip plane. The 1 mm contact tolerance accounts for the finite vertex
 sampling and interpolation at loop seams. Support distances are measured
 on the visible mesh. They do not predict forces or runtime collisions.
 
