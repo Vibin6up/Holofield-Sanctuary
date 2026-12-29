@@ -36,27 +36,33 @@ done
 .venv-sanctuary/bin/pytest -v
 ```
 
-## Refinement pass • 28 December 2026
+## Refinement pass • 29 December 2026
 
 Realism pass from d164024f82186c03b315bd8883ddfac6dbb57eb4. Keep the original rig schema unchanged. The Blender studio checks every posed hinge against its signed range, ball rotation against its cone and each local quaternion against its rest frame. The mouth rests closed. The positive-X jaw limit points toward closure in the authored frame. An open-jaw physics motion still needs separate validation.
 
 | Character | Body | Head with hair | Each eye | Total triangles | Maps by width |
 |---|---:|---:|---:|---:|---|
-| Momo | 7,972 | 6,018 | 360 | 14,710 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Pip | 8,028 | 6,018 | 360 | 14,766 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Kiki | 7,980 | 6,018 | 360 | 14,718 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
-| Luna | 7,952 | 6,018 | 360 | 14,690 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Momo | 8,212 | 5,998 | 360 | 14,930 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Pip | 8,268 | 5,998 | 360 | 14,986 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Kiki | 8,220 | 5,998 | 360 | 14,938 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
+| Luna | 8,192 | 5,998 | 360 | 14,910 | 128 × 1, 256 × 15, 512 × 11, 1024 × 6 |
 | Caregiver | 9,022 | 14,822 | 516 | 24,876 | 512 × 9, 1024 × 5, 2048 × 2 |
+
+### Baking the sculpt and fur
+
+The regular marmoset build runs the bake on the CPU with no external sculpt files. `hero_relief.py` smooths and displaces small batches of triangular patches over the face, tongue, trunk, limbs and digits. Each patch retains its parent UV correspondence. Only the change in surface normals relative to the smooth reference and a small cavity tint transfer to the maps. This avoids imprinting the low-resolution triangle boundaries in grazing light.
+
+`hero_fur.py` traces curved fibres at twice the output width and height, resolving the upper strand at crossings before filtering. The surface shader uses this field for pigment, roughness and normal variation. Short tapered cards still shape the silhouette. Keep the texture names stable for the Sanctuary fur overrides. No high-resolution geometry or extra texture slots ship with the models.
 
 ### Facial proportions and articulation
 
-The four marmosets retain their 40 original bind transforms. The scalp slopes back above the eye sockets and the muzzle projects forward. The iris uses a frontal projection at the +Y pole. The visible hemisphere has denser rings than the back. The export verifier checks sphere radii, ownership and the corneal UVs in USD, plus the front pole in glTF. For these marmosets the authored eye roughness is 0.146 with 0.056 coat weight. Full coat made the window reflection obscure the pupil on GLB reimport. Gaze and facial shapes stay live.
+The four marmosets retain their 40 original bind transforms. The scalp slopes back above the eye sockets and the muzzle projects forward. The iris uses a frontal projection at the +Y pole. The visible hemisphere has denser rings than the back. The export verifier checks sphere radii, ownership and the corneal UVs in USD, plus the front pole in glTF. For these marmosets the authored eye roughness is 0.177 with 0.032 coat weight. Full coat made the window reflection obscure the pupil on GLB reimport. Gaze and facial shapes stay live.
 
 The nasal pad shares the muzzle boundary. A common relief function shapes both the nostril recesses and the pigment map. Build the facial mask first so the outer edge of the pad can sample it. Two extra loops round the chin. The lips share an edge with the facial skin and converge at one vertex at each corner of the mouth. The cheek, lip and brow profiles vary across the four animals. The five live expression shapes share those profiles.
 
 Tapered fringe follows the underlying joint weights around the shoulders, cheeks and limbs. The torso count varies because each seeded groom drops locks that would overlap the front collar. Check for dark clumps in silhouette when changing the number of alpha layers. The curved fingers retain their original claw contacts. Test the drink and walk clips whenever moving the distal surfaces.
 
-The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.30–1.32 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
+The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.31–1.32 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
 
 ### Sunlight comparison
 

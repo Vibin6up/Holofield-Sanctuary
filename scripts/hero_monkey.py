@@ -62,10 +62,10 @@ def build(arm, var, paint):
     skin = mat("skin", [0.158, 0.084, 0.057], "skin")
     muzzle = mat("muzzle", [0.178, 0.112, 0.093], "skin", rough=0.51)
     nose = mat("nose", [0.155, 0.10, 0.092], "skin", rough=0.4)
-    nose.node_tree.nodes.get("Principled BSDF").inputs["Specular IOR Level"].default_value = 0.103
+    nose.node_tree.nodes.get("Principled BSDF").inputs["Specular IOR Level"].default_value = 0.084
     nose.node_tree.nodes.get("Principled BSDF").inputs["IOR"].default_value = 1.18
     line = mat("rim", [0.072, 0.039, 0.027], rough=0.54)
-    waterline = mat("waterline", [0.074, 0.038, 0.027], rough=0.32)
+    waterline = mat("waterline", [0.093, 0.053, 0.047], rough=0.32)
     for material in (line, waterline):
         bs = material.node_tree.nodes.get("Principled BSDF")
         bs.inputs["IOR"].default_value = 1.27
@@ -104,8 +104,8 @@ def build(arm, var, paint):
         (
             z,
             y,
-            r * (1 - 0.134 * exp(-(((z - 214) / 48) ** 2)) - 0.398 * clamp((z - 298) / 29)),
-            d * (1 - 0.119 * exp(-(((z - 214) / 45) ** 2)) - 0.336 * clamp((z - 302) / 27)),
+            r * (1 - 0.166 * exp(-(((z - 214) / 48) ** 2)) - 0.458 * clamp((z - 305) / 23)),
+            d * (1 - 0.164 * exp(-(((z - 214) / 45) ** 2)) - 0.364 * clamp((z - 302) / 27)),
             w,
         )
         for z, y, r, d, w in spec
@@ -189,7 +189,7 @@ def build(arm, var, paint):
 
     # Flatten the crown above the fixed eyes and keep a shorter lower jaw.
     profile = [
-        (z - 0.29 * max(0, z - 386) + 0.24 * max(0, 347 - z), y - 2 * clamp((z - 386) / 22), r, d)
+        (z - 0.35 * max(0, z - 386) + 0.347 * max(0, 347 - z), y - 2 * clamp((z - 386) / 22), r, d)
         for z, y, r, d in profile
     ]
 
@@ -197,21 +197,21 @@ def build(arm, var, paint):
         cheek = exp(-(((q.z - 353) / 16) ** 2))
         q.x *= (
             1
-            + cheek * [-0.052, -0.125, -0.031, -0.091][idx]
+            + cheek * [-0.089, -0.145, -0.062, -0.112][idx]
             + [0, -0.052, 0.018, 0.044][idx] * exp(-(((q.z - 396) / 16) ** 2))
         )
         # Preserve the 36 mm eye baseline. Narrow the lateral vault at the ears,
         # compress the occiput and project the muzzle beyond the brow plane.
-        q.x *= 1 - 0.165 * (1 - 0.76 * clamp((q.y - 43) / 24) * clamp((q.z - 358) / 10))
+        q.x *= 1 - 0.189 * (1 - 0.76 * clamp((q.y - 43) / 24) * clamp((q.z - 358) / 10))
         # Taper the mandible independently of the zygomatic arch.
         under = clamp((366 - q.z) / 25)
-        q.x *= 1 - [0.125, 0.165, 0.21, 0.19][idx] * under * (0.52 + 0.48 * clamp((q.y - 20) / 30))
-        q.y += 0.22 * max(0, 32 - q.y)
+        q.x *= 1 - [0.117, 0.144, 0.164, 0.202][idx] * under * (0.52 + 0.48 * clamp((q.y - 20) / 30))
+        q.y += 0.265 * max(0, 32 - q.y)
         if q.y > 46:
-            q.y += 3.35 * exp(-((q.x / 16) ** 2) - ((q.z - 356) / 10) ** 2)
+            q.y += 4.27 * exp(-((q.x / 16) ** 2) - ((q.z - 356) / 10) ** 2)
         # Continuous facial planes under the nostrils and beneath the lips.
         if q.y > 50 and k < 7:
-            q.y += [5.9, 7.3, 4.55, 3.35][idx] * exp(-((q.x / 19) ** 2)) * cheek
+            q.y += [5.7, 6.9, 5.05, 3.82][idx] * exp(-((q.x / 19) ** 2)) * cheek
             q.y += 1.4 * exp(-(((abs(q.x) - 24) / 11) ** 2)) * cheek
         if q.y > 48:
             # Carry the convex lower lid into the cheek instead of throwing
@@ -221,17 +221,17 @@ def build(arm, var, paint):
             q.y += [2.15, 2.37, 2.65, 1.92][idx] * exp(
                 -(((abs(q.x) - 17) / 16) ** 2) - ((q.z - 388) / 5) ** 2
             )
-            q.y += 3.53 * exp(-((q.x / 10) ** 2) - ((q.z - 374) / 11) ** 2)
+            q.y += 4.04 * exp(-((q.x / 10) ** 2) - ((q.z - 374) / 11) ** 2)
             q.y -= 0.43 * exp(-(((abs(q.x) - 20) / 9) ** 2) - ((q.z - 357) / 6) ** 2)
         # Fill out the infraorbital plane between the low rim and the malar
         # crest. Keep the cheek below the tear duct smooth in raking light.
         if 4 <= k <= 7 and q.y > 48:
             q.y += [0.74, 3.47, 4.61, 3.18][k - 4] * exp(-(((abs(q.x) - 25) / 6.7) ** 2))
         if k == 6 and q.y > 60:
-            q.y += 0.72 * exp(-(((abs(q.x) - 16) / 9) ** 2))
+            q.y += 0.94 * exp(-(((abs(q.x) - 16) / 9) ** 2))
         if k == 5:
             q.y += 1.48 * exp(-(((abs(q.x) - 19) / 8) ** 2))
-        q.z += [0, -3, 1, -1.8][idx] * clamp((q.z - 391) / 12)
+        q.z += [0, -2.7, 1.3, -1.3][idx] * clamp((q.z - 391) / 12)
         return q
 
     face = h.loft(
@@ -315,7 +315,7 @@ def build(arm, var, paint):
                     for ix in r[k]:
                         v = m.v[ix]
                         v.x += s * 0.68 * sin((k - 8) * 0.74)
-                        v.y += 0.96 * sin((k - 8) * 0.75)
+                        v.y += 1.24 * sin((k - 8) * 0.75)
             limbs.append(r)
             # Interpolate a small patch at each limb base instead of
             # squeezing a whole limb texture into the join.
@@ -358,13 +358,13 @@ def build(arm, var, paint):
                 (82, 22, 242, 14.9, 15.3, blend(upper, fore, 0.5)),
                 (84, 24, 238, 14.8, 15.2, blend(upper, fore, 0.68)),
                 (86, 28, 234, 15, 15.3, blend(upper, fore, 0.83)),
-                (91, 39, 221, 15, 14, fore),
-                (94, 46, 210, 11.9, 11.8, fore),
-                (96, 51, 201, 9.3, 9.7, blend(fore, hand, 0.16)),
+                (91, 39, 221, 14.4, 13.7, fore),
+                (94, 46, 210, 11.7, 11.3, fore),
+                (96, 51, 201, 9.82, 9.8, blend(fore, hand, 0.16)),
                 (97, 53, 197, 9.05, 9.1, blend(fore, hand, 0.34)),
                 (98, 56, 194, 8.85, 8.15, blend(fore, hand, 0.5)),
-                (100, 60, 189, 10.23, 7.9, blend(fore, hand, 0.79)),
-                (102, 65, 183, 12.2, 7.25, hand),
+                (100, 60, 189, 10.01, 7.68, blend(fore, hand, 0.79)),
+                (102, 65, 183, 11.3, 7.1, hand),
                 (104, 72, 175, 11.8, 6.1, hand),
                 (105, 75, 172, 9.7, 4, blend(hand, "fingers_" + side, 0.27)),
             ],
@@ -417,18 +417,18 @@ def build(arm, var, paint):
                 z = (
                     rz
                     * sin(t)
-                    * (1 - 0.173 * cos(t) ** 2)
-                    * (1 - [0.062, -0.068, 0.092, -0.026][idx] * upper)
+                    * (1 - 0.226 * cos(t) ** 2)
+                    * (1 - [0.084, -0.024, 0.125, 0.005][idx] * upper)
                     + s * [0.068, 0.101, 0.049, 0.12][idx] * x
                 )
                 # Almond-shaped opening with a fuller inner upper lid and a
                 # shallower outer corner. The rim rests partly over the iris.
                 if j:
                     z += (
-                        (0.20 + 0.27 * s * cos(t)) * max(0, -sin(t))
-                        - (0.57 + s * [0.135, -0.06, -0.14, 0.102][idx]) * upper
-                        - 0.87 * s * cos(t) * upper
-                        - 0.085 * s * cos(t) ** 3
+                        (0.32 + 0.26 * s * cos(t)) * max(0, -sin(t))
+                        - (0.63 + s * [0.135, -0.06, -0.14, 0.102][idx]) * upper
+                        - 0.73 * s * cos(t) * upper
+                        - 0.31 * s * cos(t) ** 3
                     ) * min(1, j / 2)
                 r2 = x * x + z * z
                 # Avoid an abrupt cusp in the socket just beyond the cornea.
@@ -446,9 +446,13 @@ def build(arm, var, paint):
                 elif j == 1:
                     y = max(sphere + 1.46 + 0.19 * upper, rim + 0.53)
                 else:
-                    y = sphere + (1.08 if j == 2 else 0.49 if j == 3 else -1.35)
+                    y = sphere + (0.87 if j == 2 else 0.31 if j == 3 else -1.35)
                 if j < 2:
-                    y += (3.51 if j == 0 else 0.76) * max(0, -sin(t)) ** 1.7
+                    y += (3.78 if j == 0 else 1.22) * max(0, -sin(t)) ** 1.7
+                if j < 2:
+                    # Roll the inner canthus into the bridge and lower lid.
+                    inner = exp(-(((s * x + 7.4) / 4.68) ** 2) - ((z + 4.65) / 3.7) ** 2)
+                    y += (2.17 if j == 0 else 1.48) * inner
                 loop.append(h.point((s * 18 + x, y, 376 + z), "head", "lid"))
             if last is None:
                 # Corner-to-diagonal alignment keeps the bridge symmetric.
@@ -479,28 +483,28 @@ def build(arm, var, paint):
         ear = "ear_" + side
         tuft = "tuft_" + side
         h.spindle((33 * s, 23, 364), (35 * s, 24, 386), 5, 6, smoke, ear, 10, "lock")
-        length = [1.04, 1, 1.03, 0.98][idx]
+        length = [1.04, 0.99, 1.055, 0.96][idx]
         # Five-segment tufts. A shared flow at the root opens into a spray
         # of differently bowed, twisted and feathered ends behind each ear.
         for j in range(53):
-            a = -1.21 + 2.27 * ((j * 17) % 53 + rng.random()) / 53
-            reach = length * rng.uniform(26, 42)
+            a = -1.31 + 2.49 * ((j * 17) % 53 + rng.random()) / 53
+            reach = length * rng.uniform(27, 42.3)
             start = Vector(
-                (s * rng.uniform(32, 36), rng.uniform(19, 30), 376 + 7 * sin(a) + rng.uniform(-3, 3))
+                (s * rng.uniform(30, 34), rng.uniform(17, 30), 376 + 8.4 * sin(a) + rng.uniform(-3, 3))
             )
             end = Vector(
                 (
                     s * (40 + reach * cos(a)),
-                    start.y + rng.uniform(-31, 9),
-                    375 + 0.96 * reach * sin(a) + [0, 2, -1, 2][idx],
+                    start.y + rng.uniform(-26, 6),
+                    374 + 1.013 * reach * sin(a) + [1, 3, -0.5, 2][idx],
                 )
             )
-            arc = Vector((s * rng.uniform(2, 6), rng.uniform(-5, 4), rng.uniform(1.8, 5.6)))
-            tangent = Vector((-s * sin(a), rng.uniform(-0.92, 0.92), cos(a))).normalized()
-            width = rng.uniform(3.68, 6.25) if j < 46 else rng.uniform(1.2, 2.8)
+            arc = Vector((s * rng.uniform(2, 6), rng.uniform(-5, 4), rng.uniform(2.1, 6.7)))
+            tangent = Vector((-s * sin(a), rng.uniform(-0.68, 0.68), cos(a))).normalized()
+            width = rng.uniform(3.94, 6.87) if j < 46 else rng.uniform(1.2, 2.8)
             twist = rng.uniform(-0.91, 0.91)
             last = None
-            for step, f in enumerate((0.22, 0.63, 1, 0.98, 0.85, 0.41)):
+            for step, f in enumerate((0.21, 0.7, 1, 0.98, 0.85, 0.42)):
                 t = step / 5
                 center = start.lerp(end, t) + arc * (4 * t * (1 - t))
                 span = (tangent + Vector((s * 0.3, 1, 0.28)) * twist * (t - 0.5)).normalized()
@@ -613,7 +617,7 @@ def build(arm, var, paint):
         flow = (d - n * d.dot(n)).normalized() * rng.uniform(4.2, 8.2)
         lock(
             h,
-            p - n * 0.77,
+            p - n * 0.88,
             n,
             flow * 0.73,
             rng.uniform(0.85, 1.47),
@@ -627,11 +631,17 @@ def build(arm, var, paint):
             p = scalp(4, 17, rng.uniform(0.25, 1), rng.random() * 0.53)
             p.x *= s
             p.y -= 0.65
-            q = p + Vector((s * rng.uniform(9, 20), rng.uniform(0.29, 3.9), rng.uniform(-6, 1)))
-            mid = p.lerp(q, 0.48) + Vector((0, 0.6, 0.88))
-            width = Vector((0, 0, rng.uniform(0.06, 0.125)))
-            ids = [h.point(v, "head", "lock") for v in (p, p + width, mid, mid + 0.65 * width, q)]
-            for corners in ((0, 1, 3, 2), (2, 3, 4)):
+            q = p + Vector((s * rng.uniform(7, 17), rng.uniform(0.8, 3.2), rng.uniform(-4.1, 1.3)))
+            width = Vector((0, 0, rng.uniform(0.046, 0.098)))
+            # Thin the whisker fan without disturbing the subsequent seeded groom.
+            if j % 3 == 2:
+                continue
+            ids = []
+            for t in (0, 1 / 3, 2 / 3):
+                center = p.lerp(q, t) + Vector((0, 1.55, 1.94)) * (t * (1 - t))
+                ids.extend(h.point(v, "head", "lock") for v in (center, center + width * (1 - t)))
+            ids.append(h.point(q, "head", "lock"))
+            for corners in ((0, 1, 3, 2), (2, 3, 5, 4), (4, 5, 6)):
                 h.face([ids[i] for i in corners], muzzle)
 
     # Fit lip rolls and oral fissure to the sculpted cheek surface.
@@ -646,7 +656,7 @@ def build(arm, var, paint):
     # The inner lips part with the jaw but meet at the commissures.
     # Keep the dark recessed lining separate from the glossy outer rim.
     lining = mat("oral", (0.175, 0.069, 0.066), "oral", rough=0.79)
-    tongue = mat("tongue", (0.382, 0.205, 0.19), "tongue", rough=0.58)
+    tongue = mat("tongue", (0.364, 0.187, 0.172), "tongue", rough=0.58)
     # A narrow strip behind the upper lip follows the palate. It is
     # almost fully occluded when the jaw closes.
     from scripts.hero_surface import bitmap
@@ -672,14 +682,14 @@ def build(arm, var, paint):
     # Height, projection and jaw influence at the center of each band.
     bands = [
         (-1.07, -0.32, 0.98),
-        (-0.72, 0.01, 0.975),
-        (-0.52, 0.21, 0.956),
+        (-0.72, 0.02, 0.975),
+        (-0.52, 0.18, 0.956),
         (-0.39, -0.38, 0.917),
         (-0.31, -0.36, 0.877),
         (-0.26, -0.45, 0.792),
-        (-0.20, -0.89, 0.645),
-        (0, -1.47, 0.47),
-        (0.24, -0.58, 0.165),
+        (-0.20, -1.18, 0.645),
+        (0, -2.74, 0.47),
+        (0.24, -1.35, 0.165),
         (0.32, -0.4, 0.085),
         (0.45, 0.34, 0.035),
         (0.71, 0.02, 0.025),
@@ -700,24 +710,26 @@ def build(arm, var, paint):
                 - 0.18 * exp(-((x / 3.6) ** 2))
                 + dz * f
             )
-            z += 0.23 * sin(x * 0.36 + idx) * f
+            z += 0.27 * sin(x * 0.36 + idx) * f
             if -0.4 < dz < -0.19:
                 # Convex tongue roll, central sulcus and rounded sides.
                 u = abs(x - 0.73) / 7.1
-                depth += (0.46 - 0.38 * u**2 - 0.13 * exp(-((x / 1.6) ** 2))) * (
+                depth += (0.64 - 0.58 * u**2 - 0.19 * exp(-((x / 1.6) ** 2))) * (
                     1 if -0.36 < dz < -0.21 else 0.19
                 )
                 weight += 0.13 * min(1, u**3) * (0.917 - weight) / 0.272
             y = front(x, 3) + (front(x, 4) - front(x, 3)) * ((z - 349) / 6)
             if dz == 0.24:
-                weight -= 0.044 * min(1, abs(x / 5) ** 3) + 0.012 * cos(1.93 * x)
+                weight -= 0.035 * min(1, abs(x / 6) ** 3) + 0.021 * cos(1.93 * x)
             # The corners stay near the maxilla. Let the mandible carry the
             # centre of the lower lip down, with an earlier taper at the sides.
-            arch = 0.205 + 0.093 * lateral**2 + 0.023 * x / half_width
-            draw = (1 - 0.997 * lateral**2.43) ** 0.81
+            arch = 0.217 + 0.091 * lateral**2 + 0.033 * x / half_width
+            draw = (1 - 0.997 * lateral ** (2.25, 2.04, 2.56, 2.11)[idx]) ** (0.89, 0.95, 0.78, 0.84)[
+                idx
+            ]
             jaw = arch + (weight - arch) * draw
             jaw += (0.108 + 0.027 * exp(-((x / 3.15) ** 2))) * draw * (1 - weight)
-            jaw -= [0.168, 0.16, 0.144, 0.101][idx] * draw * weight
+            jaw -= [0.149, 0.157, 0.133, 0.097][idx] * draw * weight
             depth += 0.18 * (1 - lateral) * (1 - weight)
             if abs(j) == 11 and strip:
                 strip.append(strip[0])
@@ -755,9 +767,9 @@ def build(arm, var, paint):
     for i in face[3][13:20]:
         v = h.v[i]
         mid = clamp(1 - (v.x / 15.0) ** 2)
-        v.y -= 0.77 * mid
+        v.y -= 0.46 * mid
         v.z -= 0.78 * mid
-        h.w[i] = blend("head", "jaw", 0.29 + 0.54 * mid)
+        h.w[i] = blend("head", "jaw", 0.31 + 0.49 * mid)
     for k, band in ((3, 0), (4, -1)):
         border = face[k][13:20]
         edge = [strip[band] for strip in lips]
@@ -792,7 +804,7 @@ def build(arm, var, paint):
         z = 356.2 + j * 0.844
         k = 4 if z < 361 else 5
         for i in range(17):
-            x = half * (i / 8 - 1) * (1 - 0.29 * ((j - 5) / 5) ** 2)
+            x = half * (i / 8 - 1) * (1 - 0.34 * ((j - 5) / 5) ** 2)
             y = front(x, k) + (front(x, k + 1) - front(x, k)) * (
                 (z - (355 if k == 4 else 361)) / (6 if k == 4 else 5)
             )
@@ -960,7 +972,7 @@ def build(arm, var, paint):
             silver if j % 4 else buff,
         )
 
-    for j in range(196):
+    for j in range(168):
         k = 1 + j % 9
         col = 20 + int(7 * (j * 0.61803399 % 1))
         p = scalp(k, col, rng.random(), rng.random())
@@ -969,7 +981,7 @@ def build(arm, var, paint):
         n = (p - Vector((0, 30, 374))).normalized()
         direction = Vector((side * rng.uniform(0.12, 0.53), -rng.uniform(0.15, 0.9), -1))
         edge = n.cross(direction).normalized()
-        end = p + direction * rng.uniform(2.85, 5.9) + n * rng.uniform(0.10, 1.61)
+        end = p + direction * rng.uniform(2.18, 5.37) + n * rng.uniform(0.10, 1.61)
         w = chin_weight(p)
         wisp(
             h, p - n * 0.32, end, n, edge * rng.uniform(0.92, 1.73), w, w, charcoal if j % 3 else silver
@@ -984,8 +996,8 @@ def build(arm, var, paint):
             p = m.v[a].lerp(m.v[b], rng.random())
             distal = min(arm_rings[1], key=lambda i: (m.v[i] - p).length_squared)
             n = (m.v[distal] - sum((m.v[i] for i in arm_rings[1]), Vector()) / 8).normalized()
-            q = p.lerp(m.v[distal], rng.uniform(0.38, 0.81)) + n * rng.uniform(2.5, 5.1)
-            span = n.cross(q - p).normalized() * rng.uniform(2.05, 4.2)
+            q = p.lerp(m.v[distal], rng.uniform(0.38, 0.81)) + n * rng.uniform(1.4, 3.2)
+            span = n.cross(q - p).normalized() * rng.uniform(1.18, 2.5)
             wisp(m, p - n * 0.2, q, n, span, m.w[a], m.w[distal], silver if j % 3 else buff)
 
     # Guard hairs follow the bind geometry through all four limb bends.
@@ -1029,15 +1041,15 @@ def build(arm, var, paint):
                 a, b = ring[col], ring[(col + 1) % 8]
                 p = m.v[a].lerp(m.v[b], fraction)
                 n = (p - sum((m.v[i] for i in ring), Vector()) / 8).normalized()
-                width = (m.v[b] - m.v[a]).normalized() * (3.63 - k * 0.51)
-                c = p + n * (0.05, 1.7, 2.6)[k]
+                width = (m.v[b] - m.v[a]).normalized() * (2.38 - k * 0.31)
+                c = p + n * (-0.34, 1.11, 1.94)[k]
                 pair = [m.point(c + width * s, m.w[ix]) for s, ix in ((-1, a), (1, b))]
                 for ix in pair:
                     m.groom_normals[ix] = (n, 0.9)
                 if previous:
                     m.face(
                         [*previous, *pair[::-1]],
-                        silver if j % 3 else charcoal,
+                        silver if j % 3 else buff,
                         [(0, (k - 1) * 0.5), (1, (k - 1) * 0.5), (1, k * 0.5), (0, k * 0.5)],
                     )
                 previous = pair
@@ -1087,15 +1099,19 @@ def build(arm, var, paint):
             distal = rings_of_limb[k + 1][col]
             end = p + (m.v[distal] - m.v[a]) * rng.uniform(0.67, 1.23) + n * rng.uniform(2.74, 5.24)
             wisp(m, p - n * 0.37, end, n, edge * rng.uniform(1.4, 2.71), m.w[a], m.w[distal], silver)
-    m.finish("Marmoset_" + var.name + "_Body", arm, var.scale)
-    h.finish("head_mesh", arm, var.scale, lambda p, t: facial_offsets(p, t, False))
+    from scripts.hero_relief import bake
+
+    torso = m.finish("Marmoset_" + var.name + "_Body", arm, var.scale)
+    head = h.finish("head_mesh", arm, var.scale, lambda p, t: facial_offsets(p, t, False))
+    bake(torso, var.scale, idx)
+    bake(head, var.scale, idx)
     eyes(
         arm,
         MARMOSET_BONES,
         var.scale,
         paint,
         tuple(
-            (0.28 * v + 0.72 * warm) * [0.522, 0.50, 0.55, 0.47][idx]
+            (0.28 * v + 0.72 * warm) * [0.499, 0.434, 0.565, 0.463][idx]
             for v, warm in zip(var.iris_rgb, (0.57, 0.312, 0.148))
         ),
     )

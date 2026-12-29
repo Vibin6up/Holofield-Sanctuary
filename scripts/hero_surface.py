@@ -110,7 +110,7 @@ class Paint:
                 )
                 stroma = fibers * (0.47 + 0.53 * np.exp(-(((rim - 0.51) / 0.14) ** 2)))
                 stroma += 0.19 * np.exp(-(((rim - 0.428 - 0.008 * np.cos(24 * a)) / 0.033) ** 2))
-                stroma *= np.clip((0.742 - rim) * 10, 0.12, 1)
+                stroma *= np.clip((0.717 - rim) * 10, 0.12, 1)
                 # Gradual pigment falloff, no painted catchlight or fixed gaze.
                 stroma *= np.clip(1 - 1.16 * zz + 0.14 * np.sin(5 * a), 0.30, 1.46)
                 # Irregular pigment crypts, projected radially from the pupil.
@@ -122,22 +122,22 @@ class Paint:
                         -(((r - at) / length) ** 2)
                         - ((np.sin(a - azimuth) + 0.016 * jitter) / 0.053) ** 2
                     )
-                stroma *= 0.81 + 1.16 * knots
-                pupil = np.clip((r - 0.308 + 0.003 * noise + 0.004 * jitter) * 48, 0, 1)
+                stroma *= 0.84 + 1.02 * knots
+                pupil = np.clip((r - 0.294 + 0.003 * noise + 0.004 * jitter) * 48, 0, 1)
                 iris = stroma[:, :, None] * color * [0.86, 1.0, 1.21] * pupil[:, :, None] + [
                     0.004,
                     0.002,
                     0.0015,
                 ]
-                edge = np.clip((r - 0.713) * 12, 0, 1)[:, :, None]
-                rgb = iris * (1 - edge) + edge * [0.095, 0.052, 0.037]
-                shader.inputs["IOR"].default_value = 1.28
+                edge = np.clip((r - 0.686) * 8, 0, 1)[:, :, None]
+                rgb = iris * (1 - edge) + edge * [0.21, 0.127, 0.09]
+                shader.inputs["IOR"].default_value = 1.216
                 # Keep the additional coat subtle. A full second reflection
                 # obscures the iris when glTF drops the coat IOR.
-                shader.inputs["Coat Weight"].default_value = 0.056
+                shader.inputs["Coat Weight"].default_value = 0.032
                 shader.inputs["Coat IOR"].default_value = 1.11
                 shader.inputs["Coat Roughness"].default_value = 0.155
-                shader.inputs["Specular IOR Level"].default_value = 0.25
+                shader.inputs["Specular IOR Level"].default_value = 0.19
         else:
             if kind == "skin":
                 field = noise * 0.044
@@ -193,14 +193,25 @@ class Paint:
                     field *= 0.68
                 from scripts.hero_fur import underfur
 
-                strand = underfur(x, y, kind, rng)
-                field = (0.32 if kind == "coat" else 0.44) * field + 0.32 * strand
+                strand, fibres = underfur(
+                    x, kind, 417 + ("momo", "pip", "kiki", "luna").index(self.name) * 101
+                )
+                field = 0.26 * field + (0.44 if kind == "coat" else 0.56) * strand
+                # Bare eyelids and mobile muzzle carry fine pores, with a gradual
+                # transition from the surrounding strands to the bare skin.
+                if kind == "face":
+                    center = abs(x - 0.5)
+                    lid = np.hypot((center - 0.066) * 3.22, y - 0.47)
+                    mouth = np.hypot(center * 1.6, (y - 0.24) * 0.81)
+                    skin_mix = 1 - np.clip(np.minimum((lid - 0.088) * 25, (mouth - 0.056) * 23), 0, 1)
+                    field = field * (1 - 0.8 * skin_mix) + 0.064 * skin_mix * noise
+                    fibres *= 1 - 0.88 * skin_mix
                 shader.inputs["IOR"].default_value = 1.33
             rgb = (1 + field[:, :, None]) * color
             if key == "nose" and self.name != "caregiver":
                 pad, slit, crease = nasal_relief(abs(2 * x - 1), y, np.exp)
                 # Soft edges and scattered pores across the transition to fine hair.
-                pores = 0.145 * noise + 0.055 * np.sin(185 * x + 2 * np.cos(y * 77)) * np.sin(y * 123)
+                pores = 0.083 * noise + 0.055 * np.sin(185 * x + 2 * np.cos(y * 77)) * np.sin(y * 123)
                 field = pores - 0.16 * slit + 0.022
                 tone = (
                     (1 + pores)
@@ -210,7 +221,11 @@ class Paint:
                 # Sample the same face pigment on the stitched perimeter.
                 # This leaves a rounded transition, even in profile.
                 u = 2 * x - 1
-                px = 7 * u * (1 - 0.29 * (2 * y - 1) ** 2)
+                px = (
+                    {"momo": 7.21, "pip": 6.85, "kiki": 7.06, "luna": 6.99}[self.name]
+                    * u
+                    * (1 - 0.34 * (2 * y - 1) ** 2)
+                )
                 py = 356.2 + 8.44 * y
                 mask = self.mask_pixels
                 ix = ((0.5 + px / 257) * len(mask)).astype(int)
@@ -221,15 +236,20 @@ class Paint:
                 rgb = tone[:, :, None] * [0.234, 0.18, 0.16] * blend + mask[iy, ix] * (1 - blend)
             if key == "muzzle" and self.name != "caregiver":
                 crease = np.sin(230 * x + np.cos(y * 17) + 0.28 * noise)
-                rgb *= (0.57 + 1.43 * abs(y - 0.5) + 0.14 * crease + 0.12 * noise)[:, :, None]
+                rgb *= (0.66 + 1.27 * abs(y - 0.5) + 0.14 * crease + 0.12 * noise)[:, :, None]
             if kind == "oral":
+                # Mucosal ridges run around the lateral margins.
+                furrow = np.exp(-(((abs(x - 0.5) - 0.265 + 0.025 * np.sin(y * 12)) / 0.046) ** 2))
+                rgb *= (0.89 + 0.13 * np.sin(x * 76 + 3 * np.sin(y * 7)) * furrow + 0.17 * furrow)[
+                    :, :, None
+                ]
                 # Soft bounced light near the lower lip, occlusion at the palate.
                 well = np.exp(-(((x - 0.49) / 0.27) ** 2) - ((y - 0.56) / 0.19) ** 2)
                 rgb *= (0.79 - 0.53 * well + 0.07 * np.cos(x * 22 + y * 5))[:, :, None]
             if kind == "tongue":
                 fade = np.clip(1 - (2 * x - 1) ** 4 - 0.85 * (2 * y - 1) ** 4, 0, 1)
                 slope = (0.26 + 0.62 * np.sin(np.pi * y)) * (
-                    1 - 0.19 * np.exp(-(((x - 0.5) / 0.052) ** 2))
+                    1 - 0.29 * np.exp(-(((x - 0.5) / 0.058) ** 2))
                 )
                 rgb *= (0.18 + fade * slope * (1 + 0.056 * noise + 0.024 * np.sin(x * 134 + y * 14)))[
                     :, :, None
@@ -240,19 +260,32 @@ class Paint:
                 rgb = rgb * (1 - belly[:, :, None]) + self.belly * ((1 + field) * belly)[:, :, None]
                 band = 0.5 + 0.5 * np.sin(58 * y + 2 * np.sin(18 * x) + field * 2.9 + np.sin(77 * x))
                 # Dorsal ticking fades toward the belly where the coat lies flat.
-                rgb *= (0.56 + 0.64 * band * (1 - belly) + 0.32 * belly)[:, :, None]
+                rgb *= (0.49 + 0.76 * band * (1 - belly) + 0.36 * belly)[:, :, None]
                 ruff = np.clip((y - 0.47 + field * 0.13) * 3.9, 0, 1)
-                rgb = rgb * (1 - 0.34 * ruff[:, :, None])
+                rgb = rgb * (1 - 0.28 * ruff[:, :, None])
             if kind in ("agouti", "coat"):
                 silver = np.clip((field - 0.13) * 1.9, 0, 1)
                 if kind == "coat":
                     silver *= 1 - 0.58 * ruff
-                rgb = rgb * 0.82 + silver[:, :, None] * [0.178, 0.161, 0.142]
+                rgb = rgb * 0.82 + silver[:, :, None] * [0.124, 0.109, 0.094]
                 if kind == "agouti":
                     # Feather the dark upper sleeve into the chest and rump.
                     fade = np.clip((y + 0.125 * field) * 2.4, 0, 1)
-                    rgb = rgb * (0.68 + 0.29 * fade[:, :, None]) + np.array(color) * 0.15
+                    rgb = rgb * (0.955 + 0.026 * fade[:, :, None]) + np.array(color) * 0.15
                     rgb *= 1 - 0.35 * np.clip((y - 0.76) * 4, 0, 1)[:, :, None]
+            if kind in ("coat", "agouti"):
+                # Match the two texture islands across each octagonal socket.
+                # Break the blend boundary up with individual fibres.
+                if kind == "coat":
+                    self.socket_rgb = np.asarray(color) * 0.715 + 0.026
+                    du = np.maximum(0, abs(abs(x - 0.5) - 0.25) - 1 / 16)
+                    dv = np.maximum(0, np.minimum(abs(y - 10 / 14), abs(y - 2 / 14)) - 1 / 14)
+                    border = np.hypot(du * 13, dv * 9)
+                else:
+                    border = y * 6.5
+                weight = np.exp(-((border * (1.22 + 0.4 * strand)) ** 2))[:, :, None]
+                match = self.socket_rgb * (1 + 0.68 * field[:, :, None])
+                rgb = rgb * (1 - weight) + match * weight
             if kind == "tail":
                 f = np.clip(
                     1.12
@@ -275,12 +308,13 @@ class Paint:
                 dx = x - 0.5
                 u = np.abs(dx)
                 fuzz = field * 0.022 + 0.009 * strand + 0.005 * np.sin(65 * x + 4 * np.sin(11 * y))
-                sw = 0.008 * np.sin(23 * y + self.star * 50)
+                lean = {"momo": 0.057, "pip": -0.135, "kiki": 0.176, "luna": -0.044}[self.name]
+                sw = 0.005 * np.sin(23 * y + self.star * 50) + lean * (y - 0.68)
                 star = np.clip(
                     (
                         1.09
                         * self.star
-                        * (1 - ((y - 0.672) * 10.55) ** 2 + 0.13 * np.sin(71 * y + 13 * x))
+                        * (1 - ((y - 0.675) * (10.5 + lean * 9.5)) ** 2 + 0.13 * np.sin(71 * y + 13 * x))
                         + fuzz
                         - np.abs(dx + sw)
                     )
@@ -290,18 +324,18 @@ class Paint:
                 )
                 orbit = np.exp(-(((u - 0.064) / 0.069) ** 2) - ((y - 0.475) / 0.158) ** 2)
                 temple = np.exp(-(((u - 0.184) / 0.077) ** 2) - ((y - 0.38) / 0.32) ** 2)
-                rgb *= (1 - 0.48 * orbit + (1.12 if self.name == "luna" else 0.59) * temple)[:, :, None]
+                rgb *= (1 - 0.43 * orbit + (1.12 if self.name == "luna" else 0.59) * temple)[:, :, None]
                 skin = np.clip((0.090 - np.hypot(dx, (y - 0.235) * 0.59) + fuzz * 0.42) * 29, 0, 1)
                 rgb = (
                     rgb * (1 - skin[:, :, None])
                     + np.array([0.17, 0.124, 0.111])
-                    * ((1 + 0.32 * field + 0.045 * noise) * skin)[:, :, None]
+                    * ((1 + 0.41 * field + 0.058 * noise) * skin)[:, :, None]
                 )
                 # Bare skin and fine creases under the orbit soften the dark mask.
                 trough = np.hypot((u - 0.066) * 3.15, (y - 0.47))
                 margin = np.exp(-(((trough - 0.093) / 0.044) ** 2))
                 creases = 0.014 * np.cos(trough * 316 + noise * 0.34)
-                rgb += (margin * (0.073 + creases + 0.011 * noise))[:, :, None] * [1, 0.76, 0.63]
+                rgb += (margin * (0.066 + creases + 0.012 * noise))[:, :, None] * [1, 0.76, 0.63]
                 brow = np.exp(-(((u - 0.065) / 0.055) ** 2) - ((y - 0.568) / 0.05) ** 2)
                 chin = np.exp(-((u / 0.07) ** 2) - ((y - 0.14) / 0.056) ** 2)
                 rgb += (
@@ -316,27 +350,41 @@ class Paint:
                     -(((u - 0.116) / 0.058) ** 2) - ((y - 0.314 - 0.49 * (u - 0.10)) / 0.094) ** 2
                 )
                 whisker = np.exp(-(((u - 0.069) / 0.032) ** 2) - ((y - 0.257) / 0.072) ** 2)
-                rgb += ((0.041 * malar + 0.036 * whisker) * (1 + 0.85 * strand + field))[:, :, None] * [
+                rgb += ((0.047 * malar + 0.051 * whisker) * (1 + 0.85 * strand + field))[:, :, None] * [
                     1,
                     0.79,
                     0.61,
                 ]
-                rgb = rgb * (1 - star[:, :, None]) + (0.51 * (1 + field * 0.60) * star)[:, :, None]
+                # Soft pale malar streaks sweep up toward the ear, interrupted by
+                # short dark hairs. The dark border follows the mobile eye pad.
+                sweep = 0.304 + 0.37 * (u - 0.075) + 0.014 * np.sin(22 * x + self.star * 90)
+                edging = np.exp(
+                    -(((y - sweep + 0.011 * strand) / 0.038) ** 2) - ((u - 0.131) / 0.047) ** 2
+                )
+                rgb += (edging * (0.058 + 0.044 * strand))[:, :, None] * [1.0, 0.87, 0.72]
+                rgb *= (1 - 0.16 * np.exp(-(((trough - 0.137) / 0.058) ** 2)))[:, :, None]
+                rgb = rgb * (1 - star[:, :, None]) + (0.56 * (1 + field * 0.63) * star)[:, :, None]
             if kind in ("face", "agouti", "coat"):
                 # The saved albedo PNGs encode sRGB. Keep low-value underfur
                 # above black in open shade without clipping the white blaze.
-                rgb = np.maximum(rgb, 0) ** (0.81 if kind == "face" else 0.88)
-                rgb += (0.026 + 0.016 * strand)[:, :, None]
+                rgb = np.maximum(rgb, 0) ** (0.765 if kind == "face" else 0.89)
+                rgb += (0.026 + 0.012 * strand)[:, :, None]
                 if kind != "face":
                     # Warm terminal ticking among the cooler guard hairs.
                     rgb += np.maximum(0, strand)[:, :, None] * [0.042, 0.025, 0.009]
             if kind == "face":
                 self.mask_pixels = rgb
+            if kind in ("face", "coat", "agouti", "tail"):
+                # Tangent slopes come from the raised shafts rather than
+                # strong pigment transitions where one guard hair crosses another.
+                relief = 1.77 * fibres + field * 0.1
+            else:
+                relief = field
             group = (kind, size, rough)
             if group not in self.maps:
                 dy, dx = np.gradient(
-                    field
-                    * (0.32 if kind in ("face", "coat", "agouti") else 0.29 if kind == "tail" else 1)
+                    relief
+                    * (0.41 if kind in ("face", "coat", "agouti") else 0.43 if kind == "tail" else 1)
                 )
                 n = np.stack((-dx, -dy, np.ones_like(x)), axis=2)
                 n = 0.5 + 0.5 * n / np.linalg.norm(n, axis=2, keepdims=True)
@@ -553,7 +601,7 @@ def relax_morph(base, offset, faces):
 
 
 def eyes(arm, bones, scale, paint, color, human=False):
-    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.146)
+    mat = paint.mat("iris", color, "eye", 512, 0.055 if human else 0.177)
     for b in bones:
         if not b.name.startswith("eye_"):
             continue
@@ -641,6 +689,11 @@ def facial_offsets(p, tag, human):
                 * exp(-((max(0, a - 24) / 15) ** 2) - ((z - lip) / 15) ** 2)
                 * front
             )
+        elif smile > 0:
+            if smile > 2:
+                squint = 0.12
+            else:
+                smile, squint, tilt = 0.88, 0.56, -0.13
         dz = (
             smile * corner
             + max(0, smile) * (0.62 if smile > 2 and human else 0.33) * cheek
@@ -649,7 +702,7 @@ def facial_offsets(p, tag, human):
         )
         if not human and smile > 2:
             # Raise the cheeks on a smile and keep the affectionate squint softer.
-            dz += 0.50 * cheek + 0.35 * corner
+            dz += 0.68 * cheek + 0.52 * corner
         if human and smile > 0:
             dz += smile * (0.18 * lid * clamp((-v + 0.2) / 2) + 0.09 * corner * side)
         dx = side * unit * (abs(smile) * 0.52 * corner)
@@ -703,26 +756,30 @@ def digits(m, s, side, skin, nail, foot=False):
         curl = (0.0, -1.24, 1.11, 1.76, -1.26)[i]
         # The claw contact points are shared with the action library.
         # Arc the phalanges without translating the loaded distal joints.
-        bend = Vector((s * (i - 2) * 0.44 if i else 0, 0.73 * curl if foot else curl, 0.76 * curl))
+        bend = Vector(
+            (s * (i - 2) * 0.44 if i else 0, 0.66 * curl if foot else 0.87 * curl, 0.59 * curl)
+        )
         m.loft(
             [
                 (p, radius * 1.33, radius * 1.39, palm),
                 (
-                    p.lerp(q, 0.42) + bend * 0.21,
+                    p.lerp(q, 0.46) + bend * 0.24,
                     radius * 1.04,
                     radius * 1.13,
                     blend(palm, bone_name, 0.57),
                 ),
-                (q.lerp(p, 0.06) + bend, radius * 1.09, radius * 1.12, bone_name),
+                (q.lerp(p, 0.21) + bend * 0.68, radius * 1.02, radius * 1.04, bone_name),
+                (q.lerp(p, 0.065) + bend * 0.84, radius * 1.04, radius * 1.09, bone_name),
                 (
-                    q.lerp(r, 0.53)
-                    + Vector((0, 1.8 + curl * 0.18 if not foot else 1.23, 1.48 + curl * 0.25)),
+                    q.lerp(r, 0.415)
+                    + bend * 0.44
+                    + Vector((0, 1.36 + curl * 0.18 if not foot else 0.77, 1.32 + curl * 0.18)),
                     radius * 0.89,
                     radius * 0.92,
                     bone_name,
                 ),
                 (
-                    q.lerp(r, 0.78) + Vector((0, 0.84 if not foot else 0.52, 0.83)),
+                    q.lerp(r, 0.74) + Vector((0, 0.78 if not foot else 0.52, 0.73)),
                     radius * 0.78,
                     radius * 0.81,
                     bone_name,
