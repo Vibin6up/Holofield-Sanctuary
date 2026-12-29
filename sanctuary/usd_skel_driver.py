@@ -616,7 +616,9 @@ class UsdSkelTroopDriver:
         dt: float = 0.06,
     ) -> AgentKinematics:
         ag = self.agents[name]
-        ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5
+        if not ag.sleeping:
+            yaw_scale = 0.2 if (ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0) else 1.0
+            ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5 * yaw_scale
 
         # Tick innate FAP timers
         ag.eating_timer = max(0.0, ag.eating_timer - dt)
@@ -654,6 +656,7 @@ class UsdSkelTroopDriver:
             and not ag.sleeping
         )
         eff_fwd = float(fwd)
+        eff_strafe = float(strafe)
         if wants_shelter and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
             to_door_x = -1.50 - ag.x
             to_door_y = 0.0 - ag.y
@@ -685,16 +688,18 @@ class UsdSkelTroopDriver:
             ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
             eff_fwd = max(eff_fwd, 0.28)
 
-        # Slow down slightly while eating/grooming/drinking/sleeping/in bush
-        if ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0 or ag.sleeping:
-            eff_fwd *= 0.15
+        # Freeze planar locomotion while curled asleep or doing stationary FAPs (zero sleep-sliding!)
+        if ag.sleeping or ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0:
+            eff_fwd = 0.0
+            eff_strafe = 0.0
         elif ag.in_bush:
             eff_fwd *= 0.55
+            eff_strafe *= 0.55
 
         fx, fy = -math.sin(ag.yaw_rad), math.cos(ag.yaw_rad)
         rx, ry = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
-        vx = fx * eff_fwd + rx * float(strafe) * 0.45
-        vy = fy * eff_fwd + ry * float(strafe) * 0.45
+        vx = fx * eff_fwd + rx * eff_strafe * 0.45
+        vy = fy * eff_fwd + ry * eff_strafe * 0.45
         old_x, old_y = ag.x, ag.y
         nx, ny, bumped, in_bush, at_pet_door = self._resolve_collisions(name, old_x, old_y, old_x + vx * dt, old_y + vy * dt)
 

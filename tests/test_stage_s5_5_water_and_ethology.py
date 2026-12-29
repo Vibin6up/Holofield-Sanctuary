@@ -302,4 +302,24 @@ def test_s5_5_06_pet_and_human_doors_swing_and_pass_through(tmp_path: Path) -> N
         driver.step_world_props(dt=0.06)
     assert luna.x > -1.35, f"Luna failed to exit cabin onto porch during warm daytime: x={luna.x:.2f}, y={luna.y:.2f}"
 
+    # 6) Sleeping marmosets stay completely planted (zero sleep-sliding or spinning!)
+    luna.x, luna.y, luna.yaw_rad, luna.sleeping = -3.5, 0.0, 0.75, True
+    yaw0 = luna.yaw_rad
+    for _ in range(10):
+        driver.step_agent(
+            "luna",
+            fwd=0.45,
+            strafe=0.55,
+            body_dyaw=0.35,
+            head_yaw=0.0,
+            head_pitch=0.0,
+            vergence_rad=0.03,
+            outdoor_temp_c=4.0,
+            coat_wet=0.0,
+            sun_elev=-0.5,
+            dt=0.06,
+        )
+    assert math.hypot(luna.x - (-3.5), luna.y - 0.0) < 1e-4, f"Luna slid while sleeping: ({luna.x:.3f}, {luna.y:.3f})"
+    assert abs(luna.yaw_rad - yaw0) < 1e-4, f"Luna rotated while sleeping: yaw={luna.yaw_rad:.3f} vs {yaw0:.3f}"
+
 
