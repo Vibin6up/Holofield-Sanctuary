@@ -275,4 +275,31 @@ def test_s5_5_06_pet_and_human_doors_swing_and_pass_through(tmp_path: Path) -> N
     assert "btn-fs" in _INDEX_HTML
     assert "fs-hud" in _INDEX_HTML
 
+    # 4) Soft foliage does NOT set bumped=True (prevents circular bush-orbit loops!)
+    bx0, by0 = 1.75, 1.65  # Bush_0 center
+    _, _, bush_bumped, in_bush, _ = driver._resolve_collisions("pip", bx0 - 0.50, by0, bx0 - 0.20, by0)
+    assert in_bush is True and bush_bumped is False, f"Bush triggered hard bump: in_bush={in_bush}, bumped={bush_bumped}"
+
+    # 5) Daytime foraging exit instinct guides an indoor marmoset cleanly out through the pet door!
+    driver.agents["momo"].x, driver.agents["momo"].y = 2.0, 2.0  # clear doorway from step 1
+    luna = driver.agents["luna"]
+    luna.x, luna.y, luna.yaw_rad = -2.65, -0.25, math.pi  # facing away (-Y) inside cabin
+    luna.indoor_dwell_s = 20.0
+    for _ in range(80):
+        driver.step_agent(
+            "luna",
+            fwd=0.0,
+            strafe=0.0,
+            body_dyaw=0.0,
+            head_yaw=0.0,
+            head_pitch=0.0,
+            vergence_rad=0.03,
+            outdoor_temp_c=21.0,
+            coat_wet=0.0,
+            sun_elev=0.8,
+            dt=0.06,
+        )
+        driver.step_world_props(dt=0.06)
+    assert luna.x > -1.35, f"Luna failed to exit cabin onto porch during warm daytime: x={luna.x:.2f}, y={luna.y:.2f}"
+
 

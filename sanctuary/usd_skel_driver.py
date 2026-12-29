@@ -96,6 +96,8 @@ class AgentKinematics:
     leap_duration: float = 0.38
     leap_height: float = 0.18
     in_bush: bool = False
+    bush_dwell_s: float = 0.0
+    indoor_dwell_s: float = 0.0
     at_pet_door: bool = False
     climbing: bool = False
     climb_pitch_rad: float = 0.0
@@ -520,11 +522,10 @@ class UsdSkelTroopDriver:
             elif o.kind == "FOLIAGE":
                 if d < o.r:
                     in_bush = True
-                core_d = 0.20 + AGENT_RADIUS
+                core_d = 0.08 + AGENT_RADIUS
                 if d < core_d and d > 1e-6:
                     new_x = o.x + (dx / d) * core_d
                     new_y = o.y + (dy / d) * core_d
-                    bumped = True
 
         # 5) Deep stream hydro-barrier (unless safely crossing SteppingStone_0..3!)
         if self._on_stepping_stone(new_x, new_y) is None:
@@ -631,9 +632,27 @@ class UsdSkelTroopDriver:
         if ag.leap_timer > 0.0:
             ag.leap_timer = max(0.0, ag.leap_timer - dt)
 
-        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap!
+        # Track indoor & bush dwell timers for symmetric shelter/foraging balance
         in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
+        if in_cabin:
+            ag.indoor_dwell_s += dt
+        elif ag.x > -0.95:
+            ag.indoor_dwell_s = 0.0
+        ag.bush_dwell_s = (ag.bush_dwell_s + dt) if ag.in_bush else 0.0
+
+        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap!
         wants_shelter = (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
+        # Symmetric daytime foraging exit instinct: warm sunny day & lingered indoors -> walk ALL the way out onto the porch!
+        wants_forage_out = (
+            (in_cabin or ag.x < -0.95)
+            and sun_elev > 0.15
+            and outdoor_temp_c >= 15.0
+            and coat_wet < 0.25
+            and ag.indoor_dwell_s > 15.0
+            and ag.eating_timer <= 0.0
+            and ag.groom_timer <= 0.0
+            and not ag.sleeping
+        )
         eff_fwd = float(fwd)
         if wants_shelter and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
             to_door_x = -1.50 - ag.x
@@ -642,6 +661,29 @@ class UsdSkelTroopDriver:
             err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
             ag.yaw_rad += max(-0.08, min(0.08, err * 0.22))
             eff_fwd = max(eff_fwd, 0.26)
+        elif wants_forage_out:
+            exit_y = 0.0
+            if self.human_door_open and abs(ag.y - (-1.27)) < abs(ag.y):
+                exit_y = -1.27
+            # Align cleanly in front of doorway first, then walk straight out onto the porch
+            if abs(ag.y - exit_y) > 0.22 and ag.x < -1.85:
+                wp_x, wp_y = -1.95, exit_y
+            else:
+                wp_x, wp_y = -0.85, exit_y
+            tgt_yaw = math.atan2(-(wp_x - ag.x), wp_y - ag.y)
+            err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+            ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
+            eff_fwd = max(eff_fwd, 0.30)
+        elif ag.bush_dwell_s > 5.0 and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
+            # Bush-dwell release: inspect a bush for a few seconds, then steer gently back into the clearing
+            nearest_bx, nearest_by = min(BUSH_CENTERS, key=lambda b: math.hypot(ag.x - b[0], ag.y - b[1]))
+            out_dx, out_dy = ag.x - nearest_bx, ag.y - nearest_by
+            if math.hypot(out_dx, out_dy) < 1e-4:
+                out_dx, out_dy = 0.0, -1.0
+            tgt_yaw = math.atan2(-out_dx, out_dy)
+            err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+            ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
+            eff_fwd = max(eff_fwd, 0.28)
 
         # Slow down slightly while eating/grooming/drinking/sleeping/in bush
         if ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0 or ag.sleeping:
