@@ -191,22 +191,43 @@ def compute_skeleton_fk(
     translations: np.ndarray,
     rotations: np.ndarray,
     scales: np.ndarray | None = None,
+    needed_indices: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute character-local `(world_pos (J,3), world_rot (J,3,3))` matching `UsdSkel`."""
+    """Compute character-local `(world_pos (J,3), world_rot (J,3,3))` matching `UsdSkel`.
+
+    When `needed_indices` is supplied, only joints in that precomputed topologically
+    ordered ancestor subset are evaluated (skipping unused fingers/toes/tail!).
+    """
     n = len(parent_indices)
-    local_r = quat_to_rotmat_batch(rotations)
-    world_p = np.empty((n, 3), dtype=np.float32)
-    world_r = np.empty((n, 3, 3), dtype=np.float32)
+    world_p = np.zeros((n, 3), dtype=np.float32)
+    world_r = np.zeros((n, 3, 3), dtype=np.float32)
+    if needed_indices is None:
+        local_r = quat_to_rotmat_batch(rotations)
+        if scales is not None:
+            local_r = local_r * scales[:, None, :]
+        for i in range(n):
+            pi = int(parent_indices[i])
+            if pi < 0:
+                world_p[i] = translations[i]
+                world_r[i] = local_r[i]
+            else:
+                world_p[i] = world_p[pi] + world_r[pi] @ translations[i]
+                world_r[i] = world_r[pi] @ local_r[i]
+        return world_p, world_r
+
+    sub_idx = np.asarray(needed_indices, dtype=np.int32)
+    sub_r = quat_to_rotmat_batch(rotations[sub_idx])
     if scales is not None:
-        local_r = local_r * scales[:, None, :]
-    for i in range(n):
-        pi = int(parent_indices[i])
+        sub_r = sub_r * scales[sub_idx, None, :]
+    for k, i in enumerate(sub_idx):
+        ii = int(i)
+        pi = int(parent_indices[ii])
         if pi < 0:
-            world_p[i] = translations[i]
-            world_r[i] = local_r[i]
+            world_p[ii] = translations[ii]
+            world_r[ii] = sub_r[k]
         else:
-            world_p[i] = world_p[pi] + world_r[pi] @ translations[i]
-            world_r[i] = world_r[pi] @ local_r[i]
+            world_p[ii] = world_p[pi] + world_r[pi] @ translations[ii]
+            world_r[ii] = world_r[pi] @ sub_r[k]
     return world_p, world_r
 
 
@@ -566,6 +587,22 @@ class CharacterAnimationController:
         self._idx_fing_r = self.joint_index.get("fingers_R", -1)
         self._tail_indices = tuple(self.joint_index.get(f"tail_0{s}", -1) for s in range(1, 8))
 
+        # Precompute minimal topologically-ordered FK ancestor chains (eye/jaw & eye/jaw+hands)
+        def _ancestor_chain(targets: Sequence[int]) -> tuple[int, ...]:
+            need: set[int] = set()
+            for ti in targets:
+                cur = int(ti)
+                while cur >= 0 and cur not in need:
+                    need.add(cur)
+                    cur = int(self.parent_indices[cur])
+            return tuple(sorted(need))
+
+        self._fk_eye_chain = _ancestor_chain([self._idx_eye_l, self._idx_eye_r, self._idx_jaw])
+        self._fk_full_hand_chain = _ancestor_chain([
+            self._idx_eye_l, self._idx_eye_r, self._idx_jaw,
+            self._idx_hand_l, self._idx_hand_r, self._idx_fing_l, self._idx_fing_r,
+        ])
+
         # Precompute binary joint masks for masked upper-body overlays
         self._mask_call = np.array(
             [1.0 if jn in _UPPER_CALL_BONES else 0.0 for jn in self.target_joint_names],
@@ -635,6 +672,7 @@ class CharacterAnimationController:
         vergence_rad: float = 0.03,
         overlay_clip: Optional[str] = None,
         blend_s: float = 0.16,
+        need_hands: bool = True,
     ) -> ComposedPose:
         dt = max(0.0, min(0.25, float(dt)))
         if target_clip not in self._remaps:
@@ -716,9 +754,10 @@ class CharacterAnimationController:
                 else:
                     mask = self._mask_call
                 w_vec = mask * _smoothstep01(self._overlay.weight)
-                # Blend masked joints cleanly with shortest-path SLERP
-                for j_i in np.flatnonzero(w_vec > 1e-4):
-                    q_cur[j_i] = quat_slerp_batch(q_cur[j_i : j_i + 1], q_ov[j_i : j_i + 1], float(w_vec[j_i]))[0]
+                ov_idx = np.flatnonzero(w_vec > 1e-4)
+                if ov_idx.size > 0:
+                    w_ov = _smoothstep01(self._overlay.weight)
+                    q_cur[ov_idx] = quat_slerp_batch(q_cur[ov_idx], q_ov[ov_idx], float(w_ov))
 
         # Build exact target translations: own non-root lengths + scaled pelvis Z displacement ONLY (zero XY drift!)
         t_out = self.rest_t.copy()
@@ -785,7 +824,8 @@ class CharacterAnimationController:
             q_out[self._idx_eye_r] = quat_mul_single(self.rest_q[self._idx_eye_r], quat_from_axis_angle_np((0.0, 0.0, 1.0), +v))
 
         q_out = quat_normalize_batch(q_out)
-        wp, wr = compute_skeleton_fk(self.parent_indices, t_out, q_out, self.rest_s)
+        fk_chain = self._fk_full_hand_chain if need_hands else self._fk_eye_chain
+        wp, wr = compute_skeleton_fk(self.parent_indices, t_out, q_out, self.rest_s, needed_indices=fk_chain)
 
         # Forward axis of character-local eye bones (+Y in rest bind frame)
         def _eye_info(idx: int, fallback: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
@@ -817,7 +857,7 @@ class CharacterAnimationController:
             overlay_clip=active_overlay_name,
             translations=t_out,
             rotations=q_out,
-            scales=self.rest_s.copy(),
+            scales=self.rest_s,
             eye_L_pos=el_p,
             eye_R_pos=er_p,
             eye_L_fwd=el_f,

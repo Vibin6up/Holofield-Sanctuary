@@ -28,6 +28,7 @@ from sanctuary.animation_library import (
     select_caregiver_clip,
     select_marmoset_clip,
 )
+from sanctuary.discovery_physics import DiscoveryPhysicsEngine
 from sanctuary.primate_motor import BehaviorState, quat_mul
 from sanctuary.scene_builder import _stream_x, _terrain_height
 
@@ -148,6 +149,14 @@ class AgentKinematics:
     active_frame: float = 0.0
     active_overlay: str = ""
     active_overlay_frame: float = 0.0
+    grounded: bool = True
+    vz: float = 0.0
+    tactile_force: float = 0.0
+    tactile_yield: float = 0.0
+    holding_load: float = 0.0
+    surface_tilt: tuple[float, float] = (0.0, 0.0)
+    audio_ego: dict = field(default_factory=dict)
+    last_ground_z: float = 0.0
 
 
 @dataclass
@@ -216,8 +225,11 @@ def _prim_world_xy(prim: Usd.Prim) -> Optional[tuple[float, float]]:
 class UsdSkelTroopDriver:
     """Updates 40-bone `UsdSkel.Animation`, obstacle avoidance, innate FAPs & eye cameras."""
 
-    def __init__(self, stage: Usd.Stage, *, anim_dir: Optional[Path] = None) -> None:
+    def __init__(self, stage: Usd.Stage, *, anim_dir: Optional[Path] = None, instinct_assist: float = 1.0) -> None:
         self.stage = stage
+        self.instinct_assist: float = float(instinct_assist)
+        self.discovery = DiscoveryPhysicsEngine(stage)
+        self._last_agent_inputs: Dict[str, dict] = {}
         self.anim_library = SanctuaryAnimationLibrary.load(anim_dir)
         self._anim_ctrls: Dict[str, CharacterAnimationController] = {}
         self._cg_anim_ctrl: Optional[CharacterAnimationController] = None
@@ -231,13 +243,8 @@ class UsdSkelTroopDriver:
         self._gums: list[tuple[float, float, float]] = []
         self._gum_cooldowns: list[float] = []
         self._door_angle_deg: float = 0.0
-        self._pet_door_rot_op: Optional[UsdGeom.XformOp] = None
-        flap_prim = stage.GetPrimAtPath("/World/Cabin/PetDoorFlap")
-        if flap_prim.IsValid():
-            for op in UsdGeom.Xformable(flap_prim).GetOrderedXformOps():
-                if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
-                    self._pet_door_rot_op = op
-                    break
+        self._pet_door_rot_op: Optional[UsdGeom.XformOp] = self.discovery._pet_door_rot_op
+        self._pet_door_hinge_attr = self.discovery._pet_door_hinge_attr
         self.human_door_open: bool = False
         self.caregiver_near_human_door: bool = False
         self.caregiver = CaregiverKinematics()
@@ -549,23 +556,29 @@ class UsdSkelTroopDriver:
         return None
 
     def _ground_z(self, x: float, y: float) -> float:
+        # Elevated/tilted discovery supports (StepBlock_0..1, BirchFootlog, SeesawPlank)
+        sup_z, _, _ = self.discovery.support_height_and_tilt(x, y)
         # Cabin interior
         if -5.45 <= x <= -1.55 and -2.45 <= y <= 2.45:
             # East window perch + ramp elevation
             if -1.99 <= x <= -1.57 and 0.88 <= y <= 1.99:
-                return 0.745
+                return max(0.745, sup_z if sup_z is not None else -99.0)
             if -2.02 <= x <= -1.62 and 0.42 <= y < 0.88:
                 t = (y - 0.42) / (0.88 - 0.42)
-                return 0.04 + 0.705 * max(0.0, min(1.0, t))
+                ramp_z = 0.04 + 0.705 * max(0.0, min(1.0, t))
+                return max(ramp_z, sup_z if sup_z is not None else -99.0)
             # Cozy nest cushion inside SleepingBasket
             if math.hypot(x + 4.05, y - 0.95) < 0.21:
-                return 0.135
-            return 0.04
+                return max(0.135, sup_z if sup_z is not None else -99.0)
+            return max(0.04, sup_z if sup_z is not None else -99.0)
         # Smooth porch + PorchStep riser transition (zero Z-pop!)
         if -1.55 < x <= -0.40 and -2.10 <= y <= 0.90:
-            return 0.08
+            return max(0.08, sup_z if sup_z is not None else -99.0)
         if -0.40 < x <= -0.14 and -2.05 <= y <= 0.85:
-            return 0.08 * (1.0 - max(0.0, min(1.0, (x + 0.40) / 0.26)))
+            step_z = 0.08 * (1.0 - max(0.0, min(1.0, (x + 0.40) / 0.26)))
+            return max(step_z, sup_z if sup_z is not None else -99.0)
+        if sup_z is not None:
+            return float(sup_z)
         stone_z = self._on_stepping_stone(x, y)
         if stone_z is not None:
             return stone_z
@@ -615,7 +628,9 @@ class UsdSkelTroopDriver:
             bumped = True
 
         # 2) Airtight Cabin walls with ZERO doorway dead-zone trap!
-        in_pet_door = abs(new_y) <= 0.25
+        # In discovery mode (instinct_assist < 0.5), PetDoorFlap blocks crossing until |theta| >= 38 deg!
+        pet_door_open = (self.instinct_assist >= 0.5) or self.discovery.is_pet_door_passable()
+        in_pet_door = pet_door_open and (abs(new_y) <= 0.25)
         in_human_door = self.human_door_open and (-1.66 <= new_y <= -0.88)
         in_east_door_tunnel = (in_pet_door or in_human_door) and (-1.85 <= old_x <= -1.15)
         was_inside = (-5.42 <= old_x <= -1.52) and (-2.42 <= old_y <= 2.42)
@@ -636,7 +651,7 @@ class UsdSkelTroopDriver:
             if new_x < -5.30:
                 new_x = -5.30
                 bumped = True
-            # East wall passable ONLY at pet-door or open human door
+            # East wall passable ONLY at open pet-door or open human door
             if new_x > -1.64 and not (in_pet_door or in_human_door):
                 new_x = -1.64
                 bumped = True
@@ -689,8 +704,10 @@ class UsdSkelTroopDriver:
                     new_x = o.x + (dx / d) * core_d
                     new_y = o.y + (dy / d) * core_d
 
-        # 5) Deep stream hydro-barrier (unless safely crossing SteppingStone_0..3!)
-        if self._on_stepping_stone(new_x, new_y) is None:
+        # 5) Deep stream hydro-barrier (unless safely crossing SteppingStone_0..3 or BirchFootlog!)
+        # Note: y=-2.5 always remains blocked because neither stones nor footlog span there.
+        on_support = self.discovery.support_height_and_tilt(new_x, new_y)[0] is not None
+        if self._on_stepping_stone(new_x, new_y) is None and not on_support:
             sx = _stream_x(new_y)
             ds = new_x - sx
             if abs(ds) < 0.60:
@@ -718,12 +735,10 @@ class UsdSkelTroopDriver:
             Gf.Quatf(float(q[0]), float(q[1]), float(q[2]), float(q[3]))
             for q in pose.rotations
         ]
-        t_out = [
-            Gf.Vec3f(float(v[0]), float(v[1]), float(v[2]))
-            for v in pose.translations
-        ]
         sh.anim.GetRotationsAttr().Set(Vt.QuatfArray(rot_out))
-        sh.anim.GetTranslationsAttr().Set(Vt.Vec3fArray(t_out))
+        sh.anim.GetTranslationsAttr().Set(
+            Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(pose.translations, dtype=np.float32))
+        )
         # Track max joint deviation from identity for telemetry parity
         ws = np.clip(np.abs(pose.rotations[:, 0]), 0.0, 1.0)
         return float(np.degrees(2.0 * np.arccos(ws)).max())
@@ -901,6 +916,8 @@ class UsdSkelTroopDriver:
             ov_clip = "call_trill" if calling_kind == "trill" else "call_phee"
             target_clip = select_marmoset_clip(b, perched=perched, grooming_role=grooming_role, calling_kind="")
 
+        ag_ref = self.agents.get(name)
+        need_hands = (ag_ref is not None and ag_ref.held_food is not None)
         pose = ctrl.step(
             target_clip=target_clip,
             dt=dt,
@@ -911,6 +928,7 @@ class UsdSkelTroopDriver:
             head_cock=head_cock,
             vergence_rad=vergence_rad,
             overlay_clip=ov_clip,
+            need_hands=need_hands,
         )
         self.apply_authored_pose(
             name, pose, head_yaw=head_yaw, head_pitch=head_pitch, vergence_rad=vergence_rad,
@@ -981,12 +999,32 @@ class UsdSkelTroopDriver:
         outdoor_temp_c: float = 21.0,
         coat_wet: float = 0.0,
         sun_elev: float = 0.5,
+        leap: float = 0.0,
+        interact: float = 0.0,
+        climb_vert: float = 0.0,
+        call_cmd: str = "",
         dt: float = 0.06,
     ) -> AgentKinematics:
         ag = self.agents[name]
+        self._last_agent_inputs[name] = {
+            "fwd": float(fwd),
+            "strafe": float(strafe),
+            "leap": float(leap),
+            "interact": float(interact),
+            "climb_vert": float(climb_vert),
+            "call_cmd": str(call_cmd or ""),
+        }
         if not ag.sleeping:
             yaw_scale = 0.2 if (ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0) else 1.0
             ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5 * yaw_scale
+
+        # Explicit brain-commanded vocalizations
+        if call_cmd in ("phee", "trill") and ag.call_timer <= 0.0 and not ag.sleeping:
+            ag.call_timer = (35.0 / 30.0) if call_cmd == "phee" else (23.0 / 30.0)
+            ag.call_kind = call_cmd
+            ag.call_cooldown = 4.0
+            ag.social_calls += 1
+            self._record_call(ag, call_cmd)
 
         # Tick innate FAP timers
         ag.eating_timer = max(0.0, ag.eating_timer - dt)
@@ -1005,7 +1043,8 @@ class UsdSkelTroopDriver:
 
         old_x, old_y, old_z = ag.x, ag.y, ag.z
         in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
-        wants_shelter = (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
+        assist_on = self.instinct_assist >= 0.5
+        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
 
         # ── Real 3D Arboreal Tree-Trunk & Branch Climbing ──
         if ag.arboreal_mode == "trunk" and 0 <= ag.arboreal_tree_idx < len(TREE_SPECS):
@@ -1146,11 +1185,12 @@ class UsdSkelTroopDriver:
             ag.indoor_dwell_s = 0.0
         ag.bush_dwell_s = (ag.bush_dwell_s + dt) if ag.in_bush else 0.0
 
-        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap!
-        wants_shelter = (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
+        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap (disabled when instinct_assist < 0.5)!
+        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
         # Symmetric daytime foraging exit instinct: warm sunny day & lingered indoors -> walk ALL the way out onto the porch!
         wants_forage_out = (
-            (in_cabin or ag.x < -0.95)
+            assist_on
+            and (in_cabin or ag.x < -0.95)
             and sun_elev > 0.15
             and outdoor_temp_c >= 15.0
             and coat_wet < 0.25
@@ -1181,7 +1221,7 @@ class UsdSkelTroopDriver:
             err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
             ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
             eff_fwd = max(eff_fwd, 0.30)
-        elif ag.bush_dwell_s > 5.0 and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
+        elif assist_on and ag.bush_dwell_s > 5.0 and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
             # Bush-dwell release: inspect a bush for a few seconds, then steer gently back into the clearing
             nearest_bx, nearest_by = min(BUSH_CENTERS, key=lambda b: math.hypot(ag.x - b[0], ag.y - b[1]))
             out_dx, out_dy = ag.x - nearest_bx, ag.y - nearest_by
@@ -1191,7 +1231,7 @@ class UsdSkelTroopDriver:
             err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
             ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
             eff_fwd = max(eff_fwd, 0.28)
-        elif not wants_shelter and not ag.sleeping and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
+        elif assist_on and not wants_shelter and not ag.sleeping and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
             # Gentle attraction to nearby Caregiver-tossed fruit treats
             nearest_treat = None
             nearest_td = 2.6
@@ -1208,7 +1248,8 @@ class UsdSkelTroopDriver:
                 ag.yaw_rad += max(-0.16, min(0.16, err * 0.40))
                 eff_fwd = max(eff_fwd, 0.30)
 
-        # Ground -> Trunk climb latch when awake & moving toward a Sanctuary tree trunk!
+        # Ground -> Trunk climb latch (auto-latch in showcase mode; requires climb_vert > 0.2 in discovery mode!)
+        can_climb_latch = (abs(eff_fwd) > 0.08) if assist_on else (float(climb_vert) > 0.2)
         if (
             ag.arboreal_mode == ""
             and ag.arboreal_cooldown_s <= 0.0
@@ -1216,8 +1257,8 @@ class UsdSkelTroopDriver:
             and not wants_shelter
             and ag.eating_timer <= 0.0
             and ag.groom_timer <= 0.0
-            and sun_elev > 0.05
-            and abs(eff_fwd) > 0.08
+            and (sun_elev > 0.05 or not assist_on)
+            and can_climb_latch
         ):
             for ti, (tx, ty, tr) in enumerate(TREE_TRUNKS):
                 if math.hypot(ag.x - tx, ag.y - ty) <= tr + AGENT_RADIUS + 0.10:
@@ -1246,21 +1287,47 @@ class UsdSkelTroopDriver:
         old_x, old_y = ag.x, ag.y
         nx, ny, bumped, in_bush, at_pet_door = self._resolve_collisions(name, old_x, old_y, old_x + vx * dt, old_y + vy * dt)
 
-        # Ground Z + smooth hop/ramp/perch elevation
+        # Ground Z + ballistic gravity (discovery mode) or smooth hop/ramp/perch elevation (showcase mode)
         base_z = self._ground_z(nx, ny)
         old_base_z = self._ground_z(old_x, old_y)
-        if base_z - old_base_z > 0.08 and ag.leap_timer <= 0.0:
-            ag.leap_timer = ag.leap_duration
-        leap_arc = 0.0
-        if ag.leap_timer > 0.0:
-            u = 1.0 - (ag.leap_timer / max(1e-3, ag.leap_duration))
-            # Align physical flight arc to authored leap_hop takeoff (F5, u=0.25) -> landing (F13, u=0.68)!
-            if 0.25 <= u <= 0.68:
-                fu = (u - 0.25) / (0.68 - 0.25)
-                leap_arc = ag.leap_height * 4.0 * fu * (1.0 - fu)
-        nz = base_z + leap_arc
+        _, roll_t, pitch_t = self.discovery.support_height_and_tilt(nx, ny)
+        ag.surface_tilt = (float(roll_t), float(pitch_t))
+        if not assist_on:
+            if ag.grounded and float(leap) > 0.25 and ag.eating_timer <= 0.0 and not ag.sleeping:
+                ag.vz = 2.4 + 1.4 * min(1.0, float(leap))
+                ag.grounded = False
+                ag.leap_timer = ag.leap_duration
+            if (not ag.grounded) or (ag.z > base_z + 0.04):
+                ag.grounded = False
+                ag.vz -= 9.81 * dt
+                nz = ag.z + ag.vz * dt
+                if nz <= base_z:
+                    nz = base_z
+                    ag.vz = 0.0
+                    ag.grounded = True
+                    ag.leap_timer = 0.0
+            else:
+                nz = base_z
+                ag.vz = 0.0
+                ag.grounded = True
+            vz_kin = (nz - ag.z) / max(1e-4, dt)
+        else:
+            if base_z - old_base_z > 0.08 and ag.leap_timer <= 0.0:
+                ag.leap_timer = ag.leap_duration
+            leap_arc = 0.0
+            if ag.leap_timer > 0.0:
+                u = 1.0 - (ag.leap_timer / max(1e-3, ag.leap_duration))
+                # Align physical flight arc to authored leap_hop takeoff (F5, u=0.25) -> landing (F13, u=0.68)!
+                if 0.25 <= u <= 0.68:
+                    fu = (u - 0.25) / (0.68 - 0.25)
+                    leap_arc = ag.leap_height * 4.0 * fu * (1.0 - fu)
+            nz = base_z + leap_arc
+            ag.grounded = (leap_arc <= 0.005)
+            vz_kin = (nz - ag.z) / max(1e-4, dt)
+            ag.vz = vz_kin
+        ag.last_ground_z = float(base_z)
 
-        ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, (nz - ag.z) / dt)
+        ag.vel_xyz = ((nx - old_x) / dt, (ny - old_y) / dt, vz_kin)
         ag.distance_m += math.hypot(nx - old_x, ny - old_y)
         ag.x, ag.y, ag.z = nx, ny, nz
         ag.bumped = bumped
@@ -1352,6 +1419,7 @@ class UsdSkelTroopDriver:
         rec = {"seq": self._call_seq, "caller": ag.name, "kind": kind, "t": round(self._sim_time, 1)}
         ag.last_call_event = rec
         self.recent_call_events = (self.recent_call_events + [rec])[-8:]
+        self.discovery.emit_sound("troop_call", ag.x, ag.y, ag.z + 0.18, amp=1.0 if kind == "phee" else 0.72)
         return rec
 
     def drop_caregiver_treat(self) -> Optional[dict]:
@@ -1372,6 +1440,7 @@ class UsdSkelTroopDriver:
         tr["vel"] = [1.45 * fx, 1.45 * fy, 1.05]
         tr["t_op"].Set(Gf.Vec3d(start_x, start_y, start_z))
         UsdGeom.Imageable(tr["prim"]).MakeVisible()
+        self.discovery.emit_sound("caregiver", cg.x, cg.y, cg.z + 1.2, amp=0.95)
         cg.wave_timer = max(cg.wave_timer, 0.9)
         for ag in self.agents.values():
             if math.hypot(cg.x - ag.x, cg.y - ag.y) < 5.5:
@@ -1424,21 +1493,25 @@ class UsdSkelTroopDriver:
                     fruit["available"] = True
                     UsdGeom.Imageable(fruit["prim"]).MakeVisible()
 
-        # Innate FAP #1: Swing hinged pet-flap door open smoothly when any marmoset pushes it
-        target_angle = 0.0
-        for ag in self.agents.values():
-            if abs(ag.x - (-1.5)) < 0.72 and abs(ag.y) < 0.44:
-                # +72 deg swings inward (-X) when entering from porch; -72 deg swings outward (+X)
-                target_angle = 72.0 if ag.x > -1.5 else -72.0
-                break
-        self._door_angle_deg += (target_angle - self._door_angle_deg) * min(1.0, 10.0 * dt)
-        if self._pet_door_rot_op is not None:
-            self._pet_door_rot_op.Set(float(self._door_angle_deg))
-        hinge = self.stage.GetPrimAtPath("/World/Cabin/PetDoorHinge")
-        if hinge.IsValid():
-            attr = hinge.GetAttribute("drive:angular:physics:targetPosition")
-            if attr:
-                attr.Set(float(self._door_angle_deg))
+        # Advance all 10 deterministic discovery physics ODEs (single writer owns PetDoorFlap!)
+        per_ag = self.discovery.step(
+            self.agents,
+            self.caregiver,
+            dt=dt,
+            instinct_assist=self.instinct_assist,
+            agent_inputs=self._last_agent_inputs,
+        )
+        self._door_angle_deg = float(self.discovery.pet_door_deg)
+        for nm, info in per_ag.items():
+            ag_d = self.agents.get(nm)
+            if ag_d is None:
+                continue
+            ag_d.tactile_force = float(info["tactile_force"])
+            ag_d.tactile_yield = float(info["tactile_yield"])
+            ag_d.holding_load = float(info["holding_load"])
+            ag_d.audio_ego = self.discovery.compute_audio_ego(ag_d.x, ag_d.y, ag_d.z + 0.16, ag_d.yaw_rad)
+            if info.get("splash"):
+                ag_d.reward_pending -= 0.05
 
         # Innate FAP #4a: Paired social allo-grooming between calm nearby troopmates
         names = list(self.agents.keys())
@@ -1522,12 +1595,15 @@ class UsdSkelTroopDriver:
         crouch: bool = False,
         trigger_wave: bool = False,
         trigger_toss_fruit: bool = False,
+        trigger_interact: bool = False,
+        trigger_call_cue: bool = False,
         dt: float = 0.06,
     ) -> CaregiverKinematics:
         """Move, look, kneel & wave with the embodied Caregiver avatar (+ auto-open Human Door)."""
         from sanctuary.primate_motor import quat_from_axis_angle, quat_from_euler_xyz
 
         cg = self.caregiver
+        cg._interacting = bool(trigger_interact)  # type: ignore[attr-defined]
         cg.yaw_rad += float(dyaw)
         cg.pitch_rad = max(-1.15, min(0.95, cg.pitch_rad + float(dpitch)))
         cg.crouching = bool(crouch)
@@ -1603,26 +1679,29 @@ class UsdSkelTroopDriver:
         if step_dist > 1e-4:
             cg.walk_phase = (cg.walk_phase + step_dist * 4.2) % (2.0 * math.pi)
 
-        # Keep dynamic Caregiver obstacle synced so marmosets navigate around YOU!
-        updated_obs = []
-        found_cg = False
-        for o in self._obstacles:
-            if o.name == "Caregiver":
+        # Keep dynamic Caregiver obstacle synced only when moved (> 1e-5 m)
+        if step_dist > 1e-5:
+            updated_obs = []
+            found_cg = False
+            for o in self._obstacles:
+                if o.name == "Caregiver":
+                    updated_obs.append(_CylObstacle("Caregiver", cg.x, cg.y, 0.38, "SOLID"))
+                    found_cg = True
+                else:
+                    updated_obs.append(o)
+            if not found_cg:
                 updated_obs.append(_CylObstacle("Caregiver", cg.x, cg.y, 0.38, "SOLID"))
-                found_cg = True
-            else:
-                updated_obs.append(o)
-        if not found_cg:
-            updated_obs.append(_CylObstacle("Caregiver", cg.x, cg.y, 0.38, "SOLID"))
-        self._obstacles = updated_obs
+            self._obstacles = updated_obs
 
         # Smooth kneel / stand eye height interpolation
         tgt_eye = 0.82 if cg.crouching else 1.64
         cg.eye_height += (tgt_eye - cg.eye_height) * min(1.0, 9.0 * dt)
 
         # Friendly Wave / Call Troop triggers marmoset orientation & trill calls!
-        if trigger_wave:
-            cg.wave_timer = 2.0
+        if trigger_wave or trigger_call_cue:
+            if trigger_wave:
+                cg.wave_timer = 2.0
+            self.discovery.emit_sound("caregiver", cg.x, cg.y, cg.z + cg.eye_height - 0.15, amp=1.0)
             for ag in self.agents.values():
                 d = math.hypot(cg.x - ag.x, cg.y - ag.y)
                 if d < 5.0:

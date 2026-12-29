@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -66,7 +67,9 @@ class PortalBridge:
             "day_length_sec": 900.0,
         }
         self._move_delta = [0.0, 0.0, 0.0]
-        self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False}
+        self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False, "interact": False, "call_cue": False}
+        self.last_viewer_ts: float = 0.0
+        self.instinct_assist: float = 1.0
 
     def update_media(
         self,
@@ -84,10 +87,12 @@ class PortalBridge:
                 self._telemetry = dict(telemetry)
 
     def get_frame_jpg(self) -> bytes:
+        self.last_viewer_ts = time.monotonic()
         with self._lock:
             return self._frame_jpg
 
     def get_eyes_jpg(self) -> bytes:
+        self.last_viewer_ts = time.monotonic()
         with self._lock:
             return self._eyes_jpg
 
@@ -122,7 +127,7 @@ class PortalBridge:
         with self._lock:
             out = dict(self._avatar_input)
             out["crouch"] = bool(self._controls.get("avatar_crouch", False))
-            self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False}
+            self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False, "toss_fruit": False, "interact": False, "call_cue": False}
             return out
 
     def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -188,6 +193,12 @@ class PortalBridge:
                 self._avatar_input["wave"] = True
             if payload.get("avatar_toss_fruit"):
                 self._avatar_input["toss_fruit"] = True
+            if payload.get("avatar_interact"):
+                self._avatar_input["interact"] = True
+            if payload.get("avatar_call_cue"):
+                self._avatar_input["call_cue"] = True
+            if "instinct_assist" in payload:
+                self.instinct_assist = max(0.0, min(1.0, float(payload["instinct_assist"])))
             if "avatar_dyaw" in payload:
                 self._avatar_input["dyaw"] += max(-0.8, min(0.8, float(payload["avatar_dyaw"])))
 
@@ -1115,6 +1126,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
 class _PortalHTTPHandler(BaseHTTPRequestHandler):
     bridge: PortalBridge
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -1124,6 +1136,7 @@ class _PortalHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
         self.wfile.write(body)
 

@@ -106,6 +106,11 @@ def main() -> int:
                 el = torch.from_numpy(obs.eyes_rgb[i, 0]).float().div_(255.0)
                 er = torch.from_numpy(obs.eyes_rgb[i, 1]).float().div_(255.0)
                 pv = s.get("proprio_vel_3d", [0.0, 0.0, 0.0])
+                ambient_temp = float(s.get("ambient_temp_c", 22.0))
+                wet_coat = float(s.get("coat_wetness", 0.0))
+                # Strictly egocentric inference — NO global weather boolean leak!
+                inferred_raining = (wet_coat > 0.12) and (ambient_temp > 2.5)
+                inferred_snowing = (wet_coat > 0.12) and (ambient_temp <= 2.5)
                 telem = troop[i].perceive_and_act(
                     el,
                     er,
@@ -115,9 +120,9 @@ def main() -> int:
                     reward_signal=float(s.get("reward", 0.0)),
                     head_yaw_curr=float(s.get("head_yaw", 0.0)),
                     head_pitch_curr=float(s.get("head_pitch", 0.0)),
-                    ambient_temp_c=float(s.get("ambient_temp_c", 22.0)),
-                    raining=bool(obs.weather.get("raining", False)),
-                    snowing=bool(obs.weather.get("snowing", False)),
+                    ambient_temp_c=ambient_temp,
+                    raining=inferred_raining,
+                    snowing=inferred_snowing,
                     under_roof=bool(s.get("under_roof", 1)),
                     impact_impulse=float(s.get("pain_nociception", 0.0)),
                 )

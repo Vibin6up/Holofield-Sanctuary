@@ -96,10 +96,10 @@ def bake_terrain_composite(
     dl_dir: Path = DL_DIR,
     out_dir: Path = TEX_OUT_DIR,
     *,
-    size: int = 2048,
+    size: int = 4096,
     force: bool = False,
 ) -> dict[str, Path]:
-    """Composite 2K multi-zone woodland terrain PBR maps matching UV [0..1] over [-7.5, +7.5]."""
+    """Composite 4K multi-zone woodland terrain PBR maps matching UV [0..1] over [-7.5, +7.5]."""
     out = {
         "diff": out_dir / "terrain_composite_diff.jpg",
         "rough": out_dir / "terrain_composite_rough.jpg",
@@ -109,17 +109,17 @@ def bake_terrain_composite(
         return out
 
     tex = dl_dir / "textures"
-    g_diff = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_Color.jpg", size, 9)
-    g_rough = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_Roughness.jpg", size, 9, mode="L")
-    g_nor = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_NormalGL.jpg", size, 9)
+    g_diff = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_Color.jpg", size, 8)
+    g_rough = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_Roughness.jpg", size, 8, mode="L")
+    g_nor = _tile_image(tex / "Ground037" / "Ground037_2K-JPG_NormalGL.jpg", size, 8)
 
-    f_diff = _tile_image(tex / "forest_floor" / "forest_floor_diff_2k.jpg", size, 10) * np.array([0.72, 0.70, 0.65], dtype=np.float32)
-    f_rough = _tile_image(tex / "forest_floor" / "forest_floor_rough_2k.jpg", size, 10, mode="L")
-    f_nor = _tile_image(tex / "forest_floor" / "forest_floor_nor_gl_2k.jpg", size, 10)
+    f_diff = _tile_image(tex / "forest_floor" / "forest_floor_diff_2k.jpg", size, 9) * np.array([0.70, 0.62, 0.52], dtype=np.float32)
+    f_rough = _tile_image(tex / "forest_floor" / "forest_floor_rough_2k.jpg", size, 9, mode="L")
+    f_nor = _tile_image(tex / "forest_floor" / "forest_floor_nor_gl_2k.jpg", size, 9)
 
-    m_diff = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Color.jpg", size, 10) * np.array([0.78, 0.86, 0.72], dtype=np.float32)
-    m_rough = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg", size, 10, mode="L")
-    m_nor = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg", size, 10)
+    m_diff = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Color.jpg", size, 9) * np.array([0.54, 0.62, 0.44], dtype=np.float32)
+    m_rough = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg", size, 9, mode="L")
+    m_nor = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg", size, 9)
 
     # World coordinates corresponding to image pixels (row 0 = v=1 = y=+7.5 in USD/PIL top-down)
     xs = np.linspace(-7.5, 7.5, size, dtype=np.float32)[None, :]
@@ -128,27 +128,33 @@ def bake_terrain_composite(
     noise_macro = _fbm(size, size, ((6, 0.50), (14, 0.30), (30, 0.20)), seed=101)
     noise_micro = _fbm(size, size, ((10, 0.55), (24, 0.45)), seed=202)
 
-    # Leaf-litter mask around tree bases & organic outer patches
+    # Rich dark forest-humus leaf-litter mask around trees, edges & organic patches
     tree_dist = np.full((size, size), 99.0, dtype=np.float32)
     for tx, ty in TREE_CENTERS:
         d = np.hypot(xs - tx, ys - ty)
         tree_dist = np.minimum(tree_dist, d)
-    near_tree = 1.0 - _smoothstep(1.2, 3.8, tree_dist + (noise_macro - 0.5) * 1.4)
+    near_tree = 1.0 - _smoothstep(1.0, 3.9, tree_dist + (noise_macro - 0.5) * 1.4)
     edge_dist = np.maximum(np.abs(xs), np.abs(ys))
-    near_edge = _smoothstep(4.5, 7.2, edge_dist + (noise_macro - 0.5) * 1.1)
-    leaf_mask = np.clip(0.20 * noise_macro + 0.78 * np.maximum(near_tree, 0.55 * near_edge), 0.0, 0.85)
+    near_edge = _smoothstep(3.8, 7.0, edge_dist + (noise_macro - 0.5) * 1.2)
+    leaf_mask = np.clip(0.32 + 0.30 * noise_macro + 0.62 * np.maximum(near_tree, 0.65 * near_edge), 0.18, 0.90)
 
-    # Moss mask along stream banks & shady north cabin eaves
+    # Worn earthy woodland footpath from PorchStep (-0.25, -1.1) -> SteppingStones (3.4, 0.15)
+    t_path = np.clip((xs - (-0.25)) / (3.40 - (-0.25)), 0.0, 1.0)
+    y_path = -1.10 + t_path * 1.25 + 0.32 * np.sin(t_path * math.pi)
+    d_path = np.abs(ys - y_path) + (noise_micro - 0.5) * 0.22
+    path_mask = (1.0 - _smoothstep(0.28, 0.72, d_path)) * _smoothstep(-0.5, -0.05, xs) * (1.0 - _smoothstep(3.1, 3.9, xs))
+
+    # Muted moss mask strictly along damp stream banks & shady north cabin eaves
     ds_stream = np.abs(xs - _stream_x_arr(ys))
-    stream_moss = 1.0 - _smoothstep(0.65, 1.85, ds_stream + (noise_micro - 0.5) * 0.65)
+    stream_moss = 1.0 - _smoothstep(0.75, 1.75, ds_stream + (noise_micro - 0.5) * 0.60)
     north_cabin = (
-        np.exp(-((ys - 2.65) ** 2) / 0.9)
+        np.exp(-((ys - 2.65) ** 2) / 0.85)
         * _smoothstep(-6.0, -5.0, xs)
         * (1.0 - _smoothstep(-1.5, -0.5, xs))
     )
-    moss_mask = np.clip(np.maximum(stream_moss * 0.85, north_cabin * 0.75) + 0.28 * (1.0 - _smoothstep(0.25, 1.05, tree_dist)), 0.0, 0.92)
+    moss_mask = np.clip(np.maximum(stream_moss * 0.72, north_cabin * 0.65) + 0.20 * (1.0 - _smoothstep(0.25, 0.95, tree_dist)), 0.0, 0.82) * (1.0 - 0.85 * path_mask)
 
-    # Composite layers: Ground037 base -> leaf litter -> stream/root moss
+    # Composite layers: Ground037 -> dark loam leaf litter -> muted bank moss -> worn soil path
     diff = g_diff * (1.0 - leaf_mask[..., None]) + f_diff * leaf_mask[..., None]
     rough = g_rough * (1.0 - leaf_mask) + f_rough * leaf_mask
     nor = _blend_normal(g_nor, f_nor, leaf_mask)
@@ -157,37 +163,40 @@ def bake_terrain_composite(
     rough = rough * (1.0 - moss_mask) + m_rough * moss_mask
     nor = _blend_normal(nor, m_nor, moss_mask)
 
-    # Dark muddy bank right at water edge (gradually glistening into wet soil)
-    mud_mask = 1.0 - _smoothstep(0.62, 1.18, ds_stream + (noise_micro - 0.5) * 0.25)
-    diff *= (1.0 - 0.50 * mud_mask[..., None])
-    rough = rough * (1.0 - 0.65 * mud_mask)
+    dirt_col = np.array([0.28, 0.21, 0.14], dtype=np.float32) * (0.85 + 0.30 * noise_micro[..., None])
+    diff = diff * (1.0 - 0.62 * path_mask[..., None]) + dirt_col * (0.62 * path_mask[..., None])
+    rough = rough * (1.0 - 0.45 * path_mask) + 0.86 * (0.45 * path_mask)
 
-    # Macro tonal break-up (+/- 14%) to kill all repetition
-    macro_mod = 0.86 + 0.28 * noise_macro
+    # Dark muddy wet apron right at water edge
+    mud_mask = 1.0 - _smoothstep(0.68, 1.24, ds_stream + (noise_micro - 0.5) * 0.24)
+    diff *= (1.0 - 0.56 * mud_mask[..., None])
+    rough = rough * (1.0 - 0.68 * mud_mask)
+
+    # Macro tonal break-up (+/- 16%) to kill repetition
+    macro_mod = 0.84 + 0.32 * noise_macro
     diff *= macro_mod[..., None]
 
     # Soft contact-AO darkening under cabin, porch, perimeter fence & tree trunks
     dx_cab = np.maximum(0.0, np.maximum(-5.60 - xs, xs - (-1.40)))
     dy_cab = np.maximum(0.0, np.maximum(-2.60 - ys, ys - 2.60))
-    d_cab = np.hypot(dx_cab, dy_cab)
-    ao_cab = 0.56 + 0.44 * _smoothstep(0.0, 0.58, d_cab)
+    ao_cab = 0.52 + 0.48 * _smoothstep(0.0, 0.62, np.hypot(dx_cab, dy_cab))
 
     dx_p = np.maximum(0.0, np.maximum(-1.55 - xs, xs - (-0.36)))
     dy_p = np.maximum(0.0, np.maximum(-2.15 - ys, ys - 0.95))
-    ao_porch = 0.66 + 0.34 * _smoothstep(0.0, 0.32, np.hypot(dx_p, dy_p))
+    ao_porch = 0.62 + 0.38 * _smoothstep(0.0, 0.34, np.hypot(dx_p, dy_p))
 
-    ao_fence = 0.62 + 0.38 * (1.0 - _smoothstep(6.75, 7.38, edge_dist))
-    ao_tree = 0.52 + 0.48 * _smoothstep(0.18, 0.82, tree_dist)
+    ao_fence = 0.58 + 0.42 * (1.0 - _smoothstep(6.65, 7.38, edge_dist))
+    ao_tree = 0.48 + 0.52 * _smoothstep(0.18, 0.86, tree_dist)
 
     ao = np.minimum(np.minimum(ao_cab, ao_porch), np.minimum(ao_fence, ao_tree))
     diff *= ao[..., None]
 
-    # Subtle rich humus darkening (no washed-out beige parking lot!)
-    diff *= np.array([0.82, 0.84, 0.78], dtype=np.float32)
+    # Kill chartreuse yellow-green cast -> rich natural woodland brown/olive earth!
+    diff *= np.array([0.86, 0.72, 0.60], dtype=np.float32)
 
-    _save_rgb(diff, out["diff"])
-    _save_gray(np.clip(rough, 0.15, 0.98), out["rough"])
-    _save_rgb(nor, out["nor"])
+    _save_rgb(diff, out["diff"], quality=90)
+    _save_gray(np.clip(rough, 0.18, 0.98), out["rough"], quality=88)
+    _save_rgb(nor, out["nor"], quality=88)
     return out
 
 
@@ -195,10 +204,10 @@ def bake_bark_moss_blend(
     dl_dir: Path = DL_DIR,
     out_dir: Path = TEX_OUT_DIR,
     *,
-    size: int = 1024,
+    size: int = 2048,
     force: bool = False,
 ) -> dict[str, Path]:
-    """Composite 1K seamless vertical bark-to-moss texture (moss at trunk base v in [0, 0.24])."""
+    """Composite 2K vertical bark with subtle crevice-only dark olive moss at base (v < 0.16)."""
     out = {
         "diff": out_dir / "bark_moss_diff.jpg",
         "rough": out_dir / "bark_moss_rough.jpg",
@@ -208,28 +217,31 @@ def bake_bark_moss_blend(
         return out
 
     tex = dl_dir / "textures"
-    b_diff = _tile_image(tex / "bark_brown_01" / "bark_brown_01_diff_2k.jpg", size, 2) * np.array([0.88, 0.84, 0.80], dtype=np.float32)
+    b_diff = _tile_image(tex / "bark_brown_01" / "bark_brown_01_diff_2k.jpg", size, 2) * np.array([0.84, 0.78, 0.72], dtype=np.float32)
     b_rough = _tile_image(tex / "bark_brown_01" / "bark_brown_01_rough_2k.jpg", size, 2, mode="L")
     b_nor = _tile_image(tex / "bark_brown_01" / "bark_brown_01_nor_gl_2k.jpg", size, 2)
 
-    m_diff = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Color.jpg", size, 3) * np.array([0.66, 0.76, 0.56], dtype=np.float32)
+    m_diff = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Color.jpg", size, 3) * np.array([0.42, 0.46, 0.30], dtype=np.float32)
     m_rough = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_Roughness.jpg", size, 3, mode="L")
     m_nor = _tile_image(tex / "Moss002" / "Moss002_2K-JPG_NormalGL.jpg", size, 3)
 
     # Row 0 is top (v=1), row size-1 is bottom (v=0) in PIL/USD
     vs = np.linspace(1.0, 0.0, size, dtype=np.float32)[:, None]
     n = _fbm(size, size, ((8, 0.5), (18, 0.3), (36, 0.2)), seed=303)
-    moss_mask = 1.0 - _smoothstep(0.10, 0.34, vs + (n - 0.5) * 0.22)
-    # Darken root contact slightly at very bottom v < 0.08
-    root_ao = 0.62 + 0.38 * _smoothstep(0.0, 0.14, vs)
+    # Crevice mask from dark bark furrows so moss grows ONLY in crevices, never a dipped sock!
+    b_lum = 0.299 * b_diff[..., 0] + 0.587 * b_diff[..., 1] + 0.114 * b_diff[..., 2]
+    crevice = 1.0 - _smoothstep(0.08, 0.28, b_lum)
+    base_zone = 1.0 - _smoothstep(0.04, 0.16, vs + (n - 0.5) * 0.12)
+    moss_mask = np.clip(base_zone * (0.30 + 0.70 * crevice), 0.0, 0.68)
+    root_ao = 0.58 + 0.42 * _smoothstep(0.0, 0.11, vs)
 
     diff = (b_diff * (1.0 - moss_mask[..., None]) + m_diff * moss_mask[..., None]) * root_ao[..., None]
     rough = b_rough * (1.0 - moss_mask) + m_rough * moss_mask
     nor = _blend_normal(b_nor, m_nor, moss_mask)
 
-    _save_rgb(diff, out["diff"])
-    _save_gray(np.clip(rough, 0.25, 0.98), out["rough"])
-    _save_rgb(nor, out["nor"])
+    _save_rgb(diff, out["diff"], quality=90)
+    _save_gray(np.clip(rough, 0.28, 0.98), out["rough"], quality=88)
+    _save_rgb(nor, out["nor"], quality=88)
     return out
 
 
@@ -258,14 +270,14 @@ def bake_hearth_flame_card(
     dist = np.abs(uu) / half_w
     density = np.clip(1.0 - dist ** 2.2, 0.0, 1.0)
     # Soft bottom & top fade
-    v_fade = _smoothstep(0.0, 0.10, v) * (1.0 - _smoothstep(0.62, 0.98, v + (n - 0.5) * 0.22))
-    alpha = np.clip(density * v_fade * 1.15, 0.0, 1.0)
+    v_fade = _smoothstep(0.0, 0.12, v) * (1.0 - _smoothstep(0.55, 0.98, v + (n - 0.5) * 0.24))
+    alpha = np.clip((density ** 1.25) * v_fade * 0.95, 0.0, 0.92)
 
-    # Color gradient: white-gold core -> rich amber-orange -> deep crimson tips
-    heat = np.clip(alpha * (1.15 - 0.78 * v) + 0.12 * (1.0 - dist), 0.0, 1.0)
-    r = np.clip(0.85 + 0.45 * heat, 0.0, 1.0)
-    g = np.clip(0.14 + 0.90 * (heat ** 1.45), 0.0, 1.0)
-    b = np.clip(0.02 + 0.68 * (heat ** 3.6), 0.0, 1.0)
+    # Color gradient: white-gold core -> rich amber-orange -> deep crimson wisps
+    heat = np.clip(alpha * (1.05 - 0.82 * v) + 0.10 * (1.0 - dist), 0.0, 1.0)
+    r = np.clip(0.88 + 0.30 * heat, 0.0, 1.0)
+    g = np.clip(0.12 + 0.86 * (heat ** 1.65), 0.0, 1.0)
+    b = np.clip(0.02 + 0.52 * (heat ** 4.0), 0.0, 1.0)
 
     rgba = np.stack([r, g, b, alpha], axis=-1)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -319,64 +331,150 @@ def bake_hearth_rug(
     *,
     size: int = 512,
     force: bool = False,
-) -> Path:
-    """Bake a warm woven botanical hearth rug with concentric borders & diamond medallion."""
-    out_path = out_dir / "hearth_rug_diff.jpg"
-    if not force and out_path.exists() and out_path.stat().st_size > 4_000:
-        return out_path
+) -> dict[str, Path]:
+    """Bake aged woven botanical hearth rug with matching normal & roughness maps."""
+    out = {
+        "diff": out_dir / "hearth_rug_diff.jpg",
+        "nor": out_dir / "hearth_rug_nor.jpg",
+        "rough": out_dir / "hearth_rug_rough.jpg",
+    }
+    if not force and all(p.exists() and p.stat().st_size > 4_000 for p in out.values()):
+        return out
 
     u = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
     v = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
 
-    # Distance to nearest edge for crisp concentric rug borders
     edge_d = np.minimum(np.minimum(u, 1.0 - u), np.minimum(v, 1.0 - v))
     du = np.abs(u - 0.5)
     dv = np.abs(v - 0.5)
     diamond = du / 0.24 + dv / 0.26
 
-    col_terracotta = np.array([0.54, 0.24, 0.14], dtype=np.float32)
-    col_moss = np.array([0.20, 0.30, 0.18], dtype=np.float32)
-    col_ochre = np.array([0.68, 0.48, 0.20], dtype=np.float32)
-    col_cream = np.array([0.78, 0.72, 0.60], dtype=np.float32)
+    # Desaturated aged botanical dyes (25% softer than raw primaries!)
+    col_terracotta = np.array([0.41, 0.21, 0.14], dtype=np.float32)
+    col_moss = np.array([0.18, 0.24, 0.16], dtype=np.float32)
+    col_ochre = np.array([0.52, 0.39, 0.21], dtype=np.float32)
+    col_cream = np.array([0.64, 0.59, 0.50], dtype=np.float32)
 
     img = np.broadcast_to(col_terracotta, (size, size, 3)).copy()
-
-    # Concentric border bands
     mask_moss = (edge_d >= 0.055) & (edge_d < 0.115)
     mask_ochre_outer = (edge_d >= 0.115) & (edge_d < 0.145)
     mask_cream = (edge_d >= 0.145) & (edge_d < 0.185)
     mask_inner_field = edge_d >= 0.185
-
     img[mask_moss] = col_moss
     img[mask_ochre_outer] = col_ochre
     img[mask_cream] = col_cream
-    # Subtle inner field darker warm terracotta
     img[mask_inner_field] = col_terracotta * 0.88
 
-    # Subtle geometric zig-zag dots inside cream band
     zz = np.sin((u + v) * 90.0) * np.sin((u - v) * 90.0)
-    dot_mask = mask_cream & (zz > 0.55)
-    img[dot_mask] = col_moss * 1.08
+    img[mask_cream & (zz > 0.55)] = col_moss * 1.06
 
-    # Central diamond medallion motif
-    m_med_outer = (diamond < 1.05) & (diamond >= 0.86)
-    m_med_mid = (diamond < 0.86) & (diamond >= 0.56)
-    m_med_core = diamond < 0.56
-    m_med_star = (diamond < 0.28)
-    img[m_med_outer] = col_cream
-    img[m_med_mid] = col_moss
-    img[m_med_core] = col_ochre
-    img[m_med_star] = col_cream
+    img[(diamond < 1.05) & (diamond >= 0.86)] = col_cream
+    img[(diamond < 0.86) & (diamond >= 0.56)] = col_moss
+    img[diamond < 0.56] = col_ochre
+    img[diamond < 0.28] = col_cream
 
-    # Fine woven warp/weft thread grain + subtle organic noise
-    weave = 0.90 + 0.10 * (np.sin(u * 180.0 * math.pi) * np.sin(v * 180.0 * math.pi))
+    warp = np.sin(u * 240.0 * math.pi)
+    weft = np.sin(v * 140.0 * math.pi)
+    h_weave = 0.5 + 0.26 * (warp * weft) + 0.14 * _fbm(size, size, ((10, 0.55), (26, 0.45)), seed=515)
     noise = _fbm(size, size, ((8, 0.55), (20, 0.45)), seed=515)
-    img *= (weave * (0.93 + 0.14 * noise))[..., None]
+    wear = 0.90 + 0.18 * noise
+    img *= ((0.88 + 0.18 * h_weave) * wear)[..., None]
 
-    # Soft fringe darkening along the outer 3% edge
-    fringe = 0.58 + 0.42 * _smoothstep(0.0, 0.035, edge_d)
+    fringe = 0.56 + 0.44 * _smoothstep(0.0, 0.035, edge_d)
     img *= fringe[..., None]
-    return _save_rgb(img, out_path, quality=92)
+
+    gx = (np.roll(h_weave, -1, axis=1) - np.roll(h_weave, 1, axis=1)) * 3.8
+    gy = (np.roll(h_weave, -1, axis=0) - np.roll(h_weave, 1, axis=0)) * 3.8
+    nz = np.ones_like(gx)
+    inv_n = 1.0 / np.sqrt(gx * gx + gy * gy + nz * nz)
+    nor = np.stack([-gx * inv_n, -gy * inv_n, nz * inv_n], axis=-1) * 0.5 + 0.5
+    rough = np.clip(0.84 + 0.12 * (1.0 - h_weave), 0.72, 0.98)
+
+    _save_rgb(img, out["diff"], quality=92)
+    _save_rgb(nor, out["nor"], quality=90)
+    _save_gray(rough, out["rough"], quality=88)
+    return out
+
+
+def bake_firebox_soot(
+    out_dir: Path = TEX_OUT_DIR,
+    *,
+    size: int = 512,
+    force: bool = False,
+) -> Path:
+    """Dark soot-streaked firebrick liner for cabin hearth interior."""
+    out_path = out_dir / "firebox_soot_diff.jpg"
+    if not force and out_path.exists() and out_path.stat().st_size > 3_000:
+        return out_path
+    u = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
+    v = np.linspace(1.0, 0.0, size, dtype=np.float32)[:, None]
+    n = _fbm(size, size, ((6, 0.5), (14, 0.3), (32, 0.2)), seed=808)
+    rows = 8.0
+    cols = 4.0
+    row_i = np.floor(v * rows)
+    off = 0.5 * (row_i % 2)
+    bv = np.mod(v * rows, 1.0)
+    bu = np.mod(u * cols + off, 1.0)
+    mortar = (bv < 0.08) | (bu < 0.05)
+    brick_col = np.array([0.22, 0.14, 0.11], dtype=np.float32) * (0.78 + 0.44 * n[..., None])
+    img = np.where(mortar[..., None], np.array([0.08, 0.07, 0.07], dtype=np.float32), brick_col)
+    soot = np.clip(0.35 + 0.55 * v + 0.20 * (n - 0.5), 0.15, 0.88)
+    img *= (1.0 - 0.72 * soot[..., None])
+    return _save_rgb(img, out_path, quality=90)
+
+
+def bake_polypore_fungi(
+    out_dir: Path = TEX_OUT_DIR,
+    *,
+    size: int = 256,
+    force: bool = False,
+) -> Path:
+    """Concentric cream-and-chestnut woodland bracket-fungus texture."""
+    out_path = out_dir / "polypore_fungi_diff.jpg"
+    if not force and out_path.exists() and out_path.stat().st_size > 2_000:
+        return out_path
+    u = np.linspace(-1.0, 1.0, size, dtype=np.float32)[None, :]
+    v = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
+    r = np.hypot(u, v)
+    n = _fbm(size, size, ((6, 0.6), (16, 0.4)), seed=909)
+    ring = 0.5 + 0.5 * np.sin((r * 22.0 + n * 2.2))
+    dark = np.array([0.24, 0.14, 0.08], dtype=np.float32)
+    cream = np.array([0.66, 0.56, 0.40], dtype=np.float32)
+    img = dark * (1.0 - ring[..., None]) + cream * ring[..., None]
+    img *= (0.78 + 0.24 * _smoothstep(0.05, 0.85, r))[..., None]
+    return _save_rgb(img, out_path, quality=90)
+
+
+def bake_cushion_linen(
+    out_dir: Path = TEX_OUT_DIR,
+    *,
+    size: int = 256,
+    force: bool = False,
+) -> dict[str, Path]:
+    """Soft woven oatmeal linen maps for the SleepingBasket cushion."""
+    out = {
+        "diff": out_dir / "cushion_linen_diff.jpg",
+        "nor": out_dir / "cushion_linen_nor.jpg",
+        "rough": out_dir / "cushion_linen_rough.jpg",
+    }
+    if not force and all(p.exists() and p.stat().st_size > 2_000 for p in out.values()):
+        return out
+    u = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
+    v = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
+    n = _fbm(size, size, ((6, 0.6), (16, 0.4)), seed=1212)
+    weave = 0.5 + 0.25 * (np.sin(u * 120.0 * math.pi) + np.sin(v * 120.0 * math.pi))
+    base = np.array([0.66, 0.58, 0.46], dtype=np.float32)
+    diff = base * (0.86 + 0.18 * weave + 0.10 * (n - 0.5))[..., None]
+    gx = (np.roll(weave, -1, axis=1) - np.roll(weave, 1, axis=1)) * 2.4
+    gy = (np.roll(weave, -1, axis=0) - np.roll(weave, 1, axis=0)) * 2.4
+    nz = np.ones_like(gx)
+    inv_n = 1.0 / np.sqrt(gx * gx + gy * gy + nz * nz)
+    nor = np.stack([-gx * inv_n, -gy * inv_n, nz * inv_n], axis=-1) * 0.5 + 0.5
+    rough = np.clip(0.86 + 0.08 * (1.0 - weave), 0.78, 0.98)
+    _save_rgb(diff, out["diff"], quality=90)
+    _save_rgb(nor, out["nor"], quality=88)
+    _save_gray(rough, out["rough"], quality=88)
+    return out
 
 
 def bake_butterfly_wing(
@@ -459,9 +557,9 @@ def bake_water_foam_rgba(
     # Smooth radial/edge fade strictly to 0 at u=0,1 and v=0,1
     edge_u = _smoothstep(0.0, 0.24, u) * _smoothstep(0.0, 0.24, 1.0 - u)
     edge_v = _smoothstep(0.0, 0.22, v) * _smoothstep(0.0, 0.22, 1.0 - v)
-    # Stretch gently downstream so it reads as riffle streaks behind stones
+    # Stretch gently downstream so it reads as delicate translucent riffle streaks
     ell = np.exp(-(((u - 0.5) / 0.34) ** 2 + ((v - 0.48) / 0.36) ** 2))
-    alpha = np.clip(lace * edge_u * edge_v * (0.45 + 0.55 * ell) * 1.15, 0.0, 0.78)
+    alpha = np.clip(lace * edge_u * edge_v * (0.40 + 0.60 * ell) * 0.55, 0.0, 0.34)
 
     # Restrained off-white RGB so SunLight=4200 never blows it out to neon white
     rgb = np.zeros((size, size, 3), dtype=np.float32)
@@ -481,8 +579,11 @@ def bake_all(dl_dir: Path = DL_DIR, out_dir: Path = TEX_OUT_DIR, *, force: bool 
     flame = bake_hearth_flame_card(out_dir, force=force)
     water_nor = bake_water_ripples_normal(out_dir, force=force)
     water_foam = bake_water_foam_rgba(out_dir, force=force)
-    rug_diff = bake_hearth_rug(out_dir, force=force)
+    rug = bake_hearth_rug(out_dir, force=force)
     wing_rgba = bake_butterfly_wing(out_dir, force=force)
+    soot = bake_firebox_soot(out_dir, force=force)
+    fungi = bake_polypore_fungi(out_dir, force=force)
+    linen = bake_cushion_linen(out_dir, force=force)
     res["terrain_diff"] = terr["diff"]
     res["terrain_rough"] = terr["rough"]
     res["terrain_nor"] = terr["nor"]
@@ -492,8 +593,15 @@ def bake_all(dl_dir: Path = DL_DIR, out_dir: Path = TEX_OUT_DIR, *, force: bool 
     res["hearth_flame"] = flame
     res["water_ripples_nor"] = water_nor
     res["water_foam_rgba"] = water_foam
-    res["hearth_rug_diff"] = rug_diff
+    res["hearth_rug_diff"] = rug["diff"]
+    res["hearth_rug_nor"] = rug["nor"]
+    res["hearth_rug_rough"] = rug["rough"]
     res["butterfly_wing"] = wing_rgba
+    res["firebox_soot_diff"] = soot
+    res["polypore_fungi_diff"] = fungi
+    res["cushion_linen_diff"] = linen["diff"]
+    res["cushion_linen_nor"] = linen["nor"]
+    res["cushion_linen_rough"] = linen["rough"]
     return res
 
 

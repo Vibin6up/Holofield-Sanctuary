@@ -16,12 +16,18 @@ import json
 import math
 import queue
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Dict
 
 import numpy as np
 from PIL import Image
+
+try:
+    import cv2 as _cv2  # type: ignore[import-not-found]
+except Exception:
+    _cv2 = None
 
 from sanctuary.transport_wire import (
     SanctuaryMotorPacket,
@@ -40,47 +46,88 @@ EXPRESSION_NAMES = ("expr_happy", "expr_sad", "expr_scared", "expr_mad", "expr_l
 VISITOR_CAM_POS = np.array([3.25, -3.35, 2.20], dtype=np.float32)
 
 
+_EXPR_CACHE: dict[tuple[int, str], list[tuple[object, list[str], list[float] | None]]] = {}
+
+
 def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -> int:
-    """Drive `UsdSkel.BlendShape` expression weights on any bound character meshes."""
+    """Drive `UsdSkel.BlendShape` weights using a cached prim lookup & dirty-gated writes."""
     from pxr import UsdSkel, Vt  # type: ignore[import-not-found]
 
-    root = stage.GetPrimAtPath(prim_root)
-    if not root.IsValid():
-        return 0
+    key = (id(stage), prim_root)
+    targets = _EXPR_CACHE.get(key)
+    if targets is None:
+        root = stage.GetPrimAtPath(prim_root)
+        if not root.IsValid():
+            return 0
+        targets = []
+        for prim in stage.Traverse():
+            if not str(prim.GetPath()).startswith(prim_root):
+                continue
+            if not prim.HasAPI(UsdSkel.BindingAPI):
+                continue
+            binding = UsdSkel.BindingAPI(prim)
+            bs_attr = binding.GetBlendShapesAttr()
+            bs_names = list(bs_attr.Get() or []) if bs_attr else []
+            if not bs_names:
+                continue
+            anim_targets = binding.GetAnimationSourceRel().GetTargets()
+            if not anim_targets:
+                continue
+            anim = UsdSkel.Animation(stage.GetPrimAtPath(anim_targets[0]))
+            if not anim:
+                continue
+            anim.GetBlendShapesAttr().Set(Vt.TokenArray(bs_names))
+            targets.append([anim, bs_names, None])
+        _EXPR_CACHE[key] = targets
+
     updated = 0
-    for prim in stage.Traverse():
-        if not str(prim.GetPath()).startswith(prim_root):
-            continue
-        if not prim.HasAPI(UsdSkel.BindingAPI):
-            continue
-        binding = UsdSkel.BindingAPI(prim)
-        bs_attr = binding.GetBlendShapesAttr()
-        bs_names = list(bs_attr.Get() or []) if bs_attr else []
-        if not bs_names:
-            continue
-        anim_targets = binding.GetAnimationSourceRel().GetTargets()
-        if not anim_targets:
-            continue
-        anim = UsdSkel.Animation(stage.GetPrimAtPath(anim_targets[0]))
-        if not anim:
-            continue
+    for entry in targets:
+        anim, bs_names, prev = entry
         vec = [float(max(0.0, min(1.0, weights.get(name, 0.0)))) for name in bs_names]
-        anim.GetBlendShapesAttr().Set(Vt.TokenArray(bs_names))
-        anim.GetBlendShapeWeightsAttr().Set(Vt.FloatArray(vec))
+        if prev is None or any(abs(a - b) > 1e-3 for a, b in zip(vec, prev)):
+            anim.GetBlendShapeWeightsAttr().Set(Vt.FloatArray(vec))
+            entry[2] = vec
         updated += 1
     return updated
 
 
+class _AsyncVramSampler:
+    """Non-blocking background GPU VRAM sampler (eliminates 35–80 ms render hitches)."""
+
+    def __init__(self, interval_s: float = 2.0) -> None:
+        self._val: float = -1.0
+        self._interval = interval_s
+        self._started = False
+
+    def _poll_once(self) -> float:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=3,
+            ).strip().splitlines()[0]
+            return float(out)
+        except Exception:
+            return -1.0
+
+    def _loop(self) -> None:
+        while True:
+            self._val = self._poll_once()
+            time.sleep(self._interval)
+
+    def get(self) -> float:
+        if not self._started:
+            self._started = True
+            self._val = self._poll_once()
+            threading.Thread(target=self._loop, daemon=True).start()
+        return self._val
+
+
+_VRAM_SAMPLER = _AsyncVramSampler()
+
+
 def _gpu_vram_used_mb() -> float:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=5,
-        ).strip().splitlines()[0]
-        return float(out)
-    except Exception:
-        return -1.0
+    return _VRAM_SAMPLER.get()
 
 
 def _configure_rtx_settings(settings) -> None:
@@ -90,13 +137,15 @@ def _configure_rtx_settings(settings) -> None:
     settings.set_int("/rtx/reflections/maxReflectionBounces", 2)
     settings.set_float("/rtx/reflections/maxRoughness", 0.35)
     settings.set_bool("/rtx/translucency/enabled", True)
-    settings.set_int("/rtx/translucency/maxRefractionBounces", 4)
-    settings.set_bool("/rtx/translucency/reflectAtAllBounce", False)
+    settings.set_int("/rtx/translucency/maxRefractionBounces", 2)
+    settings.set_bool("/rtx/translucency/reflectAtAllBounce", True)
+    # Explicitly activate DLSS (aa/op=3) + Quality mode (execMode=2)
+    settings.set_int("/rtx/post/aa/op", 3)
     settings.set_int("/rtx/post/dlss/execMode", 2)
     settings.set_bool("/rtx/fog/enabled", True)
-    settings.set_float("/rtx/fog/fogStartDist", 13.0)
-    settings.set_float("/rtx/fog/fogEndDist", 65.0)
-    settings.set_float("/rtx/fog/fogColorIntensity", 0.35)
+    settings.set_float("/rtx/fog/fogStartDist", 24.0)
+    settings.set_float("/rtx/fog/fogEndDist", 90.0)
+    settings.set_float("/rtx/fog/fogColorIntensity", 0.16)
 
 
 class _EnvironmentRig:
@@ -270,6 +319,7 @@ class _EnvironmentRig:
                 base_r = prim.GetAttribute("holofield:baseRoughScale")
                 base_r_v = float(base_r.Get()) if (base_r and base_r.Get() is not None) else 1.0
                 self.wet_entries.append((
+                    prim.GetName(),
                     UsdShade.Shader(pbr_p),
                     UsdShade.Shader(alb_p) if alb_p.IsValid() else None,
                     UsdShade.Shader(rgh_p) if rgh_p.IsValid() else None,
@@ -277,166 +327,253 @@ class _EnvironmentRig:
                     base_r_v,
                 ))
 
+        self.lantern_glow_prim = stage.GetPrimAtPath("/World/Looks/LanternGlow/PreviewSurface")
+        self.rain_puddles = [
+            stage.GetPrimAtPath(f"/World/Environment/RainPuddle_{i}")
+            for i in range(4)
+            if stage.GetPrimAtPath(f"/World/Environment/RainPuddle_{i}").IsValid()
+        ]
+        # Dirty-tracking caches (zero redundant Hydra writes!)
+        self._vis_cache: dict[str, bool] = {}
+        self._last_sky_regime: str = ""
+        self._last_phase: float = -999.0
+        self._last_weather: str = ""
+        self._last_wetness: float = -999.0
+        self._last_frost: float = -999.0
+        self._rain_topo_ready = False
+        self._drip_topo_ready = False
+        self._snow_widths_ready = False
+        self._cam_pos = VISITOR_CAM_POS.copy()
+        self._skip_water_mesh = False
+        self._rain_max_quads = 1400
+        self._drip_max_quads = 48
+
         self.hdris = {
             "day": str(DL_DIR / "hdris" / "epping_forest_01" / "epping_forest_01_2k.hdr"),
             "sunset": str(DL_DIR / "hdris" / "belfast_sunset_puresky" / "belfast_sunset_puresky_2k.hdr"),
             "night": str(DL_DIR / "hdris" / "dikhololo_night" / "dikhololo_night_2k.hdr"),
         }
 
-    def apply(self, weather, outdoor_wetness: float, tick: int, *, step_precip: bool = True) -> None:
-        from pxr import Gf, UsdGeom, UsdLux, UsdShade  # type: ignore[import-not-found]
-        from sanctuary.env_sensors import lagarde_wetness_factors
+        # Pre-author fixed quad topology once for RainCurves & EaveDrips (eliminates per-frame BLAS rebuilds!)
+        from pxr import Vt  # type: ignore[import-not-found]
+        if self.rain_prim.IsValid():
+            rm = UsdGeom.Mesh(self.rain_prim)
+            rc = np.full(self._rain_max_quads, 4, dtype=np.int32)
+            ri = np.arange(self._rain_max_quads * 4, dtype=np.int32)
+            rp_init = np.zeros((self._rain_max_quads * 4, 3), dtype=np.float32)
+            rp_init[:, 2] = -10.0
+            rm.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(rc))
+            rm.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(ri))
+            rm.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(rp_init))
+            self._rain_topo_ready = True
+        if self.eave_drips_prim.IsValid():
+            dm = UsdGeom.Mesh(self.eave_drips_prim)
+            dc = np.full(self._drip_max_quads, 4, dtype=np.int32)
+            di = np.arange(self._drip_max_quads * 4, dtype=np.int32)
+            dp_init = np.zeros((self._drip_max_quads * 4, 3), dtype=np.float32)
+            dp_init[:, 2] = -10.0
+            dm.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(dc))
+            dm.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(di))
+            dm.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(dp_init))
+            self._drip_topo_ready = True
 
-        # Continuous circadian sun & moon arc
+        # Pre-cache static constants used by apply()
+        from sanctuary.env_sensors import lagarde_wetness_factors
+        from sanctuary.scene_builder import _stream_x
+        self._lagarde_wetness_factors = lagarde_wetness_factors
+        self._stream_x = _stream_x
+
+    def _set_visible(self, prim, key: str, visible: bool) -> None:
+        if not prim.IsValid():
+            return
+        if self._vis_cache.get(key) is visible:
+            return
+        self._vis_cache[key] = visible
+        from pxr import UsdGeom  # type: ignore[import-not-found]
+        im = UsdGeom.Imageable(prim)
+        if visible:
+            im.MakeVisible()
+        else:
+            im.MakeInvisible()
+
+    def apply(self, weather, outdoor_wetness: float, tick: int, *, step_precip: bool = True, cam_pos: np.ndarray | None = None, inside_cabin_cam: bool = False) -> None:
+        from pxr import Gf, UsdGeom, UsdLux, UsdShade, Vt  # type: ignore[import-not-found]
+
+        if cam_pos is not None:
+            self._cam_pos = np.asarray(cam_pos, dtype=np.float32)
+        self._skip_water_mesh = bool(inside_cabin_cam)
+
+        # Continuous circadian sun & moon arc (dirty-gated when phase barely moved!)
+        sky_regime = "day" if weather.sun_elev > 0.28 else ("sunset" if weather.sun_elev > -0.05 else "night")
+        sky_dirty = (
+            sky_regime != self._last_sky_regime
+            or weather.weather != self._last_weather
+            or abs(float(weather.phase) - self._last_phase) > 5e-4
+        )
         az_deg = (360.0 * weather.phase - 90.0) % 360.0
         raw_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.sun_elev))))
         sun_elev_active = max(8.0, raw_elev_deg)
-        if self.sun_prim.IsValid():
-            sl = UsdLux.DistantLight(self.sun_prim)
-            if weather.sun_elev > 0.28:
-                sun_int = (weather.sun_elev * 4200.0) * (1.0 if weather.weather == "clear" else 0.26)
-                sun_ang = 1.6 if weather.weather == "clear" else 10.0
-            elif weather.sun_elev > -0.05:
-                sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2600.0
-                sun_ang = 4.2 if weather.weather == "clear" else 11.0
-            else:
-                sun_int = 0.0
-                sun_ang = 1.6
-            sl.GetIntensityAttr().Set(float(sun_int))
-            sl.GetAngleAttr().Set(float(sun_ang))
-            sl.GetColorTemperatureAttr().Set(float(weather.cct_kelvin))
-            if weather.sun_elev < 0.24:
-                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.56, 0.26))
-            elif weather.weather != "clear":
-                sl.GetColorAttr().Set(Gf.Vec3f(0.84, 0.90, 1.0))
-            else:
-                sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.96, 0.88))
-            if len(self._sun_ops) >= 2:
-                self._sun_ops[0].Set(float(az_deg))
-                self._sun_ops[1].Set(float(90.0 - sun_elev_active))
-
-        moon_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.moon_elev))))
-        if self.moon_prim.IsValid():
-            ml = UsdLux.DistantLight(self.moon_prim)
-            moon_factor = max(0.28, weather.moon_elev) if weather.sun_elev < 0.0 else max(0.0, weather.moon_elev)
-            ml.GetIntensityAttr().Set(float(moon_factor * 1150.0))
-            ml.GetAngleAttr().Set(3.0)
-            ml.GetColorAttr().Set(Gf.Vec3f(0.72, 0.84, 1.0))
-            if len(self._moon_ops) >= 2:
-                self._moon_ops[0].Set(float((az_deg + 180.0) % 360.0))
-                self._moon_ops[1].Set(float(90.0 - max(18.0, moon_elev_deg)))
-        if self.moon_orb.IsValid():
-            if weather.moon_elev > 0.04 and len(self._orb_ops) >= 1:
-                rad = 52.0
-                elev_r = math.radians(max(14.0, moon_elev_deg * 0.65))
-                az_r = math.radians(125.0 + 30.0 * weather.phase)
-                self._orb_ops[0].Set(Gf.Vec3d(
-                    rad * math.cos(elev_r) * math.cos(az_r),
-                    rad * math.cos(elev_r) * math.sin(az_r),
-                    rad * math.sin(elev_r),
-                ))
-                UsdGeom.Imageable(self.moon_orb).MakeVisible()
-            else:
-                UsdGeom.Imageable(self.moon_orb).MakeInvisible()
-
-        # Primary HDRI sky dome + upper-hemisphere NASA 4K StarDome + subtle RTX fog color
-        if self.dome_prim.IsValid():
-            dl = UsdLux.DomeLight(self.dome_prim)
-            if weather.sun_elev > 0.28:
-                dl.GetTextureFileAttr().Set(self.hdris["day"])
-                if weather.weather == "clear":
-                    dl.GetIntensityAttr().Set(920.0)
-                    dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
-                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.22)
+        if sky_dirty:
+            self._last_phase = float(weather.phase)
+            self._last_weather = str(weather.weather)
+            if self.sun_prim.IsValid():
+                sl = UsdLux.DistantLight(self.sun_prim)
+                if weather.sun_elev > 0.28:
+                    sun_int = (weather.sun_elev * 4400.0) * (1.0 if weather.weather == "clear" else 0.28)
+                    sun_ang = 1.6 if weather.weather == "clear" else 10.0
+                elif weather.sun_elev > -0.05:
+                    sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2800.0
+                    sun_ang = 4.2 if weather.weather == "clear" else 11.0
                 else:
-                    dl.GetIntensityAttr().Set(560.0)
-                    dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.82, 0.92))
-                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.55)
-                if self._dome_ops:
-                    self._dome_ops[0].Set(0.0)
-            elif weather.sun_elev > -0.05:
-                dl.GetTextureFileAttr().Set(self.hdris["sunset"])
-                dl.GetIntensityAttr().Set(640.0)
-                dl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.88, 0.80))
-                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.48)
-                if self._dome_ops:
-                    self._dome_ops[0].Set(float((az_deg + 45.0) % 360.0))
-            else:
-                # Luminous moonlit night sky fill via dikhololo_night_2k.hdr!
-                dl.GetTextureFileAttr().Set(self.hdris["night"])
-                dl.GetIntensityAttr().Set(1150.0)
-                dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.86, 1.0))
-                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.24)
-                if self._dome_ops:
-                    self._dome_ops[0].Set(float((az_deg + 90.0) % 360.0))
+                    sun_int = 0.0
+                    sun_ang = 1.6
+                sl.GetIntensityAttr().Set(float(sun_int))
+                sl.GetAngleAttr().Set(float(sun_ang))
+                sl.GetColorTemperatureAttr().Set(float(weather.cct_kelvin))
+                if weather.sun_elev < 0.24:
+                    sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.58, 0.28))
+                elif weather.weather != "clear":
+                    sl.GetColorAttr().Set(Gf.Vec3f(0.84, 0.90, 1.0))
+                else:
+                    sl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.95, 0.86))
+                if len(self._sun_ops) >= 2:
+                    self._sun_ops[0].Set(float(az_deg))
+                    self._sun_ops[1].Set(float(90.0 - sun_elev_active))
 
-        if self.star_dome.IsValid():
-            if weather.star_alpha > 0.12:
-                UsdGeom.Imageable(self.star_dome).MakeVisible()
-            else:
-                UsdGeom.Imageable(self.star_dome).MakeInvisible()
+            moon_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.moon_elev))))
+            if self.moon_prim.IsValid():
+                ml = UsdLux.DistantLight(self.moon_prim)
+                # Balanced moonlit night (680 so trees, fence, Caregiver & Momo read clearly!)
+                moon_factor = max(0.32, weather.moon_elev) if weather.sun_elev < 0.0 else max(0.0, weather.moon_elev)
+                ml.GetIntensityAttr().Set(float(moon_factor * 680.0))
+                ml.GetAngleAttr().Set(3.0)
+                ml.GetColorAttr().Set(Gf.Vec3f(0.62, 0.78, 1.0))
+                if len(self._moon_ops) >= 2:
+                    self._moon_ops[0].Set(float((az_deg + 180.0) % 360.0))
+                    self._moon_ops[1].Set(float(90.0 - max(18.0, moon_elev_deg)))
+            if self.moon_orb.IsValid():
+                if weather.moon_elev > 0.04 and len(self._orb_ops) >= 1:
+                    rad = 52.0
+                    elev_r = math.radians(max(14.0, moon_elev_deg * 0.65))
+                    az_r = math.radians(125.0 + 30.0 * weather.phase)
+                    self._orb_ops[0].Set(Gf.Vec3d(
+                        rad * math.cos(elev_r) * math.cos(az_r),
+                        rad * math.cos(elev_r) * math.sin(az_r),
+                        rad * math.sin(elev_r),
+                    ))
+                    self._set_visible(self.moon_orb, "moon_orb", True)
+                else:
+                    self._set_visible(self.moon_orb, "moon_orb", False)
 
-        # Hearth fire & Porch lantern flicker
+            if self.dome_prim.IsValid():
+                dl = UsdLux.DomeLight(self.dome_prim)
+                if sky_regime != self._last_sky_regime:
+                    dl.GetTextureFileAttr().Set(self.hdris[sky_regime])
+                    self._last_sky_regime = sky_regime
+                if sky_regime == "day":
+                    if weather.weather == "clear":
+                        dl.GetIntensityAttr().Set(920.0)
+                        dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
+                        self.settings.set_float("/rtx/fog/fogColorIntensity", 0.14)
+                    else:
+                        dl.GetIntensityAttr().Set(560.0)
+                        dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.82, 0.92))
+                        self.settings.set_float("/rtx/fog/fogColorIntensity", 0.28)
+                    if self._dome_ops:
+                        self._dome_ops[0].Set(0.0)
+                elif sky_regime == "sunset":
+                    dl.GetIntensityAttr().Set(680.0)
+                    dl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.84, 0.72))
+                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.24)
+                    if self._dome_ops:
+                        self._dome_ops[0].Set(float((az_deg + 45.0) % 360.0))
+                else:
+                    # Moonlit indigo night sky (380 so outdoor silhouettes stay legible while hearth/lantern pop!)
+                    dl.GetIntensityAttr().Set(380.0)
+                    dl.GetColorAttr().Set(Gf.Vec3f(0.42, 0.56, 0.90))
+                    self.settings.set_float("/rtx/fog/fogColorIntensity", 0.10)
+                    if self._dome_ops:
+                        self._dome_ops[0].Set(float((az_deg + 90.0) % 360.0))
+
+            self._set_visible(self.star_dome, "star_dome", bool(weather.star_alpha > 0.12))
+
+            # Visible PorchLantern inner glass glow at dusk/night!
+            if self.lantern_glow_prim.IsValid():
+                em_in = UsdShade.Shader(self.lantern_glow_prim).GetInput("emissiveColor")
+                if em_in:
+                    if sky_regime == "day":
+                        em_in.Set(Gf.Vec3f(0.08, 0.04, 0.01))
+                    elif sky_regime == "sunset":
+                        em_in.Set(Gf.Vec3f(2.4, 1.15, 0.28))
+                    else:
+                        em_in.Set(Gf.Vec3f(4.8, 2.35, 0.55))
+
+        # Hearth fire & Porch lantern flicker (Day=gentle 5k vs Night=cozy 32k!)
         flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
         if self.hearth_light.IsValid():
-            h_base = 24000.0 if weather.sun_elev > 0.05 else 36000.0
+            h_base = 5000.0 if weather.sun_elev > 0.20 else (18000.0 if weather.sun_elev > -0.05 else 32000.0)
             UsdLux.SphereLight(self.hearth_light).GetIntensityAttr().Set(h_base * flicker)
         if self.lantern_light.IsValid():
             l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
-            base_l = 200.0 if weather.sun_elev > 0.28 else (90000.0 if weather.sun_elev > -0.05 else 190000.0)
+            base_l = 120.0 if weather.sun_elev > 0.28 else (85000.0 if weather.sun_elev > -0.05 else 210000.0)
             l_sp = UsdLux.SphereLight(self.lantern_light)
             l_sp.GetIntensityAttr().Set(base_l * l_flicker)
-            l_sp.GetColorTemperatureAttr().Set(2300.0)
+            if sky_dirty:
+                l_sp.GetColorTemperatureAttr().Set(2300.0)
 
-        # Dual role for existing 3 RectLights (ZERO extra lights!): daytime sky bounce vs. night hearth GI
+        # Dual role for existing 3 RectLights: bright airy sky bounce in Day vs warm hearth ceiling bounce at Night!
         for fill_prim, base_int, tag in self.daylight_fills:
             if not fill_prim.IsValid():
                 continue
             rl = UsdLux.RectLight(fill_prim)
             if weather.sun_elev > 0.28:
-                scale, col = (1.0, (1.0, 0.97, 0.90)) if weather.weather == "clear" else (0.50, (0.86, 0.91, 1.0))
-                rl.GetIntensityAttr().Set(base_int * scale)
-                rl.GetColorAttr().Set(Gf.Vec3f(*col))
+                if sky_dirty:
+                    scale, col = (1.35, (0.88, 0.94, 1.0)) if weather.weather == "clear" else (0.72, (0.84, 0.90, 1.0))
+                    rl.GetIntensityAttr().Set(base_int * scale)
+                    rl.GetColorAttr().Set(Gf.Vec3f(*col))
             elif weather.sun_elev > -0.05:
-                rl.GetIntensityAttr().Set(base_int * 0.36)
-                rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.70, 0.44))
+                if sky_dirty:
+                    rl.GetIntensityAttr().Set(base_int * 0.45)
+                    rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.74, 0.48))
             else:
                 if tag in ("south", "north"):
-                    # Warm indirect hearth bounce illuminating walls, ceiling, pet-door & troop!
-                    rl.GetIntensityAttr().Set(2400.0 * flicker)
-                    rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.62, 0.30))
-                else:
-                    # Crisp cool moonlight spill near East window & doorway
-                    rl.GetIntensityAttr().Set(550.0)
+                    rl.GetIntensityAttr().Set(3200.0 * flicker)
+                    if sky_dirty:
+                        rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.64, 0.32))
+                elif sky_dirty:
+                    rl.GetIntensityAttr().Set(650.0)
                     rl.GetColorAttr().Set(Gf.Vec3f(0.56, 0.74, 1.0))
 
-        # Real-time dual-layer flowing stream (MDL normal scroll + 1,067-vert waves & analytical normals)
+        # Real-time flowing stream (MDL normal scroll every tick; mesh vertices decimated to 15-20 Hz)
         if self.water_mdl_prim.IsValid():
             tr_in = UsdShade.Shader(self.water_mdl_prim).GetInput("texture_translate")
             if tr_in:
-                tr_in.Set(Gf.Vec2f(0.04 * math.sin(tick * 0.12), -0.018 * tick))
+                tr_in.Set(Gf.Vec2f(0.03 * math.sin(tick * 0.12), -0.018 * tick))
         elif self.water_xform_prim.IsValid():
             tx = UsdShade.Shader(self.water_xform_prim).GetInput("translation")
             if tx:
                 tx.Set(Gf.Vec2f(0.03 * math.sin(tick * 0.18), -0.022 * tick))
 
-        if self._water_base_xy is not None and self.water_mesh_prim.IsValid():
-            from pxr import Vt  # type: ignore[import-not-found]
+        if (
+            self._water_base_xy is not None
+            and self.water_mesh_prim.IsValid()
+            and not self._skip_water_mesh
+            and (tick % 2 == 0 or tick <= 12)
+        ):
             xs = self._water_base_xy[:, 0]
             ys = self._water_base_xy[:, 1]
             t_w = float(tick) * 0.14
-            # 3 traveling downstream capillary wave trains (damped to 0 at bank edges!)
             p1 = 7.5 * ys + 2.8 * xs + t_w * 2.2
             p2 = 13.0 * ys - 5.4 * xs + t_w * 3.1
             p3 = 18.5 * ys + 8.2 * xs + t_w * 4.0
-            a1, a2, a3 = 0.0055, 0.0038, 0.0024
+            a1, a2, a3 = 0.0040, 0.0026, 0.0016
             h = a1 * np.sin(p1) + a2 * np.sin(p2) + a3 * np.sin(p3)
             dzdx = a1 * 2.8 * np.cos(p1) - a2 * 5.4 * np.cos(p2) + a3 * 8.2 * np.cos(p3)
             dzdy = a1 * 7.5 * np.cos(p1) + a2 * 13.0 * np.cos(p2) + a3 * 18.5 * np.cos(p3)
             zs = -0.045 + self._water_u_damp * (h + self._water_wake)
-            # Amplify slope slightly for vivid live sky/tree reflection distortion
-            nx = -dzdx * self._water_u_damp * 1.85
-            ny = -dzdy * self._water_u_damp * 1.85
+            # Gentle slope multiplier (0.50 instead of 1.85) preserves crisp sky/tree Fresnel reflections!
+            nx = -dzdx * self._water_u_damp * 0.50
+            ny = -dzdy * self._water_u_damp * 0.50
             nz = np.ones_like(nx)
             inv_n = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
             nx *= inv_n
@@ -475,13 +612,13 @@ class _EnvironmentRig:
             t_op.Set(Gf.Vec3d(x_sm, y_sm, z_sm))
             s_op.Set(Gf.Vec3f(sc_sm, sc_sm, sc_sm * 0.85))
 
-        # Phased canopy wind-sway
-        sway_amp = 1.2 + 2.6 * float(weather.wind_speed)
-        for idx_c, (rx_op, base_rx) in enumerate(self.canopy_sway):
-            rx_op.Set(float(base_rx + sway_amp * math.sin(tick * 0.11 + idx_c * 0.85)))
+        # Phased canopy wind-sway (decimated 2 ticks for calm motion + low overhead)
+        if tick % 2 == 0 or tick <= 2:
+            sway_amp = 1.2 + 2.6 * float(weather.wind_speed)
+            for idx_c, (rx_op, base_rx) in enumerate(self.canopy_sway):
+                rx_op.Set(float(base_rx + sway_amp * math.sin(tick * 0.11 + idx_c * 0.85)))
 
         # Micro-fauna: day butterflies/dragonflies/beetles vs. dusk/night fireflies
-        from sanctuary.scene_builder import _stream_x
         is_day_fauna = (weather.sun_elev > 0.05) and (weather.weather != "snow")
         for bi, (bp, t_op, r_op, l_rot, r_rot, (hx, hy, hz)) in enumerate(self.butterflies):
             if is_day_fauna:
@@ -498,195 +635,183 @@ class _EnvironmentRig:
                     l_rot.Set(float(-flap))
                 if r_rot is not None:
                     r_rot.Set(float(flap))
-                UsdGeom.Imageable(bp).MakeVisible()
-            else:
-                UsdGeom.Imageable(bp).MakeInvisible()
+            self._set_visible(bp, f"bf_{bi}", is_day_fauna)
 
         for di, (dp, t_op, r_op, base_y) in enumerate(self.dragonflies):
             if is_day_fauna:
                 tt = tick * 0.09 + di * 2.2
                 dy = base_y + 0.85 * math.sin(tt)
-                dx = _stream_x(dy) + 0.24 * math.sin(tt * 2.1)
+                dx = self._stream_x(dy) + 0.24 * math.sin(tt * 2.1)
                 dz = 0.42 + di * 0.12 + 0.08 * math.cos(tt * 3.0)
                 t_op.Set(Gf.Vec3d(dx, dy, dz))
                 r_op.Set(float(180.0 if math.cos(tt) < 0 else 0.0))
-                UsdGeom.Imageable(dp).MakeVisible()
-            else:
-                UsdGeom.Imageable(dp).MakeInvisible()
+            self._set_visible(dp, f"df_{di}", is_day_fauna)
 
         for bi, (btp, t_op, (bx, by, bz)) in enumerate(self.beetles):
             if is_day_fauna:
                 crawl = 0.025 * math.sin(tick * 0.04 + bi * 1.1)
                 t_op.Set(Gf.Vec3d(bx, by, bz + crawl))
-                UsdGeom.Imageable(btp).MakeVisible()
-            else:
-                UsdGeom.Imageable(btp).MakeInvisible()
+            self._set_visible(btp, f"bt_{bi}", is_day_fauna)
 
         if self.fireflies_prim.IsValid():
             is_fireflies = (weather.sun_elev < 0.08) and (weather.weather != "snow")
             if is_fireflies:
-                ff_now = [
-                    Gf.Vec3f(
-                        fx + 0.28 * math.sin(tick * 0.07 + k * 0.9),
-                        fy + 0.28 * math.cos(tick * 0.06 + k * 1.1),
-                        fz + 0.14 * math.sin(tick * 0.11 + k * 1.7),
-                    )
-                    for k, (fx, fy, fz) in enumerate(self._firefly_base)
-                ]
-                UsdGeom.Points(self.fireflies_prim).GetPointsAttr().Set(ff_now)
-                UsdGeom.Imageable(self.fireflies_prim).MakeVisible()
-            else:
-                UsdGeom.Imageable(self.fireflies_prim).MakeInvisible()
+                ks = np.arange(len(self._firefly_base), dtype=np.float32)
+                base_ff = np.asarray(self._firefly_base, dtype=np.float32)
+                ff_np = np.empty_like(base_ff)
+                ff_np[:, 0] = base_ff[:, 0] + 0.28 * np.sin(tick * 0.07 + ks * 0.9)
+                ff_np[:, 1] = base_ff[:, 1] + 0.28 * np.cos(tick * 0.06 + ks * 1.1)
+                ff_np[:, 2] = base_ff[:, 2] + 0.14 * np.sin(tick * 0.11 + ks * 1.7)
+                UsdGeom.Points(self.fireflies_prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(ff_np))
+            self._set_visible(self.fireflies_prim, "fireflies", is_fireflies)
 
-        # Snow-cover frost tint vs. REAL Lagarde porous rain wetness
+        # Snow-cover frost tint vs. REAL Lagarde porous rain wetness (dirty-gated!)
         if weather.weather == "snow" and weather.precip_intensity > 0.01:
             frost = min(1.0, float(weather.precip_intensity) * 0.85)
-            for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
-                if alb_sh is not None:
-                    sc_in = alb_sh.GetInput("scale")
-                    if sc_in:
-                        fa = 1.0 + 0.12 * frost
-                        fb = 1.0 + 0.15 * frost
-                        fc = 1.0 + 0.22 * frost
-                        sc_in.Set(Gf.Vec4f(
-                            min(1.45, base_a[0] * fa),
-                            min(1.45, base_a[1] * fb),
-                            min(1.45, base_a[2] * fc),
-                            1.0,
-                        ))
-                if rgh_sh is not None:
-                    rs_in = rgh_sh.GetInput("scale")
-                    if rs_in:
-                        r_eff = max(base_r, 0.88)
-                        rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
-                cc_in = pbr_sh.GetInput("clearcoat")
-                if cc_in:
-                    cc_in.Set(0.0)
+            if abs(frost - self._last_frost) > 5e-3 or self._last_wetness >= -100.0:
+                self._last_frost = frost
+                self._last_wetness = -999.0
+                for _mname, pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
+                    if alb_sh is not None:
+                        sc_in = alb_sh.GetInput("scale")
+                        if sc_in:
+                            sc_in.Set(Gf.Vec4f(
+                                min(1.45, base_a[0] * (1.0 + 0.12 * frost)),
+                                min(1.45, base_a[1] * (1.0 + 0.15 * frost)),
+                                min(1.45, base_a[2] * (1.0 + 0.22 * frost)),
+                                1.0,
+                            ))
+                    if rgh_sh is not None:
+                        rs_in = rgh_sh.GetInput("scale")
+                        if rs_in:
+                            r_eff = max(base_r, 0.88)
+                            rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+                    cc_in = pbr_sh.GetInput("clearcoat")
+                    if cc_in:
+                        cc_in.Set(0.0)
+            for idx_p, pud in enumerate(self.rain_puddles):
+                self._set_visible(pud, f"puddle_{idx_p}", False)
         else:
             w_clamped = max(0.0, min(1.0, float(outdoor_wetness)))
-            alb_m, rgh_m = lagarde_wetness_factors(w_clamped)
-            cc_val = 0.78 * (w_clamped ** 1.3)
-            cc_rgh = 0.04 + 0.12 * (1.0 - w_clamped)
-            for pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
-                if alb_sh is not None:
-                    sc_in = alb_sh.GetInput("scale")
-                    if sc_in:
-                        sc_in.Set(Gf.Vec4f(base_a[0] * alb_m, base_a[1] * alb_m, base_a[2] * alb_m, 1.0))
-                else:
-                    d_in = pbr_sh.GetInput("diffuseColor")
-                    if d_in and not d_in.HasConnectedSource():
-                        d_in.Set(Gf.Vec3f(0.20 * alb_m, 0.24 * alb_m, 0.14 * alb_m))
-                if rgh_sh is not None:
-                    rs_in = rgh_sh.GetInput("scale")
-                    if rs_in:
-                        r_eff = max(0.22, base_r * (1.0 - 0.68 * w_clamped))
-                        rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
-                else:
-                    r_in = pbr_sh.GetInput("roughness")
-                    if r_in and not r_in.HasConnectedSource():
-                        r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
-                cc_in = pbr_sh.GetInput("clearcoat")
-                if cc_in:
-                    cc_in.Set(float(cc_val))
-                ccr_in = pbr_sh.GetInput("clearcoatRoughness")
-                if ccr_in:
-                    ccr_in.Set(float(cc_rgh))
+            if abs(w_clamped - self._last_wetness) > 5e-3 or self._last_frost >= -100.0:
+                self._last_wetness = w_clamped
+                self._last_frost = -999.0
+                alb_m, rgh_m = self._lagarde_wetness_factors(w_clamped)
+                cc_base = 0.78 * (w_clamped ** 1.3)
+                cc_rgh_base = 0.04 + 0.12 * (1.0 - w_clamped)
+                for mname, pbr_sh, alb_sh, rgh_sh, base_a, base_r in self.wet_entries:
+                    is_soil = ("ForestFloor" in mname) or ("OuterWoodland" in mname) or ("Moss" in mname)
+                    if alb_sh is not None:
+                        sc_in = alb_sh.GetInput("scale")
+                        if sc_in:
+                            sc_in.Set(Gf.Vec4f(base_a[0] * alb_m, base_a[1] * alb_m, base_a[2] * alb_m, 1.0))
+                    else:
+                        d_in = pbr_sh.GetInput("diffuseColor")
+                        if d_in and not d_in.HasConnectedSource():
+                            d_in.Set(Gf.Vec3f(0.20 * alb_m, 0.24 * alb_m, 0.14 * alb_m))
+                    if rgh_sh is not None:
+                        rs_in = rgh_sh.GetInput("scale")
+                        if rs_in:
+                            r_drop = 0.35 if is_soil else 0.68
+                            r_eff = max(0.45 if is_soil else 0.22, base_r * (1.0 - r_drop * w_clamped))
+                            rs_in.Set(Gf.Vec4f(r_eff, r_eff, r_eff, 1.0))
+                    else:
+                        r_in = pbr_sh.GetInput("roughness")
+                        if r_in and not r_in.HasConnectedSource():
+                            r_in.Set(float(max(0.08, min(1.0, 0.78 * rgh_m))))
+                    cc_in = pbr_sh.GetInput("clearcoat")
+                    if cc_in:
+                        # Cap clearcoat on porous soil so yard turns damp matte loam, not mirror ice!
+                        cc_in.Set(float(min(0.12, 0.14 * w_clamped) if is_soil else cc_base))
+                    ccr_in = pbr_sh.GetInput("clearcoatRoughness")
+                    if ccr_in:
+                        ccr_in.Set(float(0.28 if is_soil else cc_rgh_base))
+            show_puddles = w_clamped > 0.35
+            for idx_p, pud in enumerate(self.rain_puddles):
+                self._set_visible(pud, f"puddle_{idx_p}", show_puddles)
 
-        # Eave rain drips & downspout stream into Bucket_0 (UsdGeom.Mesh thin quads!)
-        if self.eave_drips_prim.IsValid():
+        # Eave rain drips & downspout stream (vectorized NumPy, fixed topology — zero BLAS rebuilds!)
+        if self.eave_drips_prim.IsValid() and self._drip_topo_ready:
             if weather.weather == "rain" and weather.precip_intensity > 0.05:
-                d_verts = []
-                d_counts = []
-                d_indices = []
-                hw = 0.0024
-                idx_d = 0
-                for eave_x in (-1.02, -5.96):
-                    for k in range(22):
-                        y_d = -2.80 + 5.60 * (k / 21.0)
-                        phase_d = ((k * 0.37) + tick * 0.19) % 1.0
-                        z_top = 2.40 - phase_d * 2.15
-                        z_bot = max(0.05, z_top - 0.18)
-                        base_i = idx_d * 4
-                        d_verts.extend([
-                            Gf.Vec3f(eave_x - hw, y_d, z_bot),
-                            Gf.Vec3f(eave_x + hw, y_d, z_bot),
-                            Gf.Vec3f(eave_x + hw, y_d, z_top),
-                            Gf.Vec3f(eave_x - hw, y_d, z_top),
-                        ])
-                        d_counts.append(4)
-                        d_indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
-                        idx_d += 1
-                # Thin steady trickle from Downspout directly into Bucket_0
-                for k in range(4):
-                    phase_d = ((k * 0.25) + tick * 0.28) % 1.0
-                    z_top = 0.40 - phase_d * 0.20
-                    z_bot = max(0.14, z_top - 0.12)
-                    base_i = idx_d * 4
-                    d_verts.extend([
-                        Gf.Vec3f(-0.85 - 0.004, -1.88, z_bot),
-                        Gf.Vec3f(-0.85 + 0.004, -1.88, z_bot),
-                        Gf.Vec3f(-0.85 + 0.004, -1.88, z_top),
-                        Gf.Vec3f(-0.85 - 0.004, -1.88, z_top),
-                    ])
-                    d_counts.append(4)
-                    d_indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
-                    idx_d += 1
-                dm = UsdGeom.Mesh(self.eave_drips_prim)
-                dm.GetPointsAttr().Set(d_verts)
-                dm.GetFaceVertexCountsAttr().Set(d_counts)
-                dm.GetFaceVertexIndicesAttr().Set(d_indices)
-                UsdGeom.Imageable(self.eave_drips_prim).MakeVisible()
+                d_np = np.zeros((self._drip_max_quads, 4, 3), dtype=np.float32)
+                d_np[:, :, 2] = -10.0
+                hw = 0.0014
+                # 22 drops along each eave (-1.02, -5.96) = 44 quads
+                ks = np.arange(22, dtype=np.float32)
+                ys_d = -2.80 + 5.60 * (ks / 21.0)
+                ph_d = np.mod(ks * 0.37 + tick * 0.19, 1.0)
+                zt = 2.40 - ph_d * 2.15
+                zb = np.maximum(0.05, zt - 0.18)
+                for side_i, eave_x in enumerate((-1.02, -5.96)):
+                    s0, s1 = side_i * 22, (side_i + 1) * 22
+                    d_np[s0:s1, 0, :] = np.stack([np.full(22, eave_x - hw), ys_d, zb], axis=-1)
+                    d_np[s0:s1, 1, :] = np.stack([np.full(22, eave_x + hw), ys_d, zb], axis=-1)
+                    d_np[s0:s1, 2, :] = np.stack([np.full(22, eave_x + hw), ys_d, zt], axis=-1)
+                    d_np[s0:s1, 3, :] = np.stack([np.full(22, eave_x - hw), ys_d, zt], axis=-1)
+                # 4 drops from Downspout directly into Bucket_0
+                kd = np.arange(4, dtype=np.float32)
+                pd_ = np.mod(kd * 0.25 + tick * 0.28, 1.0)
+                ztd = 0.40 - pd_ * 0.20
+                zbd = np.maximum(0.14, ztd - 0.12)
+                d_np[44:48, 0, :] = np.stack([np.full(4, -0.853), np.full(4, -1.88), zbd], axis=-1)
+                d_np[44:48, 1, :] = np.stack([np.full(4, -0.847), np.full(4, -1.88), zbd], axis=-1)
+                d_np[44:48, 2, :] = np.stack([np.full(4, -0.847), np.full(4, -1.88), ztd], axis=-1)
+                d_np[44:48, 3, :] = np.stack([np.full(4, -0.853), np.full(4, -1.88), ztd], axis=-1)
+                UsdGeom.Mesh(self.eave_drips_prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(d_np.reshape(-1, 3)))
+                self._set_visible(self.eave_drips_prim, "eave_drips", True)
             else:
-                UsdGeom.Imageable(self.eave_drips_prim).MakeInvisible()
+                self._set_visible(self.eave_drips_prim, "eave_drips", False)
 
-        # Precipitation: BasisCurves velocity-aligned rain streaks vs. low-emissive fluttering snow
+        # Precipitation: vectorized thin translucent rain streaks (fixed topology!) & snow points
         if weather.weather == "rain" and weather.precip_intensity > 0.01:
             pts = self.sensors.step_precipitation(weather, dt=0.04) if step_precip else self.sensors.precip_pos
             in_cab = (pts[:, 0] >= -5.98) & (pts[:, 0] <= -1.02) & (pts[:, 1] >= -2.98) & (pts[:, 1] <= 2.98) & (pts[:, 2] <= 3.62)
-            ext = pts[~in_cab]
-            if self.rain_prim.IsValid() and len(ext) > 0:
-                streak = np.array([-0.028 * weather.wind_speed, -0.058 * weather.wind_speed, 0.26], dtype=np.float32)
-                ext_s = ext[:1400]
-                hw = 0.0028
-                verts = []
-                counts = []
-                indices = []
-                for idx_r, p in enumerate(ext_s):
-                    px, py, pz = float(p[0]), float(p[1]), float(p[2])
-                    qx, qy, qz = px + float(streak[0]), py + float(streak[1]), pz + float(streak[2])
-                    base_i = idx_r * 4
-                    verts.extend([
-                        Gf.Vec3f(px - hw, py - hw, pz),
-                        Gf.Vec3f(px + hw, py + hw, pz),
-                        Gf.Vec3f(qx + hw, qy + hw, qz),
-                        Gf.Vec3f(qx - hw, qy - hw, qz),
-                    ])
-                    counts.append(4)
-                    indices.extend([base_i, base_i + 1, base_i + 2, base_i + 3])
-                rm = UsdGeom.Mesh(self.rain_prim)
-                rm.GetPointsAttr().Set(verts)
-                rm.GetFaceVertexCountsAttr().Set(counts)
-                rm.GetFaceVertexIndicesAttr().Set(indices)
-                UsdGeom.Imageable(self.rain_prim).MakeVisible()
-            if self.snow_prim.IsValid():
-                UsdGeom.Imageable(self.snow_prim).MakeInvisible()
+            # Exclude drops closer than 2.0 m to camera (kills thick foreground plastic icicles!)
+            d2_cam = np.sum((pts - self._cam_pos[None, :]) ** 2, axis=1)
+            ext = pts[(~in_cab) & (d2_cam > 4.0)][: self._rain_max_quads]
+            if self.rain_prim.IsValid() and self._rain_topo_ready:
+                r_np = np.zeros((self._rain_max_quads, 4, 3), dtype=np.float32)
+                r_np[:, :, 2] = -10.0
+                n_ext = len(ext)
+                if n_ext > 0:
+                    sx_r = np.float32(-0.024 * weather.wind_speed)
+                    sy_r = np.float32(-0.048 * weather.wind_speed)
+                    sz_r = np.float32(0.24)
+                    hw = np.float32(0.0008)
+                    ex = ext[:, 0]
+                    ey = ext[:, 1]
+                    ez = ext[:, 2]
+                    r_np[:n_ext, 0, 0] = ex - hw
+                    r_np[:n_ext, 0, 1] = ey - hw
+                    r_np[:n_ext, 0, 2] = ez
+                    r_np[:n_ext, 1, 0] = ex + hw
+                    r_np[:n_ext, 1, 1] = ey + hw
+                    r_np[:n_ext, 1, 2] = ez
+                    r_np[:n_ext, 2, 0] = ex + sx_r + hw
+                    r_np[:n_ext, 2, 1] = ey + sy_r + hw
+                    r_np[:n_ext, 2, 2] = ez + sz_r
+                    r_np[:n_ext, 3, 0] = ex + sx_r - hw
+                    r_np[:n_ext, 3, 1] = ey + sy_r - hw
+                    r_np[:n_ext, 3, 2] = ez + sz_r
+                UsdGeom.Mesh(self.rain_prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(r_np.reshape(-1, 3)))
+                self._set_visible(self.rain_prim, "rain", True)
+            self._set_visible(self.snow_prim, "snow", False)
         elif weather.weather == "snow" and weather.precip_intensity > 0.01:
             pts = self.sensors.step_precipitation(weather, dt=0.04) if step_precip else self.sensors.precip_pos
             in_cab = (pts[:, 0] >= -5.98) & (pts[:, 0] <= -1.02) & (pts[:, 1] >= -2.98) & (pts[:, 1] <= 2.98) & (pts[:, 2] <= 3.62)
-            dist_cam = np.linalg.norm(pts - VISITOR_CAM_POS[None, :], axis=1)
-            ext = pts[(~in_cab) & (dist_cam > 1.15)][:1400]
+            d2_cam = np.sum((pts - self._cam_pos[None, :]) ** 2, axis=1)
+            ext = pts[(~in_cab) & (d2_cam > 1.35)][:1400]
             if self.snow_prim.IsValid():
                 pp = UsdGeom.Points(self.snow_prim)
-                pp.GetPointsAttr().Set([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in ext])
-                pp.GetWidthsAttr().Set([0.0055] * len(ext))
-                UsdGeom.Imageable(self.snow_prim).MakeVisible()
-            if self.rain_prim.IsValid():
-                UsdGeom.Imageable(self.rain_prim).MakeInvisible()
+                pp.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(ext, dtype=np.float32)))
+                if not self._snow_widths_ready or len(ext) != 1400:
+                    pp.GetWidthsAttr().Set(Vt.FloatArray.FromNumpy(np.full(len(ext), 0.0055, dtype=np.float32)))
+                    self._snow_widths_ready = len(ext) == 1400
+                self._set_visible(self.snow_prim, "snow", True)
+            self._set_visible(self.rain_prim, "rain", False)
         else:
-            if self.snow_prim.IsValid():
-                UsdGeom.Imageable(self.snow_prim).MakeInvisible()
-            if self.rain_prim.IsValid():
-                UsdGeom.Imageable(self.rain_prim).MakeInvisible()
+            self._set_visible(self.snow_prim, "snow", False)
+            self._set_visible(self.rain_prim, "rain", False)
 
 
     def set_human_door(self, open_frac: float) -> None:
@@ -1131,21 +1256,23 @@ def run_s4_tcp_server(
                 sero = float(cmd.get("serotonin", 0.3))
                 pain = float(cmd.get("pain", 0.0))
                 hunger = float(cmd.get("hunger", 0.3))
+                leap_c = float(cmd.get("leap", 0.0))
+                interact_c = float(cmd.get("interact", 0.0))
+                climb_c = float(cmd.get("climb_vert", 0.0))
+                call_c = str(cmd.get("call_cmd", ""))
                 ag_prev = driver.agents[name]
 
-                deltas = controllers[name].step(
-                    fwd_speed=fwd,
-                    strafe_speed=strafe,
-                    body_dyaw=b_dyaw,
-                    head_dyaw=h_dyaw,
-                    head_pitch=h_pitch,
-                    z_fix_m=z_fix,
-                    arousal_ne=ne,
-                    eating=(ag_prev.eating_timer > 0.0),
-                    dt=dt,
-                )
                 # 3) Single-writer pose output: authored Blender/USD clips when available, else procedural fallback!
                 if name in driver._anim_ctrls:
+                    beh = controllers[name].step_state_only(
+                        fwd_speed=fwd,
+                        strafe_speed=strafe,
+                        head_dyaw=h_dyaw,
+                        head_pitch=h_pitch,
+                        z_fix_m=z_fix,
+                        eating=(ag_prev.eating_timer > 0.0),
+                        dt=dt,
+                    )
                     driver.step_agent(
                         name,
                         fwd=fwd,
@@ -1155,12 +1282,16 @@ def run_s4_tcp_server(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=None,
+                        leap=leap_c,
+                        interact=interact_c,
+                        climb_vert=climb_c,
+                        call_cmd=call_c,
                         dt=dt,
                     )
                     sp3 = math.sqrt(sum(v * v for v in driver.agents[name].vel_xyz))
                     driver.step_agent_animation(
                         name,
-                        behavior=controllers[name].state.behavior,
+                        behavior=beh,
                         speed_3d=sp3,
                         body_dyaw=b_dyaw,
                         head_yaw=controllers[name].state.head_yaw,
@@ -1173,6 +1304,17 @@ def run_s4_tcp_server(
                         dt=dt,
                     )
                 else:
+                    deltas = controllers[name].step(
+                        fwd_speed=fwd,
+                        strafe_speed=strafe,
+                        body_dyaw=b_dyaw,
+                        head_dyaw=h_dyaw,
+                        head_pitch=h_pitch,
+                        z_fix_m=z_fix,
+                        arousal_ne=ne,
+                        eating=(ag_prev.eating_timer > 0.0),
+                        dt=dt,
+                    )
                     driver.step_agent(
                         name,
                         fwd=fwd,
@@ -1188,7 +1330,15 @@ def run_s4_tcp_server(
                 apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
 
             driver.step_world_props(dt=dt)
-            aim_closeup()
+            want_vis = snapshot_dir is not None and (tick in (0, max_ticks // 2, max_ticks - 1))
+            want_cu = snapshot_dir is not None and (tick == max_ticks // 2)
+            if want_cu:
+                aim_closeup()
+            try:
+                vis_rp.hydra_texture.set_updates_enabled(bool(want_vis))
+                cu_rp.hydra_texture.set_updates_enabled(bool(want_cu))
+            except Exception:
+                pass
             env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
             coat_wet = env["coat_wetness"]
             body_temp = env["body_temp_c"]
@@ -1196,15 +1346,14 @@ def run_s4_tcp_server(
             app.update()
             eyes, mega = read_tiled_eyes()
 
-            if snapshot_dir is not None:
-                if tick in (0, max_ticks // 2, max_ticks - 1):
-                    vis = read_rgb(vis_annot)
-                    Image.fromarray(vis).save(snapshot_dir / f"s4_frame_{tick:03d}.png")
-                    if tick == max_ticks - 1:
-                        Image.fromarray(mega).save(snapshot_dir / f"s4_eyes_{tick:03d}.png")
-                if tick == max_ticks // 2:
-                    cu = read_rgb(cu_annot)
-                    Image.fromarray(cu).save(snapshot_dir / "s4_closeup_gait.png")
+            if want_vis:
+                vis = read_rgb(vis_annot)
+                Image.fromarray(vis).save(snapshot_dir / f"s4_frame_{tick:03d}.png")
+                if tick == max_ticks - 1:
+                    Image.fromarray(mega).save(snapshot_dir / f"s4_eyes_{tick:03d}.png")
+            if want_cu:
+                cu = read_rgb(cu_annot)
+                Image.fromarray(cu).save(snapshot_dir / "s4_closeup_gait.png")
 
             tick_times.append(time.perf_counter() - t0)
             obs = SanctuaryObservation(
@@ -1227,6 +1376,12 @@ def run_s4_tcp_server(
                         "drinks": int(driver.agents[name].drinks),
                         "head_yaw": round(float(driver.agents[name].head_yaw), 4),
                         "head_pitch": round(float(driver.agents[name].head_pitch), 4),
+                        "tactile_force": round(float(driver.agents[name].tactile_force), 3),
+                        "tactile_yield": round(float(driver.agents[name].tactile_yield), 3),
+                        "holding_load": round(float(driver.agents[name].holding_load), 3),
+                        "grounded": bool(driver.agents[name].grounded),
+                        "surface_tilt": [round(float(t), 4) for t in driver.agents[name].surface_tilt],
+                        "audio_ego": driver.agents[name].audio_ego,
                     }
                     for i, name in enumerate(TROOP_NAMES)
                 ],
@@ -1276,10 +1431,58 @@ def run_s4_tcp_server(
 
 
 def _encode_jpeg_bytes(arr: np.ndarray, quality: int = 82) -> bytes:
+    if _cv2 is not None:
+        bgr = arr[:, :, ::-1]
+        ok, buf = _cv2.imencode(".jpg", bgr, [int(_cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if ok:
+            return buf.tobytes()
     import io
-    buf = io.BytesIO()
-    Image.fromarray(arr).save(buf, format="JPEG", quality=quality)
-    return buf.getvalue()
+    buf_io = io.BytesIO()
+    Image.fromarray(arr).save(buf_io, format="JPEG", quality=quality)
+    return buf_io.getvalue()
+
+
+class _AsyncJpegEncoder:
+    """1-slot drop-oldest background encoder keeping JPEG compression off the RTX thread."""
+
+    def __init__(self, bridge) -> None:
+        self._bridge = bridge
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._stop = False
+        self._pending: tuple[np.ndarray, np.ndarray, dict] | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def submit(self, vis_rgb: np.ndarray, eyes: np.ndarray, telemetry: dict, *, encode_images: bool) -> None:
+        if not encode_images:
+            self._bridge.update_media(telemetry=telemetry)
+            return
+        with self._lock:
+            self._pending = (vis_rgb, eyes, telemetry)
+        self._event.set()
+
+    def _run(self) -> None:
+        while not self._stop:
+            self._event.wait(timeout=0.5)
+            self._event.clear()
+            with self._lock:
+                item = self._pending
+                self._pending = None
+            if item is None:
+                continue
+            vis_rgb, eyes, telemetry = item
+            try:
+                f_jpg = _encode_jpeg_bytes(vis_rgb, quality=90)
+                e_jpg = _encode_jpeg_bytes(_stitch_eyes_strip(eyes), quality=88)
+                self._bridge.update_media(frame_jpg=f_jpg, eyes_jpg=e_jpg, telemetry=telemetry)
+            except Exception:
+                self._bridge.update_media(telemetry=telemetry)
+
+    def close(self) -> None:
+        self._stop = True
+        self._event.set()
+        self._thread.join(timeout=1.0)
 
 
 def _stitch_eyes_strip(eyes: np.ndarray) -> np.ndarray:
@@ -1381,13 +1584,17 @@ def run_s5_portal(
     def read_tiled_eyes() -> np.ndarray:
         mega = read_rgb(eyes_annot)
         h, w = mega.shape[:2]
-        eyes = np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
         cols = max(1, w // EYE_RES)
-        for idx in range(8):
-            sr, sc = idx // cols, idx % cols
-            if (sr + 1) * EYE_RES <= h and (sc + 1) * EYE_RES <= w:
-                eyes[idx // 2, idx % 2] = mega[sr * EYE_RES : (sr + 1) * EYE_RES, sc * EYE_RES : (sc + 1) * EYE_RES]
-        return eyes
+        rows = max(1, h // EYE_RES)
+        if rows * cols >= 8 and h >= rows * EYE_RES and w >= cols * EYE_RES:
+            tiles = (
+                mega[: rows * EYE_RES, : cols * EYE_RES]
+                .reshape(rows, EYE_RES, cols, EYE_RES, 3)
+                .transpose(0, 2, 1, 3, 4)
+                .reshape(rows * cols, EYE_RES, EYE_RES, 3)[:8]
+            )
+            return tiles.reshape(4, 2, EYE_RES, EYE_RES, 3).copy()
+        return np.zeros((4, 2, EYE_RES, EYE_RES, 3), dtype=np.uint8)
 
     def _aim_portal_cam(cam_p: Gf.Vec3d, tgt: Gf.Vec3d) -> None:
         fwd = (tgt - cam_p).GetNormalized()
@@ -1403,7 +1610,7 @@ def run_s5_portal(
         p_t.Set(cam_p)
         p_o.Set(Gf.Quatf(float(q.GetReal()), *(float(c) for c in q.GetImaginary())))
 
-    def _update_portal_cam(controls: dict, move_delta: tuple[float, float, float]) -> None:
+    def _update_portal_cam(controls: dict, move_delta: tuple[float, float, float]) -> tuple[float, float, float]:
         mode = str(controls.get("camera_mode", "visitor"))
         yaw = float(controls.get("orbit_yaw", -0.65))
         pitch = max(0.08, min(1.38, float(controls.get("orbit_pitch", 0.34))))
@@ -1415,6 +1622,7 @@ def run_s5_portal(
             p_cam.GetFocalLengthAttr().Set(20.0)
             c_pos, c_tgt = driver.caregiver_eye_pose()
             _aim_portal_cam(Gf.Vec3d(*c_pos), Gf.Vec3d(*c_tgt))
+            return (float(c_pos[0]), float(c_pos[1]), float(c_pos[2]))
         elif mode == "avatar_3p":
             p_cam.GetFocalLengthAttr().Set(22.0)
             cg = driver.caregiver
@@ -1423,11 +1631,12 @@ def run_s5_portal(
             cam_p = Gf.Vec3d(cg.x - 2.1 * fx + 0.35 * rx, cg.y - 2.1 * fy + 0.35 * ry, max(0.35, cg.z + cg.eye_height + 0.55))
             tgt_p = Gf.Vec3d(cg.x + 1.2 * fx, cg.y + 1.2 * fy, cg.z + cg.eye_height * 0.85)
             _aim_portal_cam(cam_p, tgt_p)
+            return (float(cam_p[0]), float(cam_p[1]), float(cam_p[2]))
         elif mode in ("visitor", "orbit"):
             p_cam.GetFocalLengthAttr().Set(22.0)
             if mode == "visitor" and all(abs(m) < 1e-6 for m in move_delta) and controls.get("orbit_dirty", False) is False:
                 _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
-                return
+                return (3.25, -3.35, 2.20)
             mx, my, mz = move_delta
             if abs(mx) > 1e-6 or abs(my) > 1e-6 or abs(mz) > 1e-6:
                 fwd_x, fwd_y = -math.cos(yaw), -math.sin(yaw)
@@ -1440,18 +1649,22 @@ def run_s5_portal(
             cy = ty + dist * math.cos(pitch) * math.sin(yaw)
             cz = max(0.25, tz + dist * math.sin(pitch))
             _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(tx, ty, tz))
+            return (cx, cy, cz)
         elif mode == "cabin":
             p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(-1.95, 1.55, 1.35), Gf.Vec3d(-4.75, -0.05, 0.45))
+            return (-1.95, 1.55, 1.35)
         elif mode == "stream":
             p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(5.45, -2.10, 1.42), Gf.Vec3d(3.65, 0.85, -0.05))
+            return (5.45, -2.10, 1.42)
         elif mode in driver.agents:
             if str(controls.get("marmoset_pov", "3p")) == "1p":
                 p_cam.GetFocalLengthAttr().Set(12.5)
                 p_cam.GetClippingRangeAttr().Set(Gf.Vec2f(0.03, 250.0))
                 m_pos, m_tgt = driver.marmoset_eye_pose(mode)
                 _aim_portal_cam(Gf.Vec3d(*m_pos), Gf.Vec3d(*m_tgt))
+                return (float(m_pos[0]), float(m_pos[1]), float(m_pos[2]))
             else:
                 p_cam.GetFocalLengthAttr().Set(22.0)
                 ag = driver.agents[mode]
@@ -1460,9 +1673,11 @@ def run_s5_portal(
                 cy = ag.y + fd * math.cos(pitch) * math.sin(yaw)
                 cz = max(0.25, ag.z + 0.26 + fd * math.sin(pitch))
                 _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(ag.x, ag.y, ag.z + 0.22))
+                return (cx, cy, cz)
         else:
             p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
+            return (3.25, -3.35, 2.20)
 
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
@@ -1477,6 +1692,7 @@ def run_s5_portal(
 
     bridge = PortalBridge()
     http_server = SanctuaryPortalHTTPServer(bridge, host=http_host, port=http_port)
+    jpeg_encoder = _AsyncJpegEncoder(bridge)
 
     req_q: queue.Queue = queue.Queue()
 
@@ -1578,6 +1794,7 @@ def run_s5_portal(
                     outdoor_wet = max(0.0, outdoor_wet - 0.015)
 
             av = bridge.consume_avatar_input()
+            driver.instinct_assist = float(bridge.instinct_assist)
             driver.step_caregiver(
                 fwd_delta=float(av["fwd"]),
                 strafe_delta=float(av["strafe"]),
@@ -1586,6 +1803,8 @@ def run_s5_portal(
                 crouch=bool(av["crouch"]),
                 trigger_wave=bool(av["wave"]),
                 trigger_toss_fruit=bool(av.get("toss_fruit", False)),
+                trigger_interact=bool(av.get("interact", False)),
+                trigger_call_cue=bool(av.get("call_cue", False)),
                 dt=dt,
             )
             door_open = bool(controls.get("human_door_open", False)) or bool(driver.caregiver_near_human_door)
@@ -1596,8 +1815,15 @@ def run_s5_portal(
             hearth_cabin = 12.0 / (1.0 + 0.65 * d2_cabin)
             draft_cool = 2.4 * max(0.0, (22.0 - w.outdoor_temp_c) / 22.0) if door_open else 0.0
             indoor_temp_c = round(float(w.indoor_base_temp_c + hearth_cabin - draft_cool), 1)
-            env_rig.apply(w, outdoor_wet, tick=tick, step_precip=not paused)
-            _update_portal_cam(controls, move_delta)
+            cam_pos = _update_portal_cam(controls, move_delta)
+            env_rig.apply(
+                w,
+                outdoor_wet,
+                tick=tick,
+                step_precip=not paused,
+                cam_pos=np.asarray(cam_pos, dtype=np.float32),
+                inside_cabin_cam=(str(controls.get("camera_mode", "")) == "cabin"),
+            )
 
             # Non-blocking brain TCP request servicing
             pkt = None
@@ -1626,6 +1852,10 @@ def run_s5_portal(
                     sero = float(cmd.get("serotonin", 0.3))
                     pain = float(cmd.get("pain", 0.0))
                     hunger = float(cmd.get("hunger", 0.3))
+                    leap_c = float(cmd.get("leap", 0.0))
+                    interact_c = float(cmd.get("interact", 0.0))
+                    climb_c = float(cmd.get("climb_vert", 0.0))
+                    call_c = str(cmd.get("call_cmd", ""))
 
                     # 1) Advance kinematics first (captures BOTH brain commands AND shelter instinct!)
                     ag_now = driver.step_agent(
@@ -1640,6 +1870,10 @@ def run_s5_portal(
                         outdoor_temp_c=float(w.outdoor_temp_c),
                         coat_wet=float(coat_wet[idx]),
                         sun_elev=float(w.sun_elev),
+                        leap=leap_c,
+                        interact=interact_c,
+                        climb_vert=climb_c,
+                        call_cmd=call_c,
                         dt=dt_sim,
                     )
                     real_speed = math.sqrt(
@@ -1648,36 +1882,29 @@ def run_s5_portal(
                         + ag_now.vel_xyz[2] ** 2
                     )
 
-                    # 2) Synthesize limb gait & FAP pose from realized speed + fresh contact state
+                    # 2) Lightweight behavioral/gaze update when authored clips own 40-bone poses
                     lp_phase = 1.0 - (ag_now.leap_timer / max(1e-3, ag_now.leap_duration)) if ag_now.leap_timer > 0.0 else 0.0
-                    deltas = controllers[name].step(
-                        fwd_speed=real_speed,
-                        strafe_speed=0.0,
-                        body_dyaw=b_dyaw,
-                        head_dyaw=h_dyaw,
-                        head_pitch=h_pitch,
-                        z_fix_m=z_fix,
-                        arousal_ne=ne,
-                        eating=(ag_now.eating_timer > 0.0),
-                        drinking=(ag_now.drinking_timer > 0.0),
-                        in_bush=ag_now.in_bush,
-                        at_pet_door=ag_now.at_pet_door,
-                        climbing=ag_now.climbing,
-                        climb_pitch_rad=ag_now.climb_pitch_rad,
-                        leaping=(ag_now.leap_timer > 0.0),
-                        leap_phase=lp_phase,
-                        grooming_role=ag_now.groom_role,
-                        calling_kind=ag_now.call_kind,
-                        sleeping=ag_now.sleeping,
-                        perched=ag_now.perched,
-                        dt=dt_sim,
-                    )
-
-                    # 3) Single-writer 40-bone UsdSkel pose (authored Astra clips or procedural fallback) & FK stereo cams
                     if name in driver._anim_ctrls:
+                        beh = controllers[name].step_state_only(
+                            fwd_speed=real_speed,
+                            strafe_speed=0.0,
+                            head_dyaw=h_dyaw,
+                            head_pitch=h_pitch,
+                            z_fix_m=z_fix,
+                            eating=(ag_now.eating_timer > 0.0),
+                            drinking=(ag_now.drinking_timer > 0.0),
+                            in_bush=ag_now.in_bush,
+                            at_pet_door=ag_now.at_pet_door,
+                            climbing=ag_now.climbing,
+                            leaping=(ag_now.leap_timer > 0.0),
+                            grooming_role=ag_now.groom_role,
+                            calling_kind=ag_now.call_kind,
+                            sleeping=ag_now.sleeping,
+                            dt=dt_sim,
+                        )
                         driver.step_agent_animation(
                             name,
-                            behavior=controllers[name].state.behavior,
+                            behavior=beh,
                             speed_3d=real_speed,
                             body_dyaw=b_dyaw,
                             head_yaw=controllers[name].state.head_yaw,
@@ -1690,6 +1917,28 @@ def run_s5_portal(
                             dt=dt_sim,
                         )
                     else:
+                        deltas = controllers[name].step(
+                            fwd_speed=real_speed,
+                            strafe_speed=0.0,
+                            body_dyaw=b_dyaw,
+                            head_dyaw=h_dyaw,
+                            head_pitch=h_pitch,
+                            z_fix_m=z_fix,
+                            arousal_ne=ne,
+                            eating=(ag_now.eating_timer > 0.0),
+                            drinking=(ag_now.drinking_timer > 0.0),
+                            in_bush=ag_now.in_bush,
+                            at_pet_door=ag_now.at_pet_door,
+                            climbing=ag_now.climbing,
+                            climb_pitch_rad=ag_now.climb_pitch_rad,
+                            leaping=(ag_now.leap_timer > 0.0),
+                            leap_phase=lp_phase,
+                            grooming_role=ag_now.groom_role,
+                            calling_kind=ag_now.call_kind,
+                            sleeping=ag_now.sleeping,
+                            perched=ag_now.perched,
+                            dt=dt_sim,
+                        )
                         driver.apply_pose(
                             name,
                             deltas,
@@ -1734,6 +1983,12 @@ def run_s5_portal(
                             "drinks": int(driver.agents[name].drinks),
                             "head_yaw": round(float(driver.agents[name].head_yaw), 4),
                             "head_pitch": round(float(driver.agents[name].head_pitch), 4),
+                            "tactile_force": round(float(driver.agents[name].tactile_force), 3),
+                            "tactile_yield": round(float(driver.agents[name].tactile_yield), 3),
+                            "holding_load": round(float(driver.agents[name].holding_load), 3),
+                            "grounded": bool(driver.agents[name].grounded),
+                            "surface_tilt": [round(float(t), 4) for t in driver.agents[name].surface_tilt],
+                            "audio_ego": driver.agents[name].audio_ego,
                         }
                         for i, name in enumerate(TROOP_NAMES)
                     ],
@@ -1759,10 +2014,11 @@ def run_s5_portal(
                     vram_mb = _gpu_vram_used_mb()
 
             brains_live = (now - last_brain_ts) < 3.0 if last_brain_ts > 0.0 else False
-            bridge.update_media(
-                frame_jpg=_encode_jpeg_bytes(vis_rgb, quality=90),
-                eyes_jpg=_encode_jpeg_bytes(_stitch_eyes_strip(eyes), quality=88),
-                telemetry={
+            viewer_active = (tick < 4) or ((time.monotonic() - bridge.last_viewer_ts) < 2.5)
+            jpeg_encoder.submit(
+                vis_rgb,
+                eyes,
+                {
                     "engine": f"NVIDIA Isaac Sim {isaac_ver}",
                     "tick": tick,
                     "fps": fps_ema,
@@ -1805,6 +2061,7 @@ def run_s5_portal(
                         for i, name in enumerate(TROOP_NAMES)
                     ],
                 },
+                encode_images=viewer_active,
             )
             if not paused:
                 tick += 1
@@ -1817,6 +2074,7 @@ def run_s5_portal(
     except KeyboardInterrupt:
         pass
     finally:
+        jpeg_encoder.close()
         http_server.close()
         tcp_server.close()
         timeline.stop()

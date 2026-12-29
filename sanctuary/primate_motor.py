@@ -726,3 +726,54 @@ class PrimateMotorController:
             deltas[f"tail_0{seg + 1}"] = quat_from_euler_xyz(seg_sign * p, 0.0, seg_sign * y)
 
         return deltas
+
+    def step_state_only(
+        self,
+        *,
+        fwd_speed: float = 0.0,
+        strafe_speed: float = 0.0,
+        head_dyaw: float = 0.0,
+        head_pitch: float = 0.0,
+        z_fix_m: float = 1.2,
+        eating: bool = False,
+        drinking: bool = False,
+        in_bush: bool = False,
+        at_pet_door: bool = False,
+        climbing: bool = False,
+        leaping: bool = False,
+        grooming_role: str = "",
+        calling_kind: str = "",
+        sleeping: bool = False,
+        behavior_hint: BehaviorState | str | None = None,
+        dt: float = 0.06,
+    ) -> BehaviorState:
+        """Lightweight behavioral/gaze state update when authored USD clips own bone poses."""
+        dt = max(1e-3, min(0.25, float(dt)))
+        speed = math.hypot(float(fwd_speed), float(strafe_speed))
+        behavior = _select_behavior_state(
+            behavior_hint=behavior_hint,
+            speed=speed,
+            in_bush=in_bush,
+            at_pet_door=at_pet_door,
+            climbing=climbing,
+            leaping=leaping,
+            eating=eating,
+            drinking=drinking,
+            grooming_role=grooming_role,
+            calling_kind=calling_kind,
+            sleeping=sleeping,
+        )
+        self.state.behavior = behavior
+        self.state.social_call = calling_kind if behavior == BehaviorState.VOCAL_CONTACT_CALL else ""
+        self.state.groom_role = grooming_role if behavior == BehaviorState.SOCIAL_GROOM else ""
+        self._cock_timer += dt
+        self.state.head_yaw = max(-0.85, min(0.85, self.state.head_yaw * 0.84 + float(head_dyaw) * 0.85))
+        self.state.head_pitch = max(-0.55, min(0.55, self.state.head_pitch * 0.84 + float(head_pitch) * 0.18))
+        cock_tgt = 0.0
+        if behavior in (BehaviorState.ALERT_PERCH, BehaviorState.QUADRUPED_WALK):
+            cock_wave = math.sin(self._cock_timer * 0.9 + self._phase_offset * 6.28)
+            if abs(cock_wave) > 0.72:
+                cock_tgt = 0.24 * math.copysign(1.0, cock_wave)
+        self.state.head_cock += (cock_tgt - self.state.head_cock) * min(1.0, 5.0 * dt)
+        self.state.vergence_rad = compute_vergence_rad(z_fix_m)
+        return behavior

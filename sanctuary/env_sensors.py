@@ -162,12 +162,13 @@ if _HAS_WARP:
         dz = p[2] - hearth_pos[2]
         d2 = dx * dx + dy * dy + dz * dz
 
-        # Spatial ambient temperature T(x)
+        # Spatial ambient temperature T(x) with sun/shade contrast (+3.5 C in open clearing)
         hearth_boost = 12.0 / (1.0 + 0.65 * d2)
         if roofed == 1:
             t_amb = indoor_base_temp_c + hearth_boost
         else:
-            t_amb = outdoor_temp_c - 3.2 * wind_speed + 0.18 * hearth_boost
+            sun_warm = 3.5 if (precip_intensity < 0.05 and wind_speed < 0.8) else 0.0
+            t_amb = outdoor_temp_c - 3.2 * wind_speed + 0.18 * hearth_boost + sun_warm
         ambient_temp_c[i] = t_amb
 
         # Coat wetness dynamics
@@ -186,10 +187,12 @@ if _HAS_WARP:
         tb = body_temp_c[i] + (target_core - body_temp_c[i]) * wp.min(1.0, 0.25 * dt)
         body_temp_c[i] = tb
 
-        # Fall-impact nociceptive pain spike
+        # Fall-impact + radiant hearth-flame burn nociceptive pain spike (d < 0.72 m!)
         v_down = down_speeds[i]
-        pain = wp.clamp((v_down - 3.2) * 0.35, 0.0, 1.0)
-        pain_out[i] = pain
+        fall_pain = wp.clamp((v_down - 3.2) * 0.35, 0.0, 1.0)
+        d_h = wp.sqrt(d2)
+        burn_pain = wp.clamp((0.72 - d_h) / 0.32, 0.0, 1.0) if (roofed == 1) else 0.0
+        pain_out[i] = wp.max(fall_pain, burn_pain)
 
     @wp.kernel
     def _precip_step_kernel(
@@ -241,7 +244,8 @@ class SanctuaryEnvSensors:
         if _HAS_WARP:
             try:
                 wp.init()
-                chosen = device or ("cuda:0" if wp.is_cuda_available() else "cpu")
+                # Default to CPU BVH so N=4 agents cause zero CUDA allocs / GPU sync stalls inside RTX!
+                chosen = device or "cpu"
                 self.device = chosen
                 self._wp_mesh = wp.Mesh(
                     points=wp.array(self.verts, dtype=wp.vec3, device=chosen),
@@ -353,10 +357,11 @@ class SanctuaryEnvSensors:
                 in_stream = abs(x - sx) < 0.72 and abs(y) < 7.2 and z < 0.16
                 d2 = (x - hx) ** 2 + (y - hy) ** 2 + (z - hz) ** 2
                 hb = 12.0 / (1.0 + 0.65 * d2)
+                sun_warm = 3.5 if (weather.precip_intensity < 0.05 and weather.wind_speed < 0.8) else 0.0
                 tamb[i] = (
                     weather.indoor_base_temp_c + hb
                     if under_roof[i]
-                    else weather.outdoor_temp_c - 3.2 * weather.wind_speed + 0.18 * hb
+                    else weather.outdoor_temp_c - 3.2 * weather.wind_speed + 0.18 * hb + sun_warm
                 )
                 if in_stream:
                     wet[i] = min(1.0, wet[i] + 0.65 * dt)
@@ -367,7 +372,9 @@ class SanctuaryEnvSensors:
                     wet[i] = max(0.0, wet[i] - dry_rate * dt)
                 target = 38.0 + 0.04 * (tamb[i] - 24.0) - 1.8 * wet[i] * max(0.0, (22.0 - tamb[i]) / 18.0)
                 tb[i] += (target - tb[i]) * min(1.0, 0.25 * dt)
-                pain[i] = float(np.clip((vdown[i] - 3.2) * 0.35, 0.0, 1.0))
+                fall_pain = float(np.clip((vdown[i] - 3.2) * 0.35, 0.0, 1.0))
+                burn_pain = float(np.clip((0.72 - math.sqrt(d2)) / 0.32, 0.0, 1.0)) if under_roof[i] else 0.0
+                pain[i] = max(fall_pain, burn_pain)
 
         return {
             "under_roof": under_roof,
