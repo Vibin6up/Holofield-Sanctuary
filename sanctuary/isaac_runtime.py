@@ -190,6 +190,17 @@ def _gpu_vram_used_mb() -> float:
     return _VRAM_SAMPLER.get()
 
 
+def _apply_character_materials(stage):
+    """Use the same reversible material stack in the viewer, rollouts and snapshots."""
+    from sanctuary.eye_material_overrides import apply_coat_material_overrides, apply_eye_material_overrides
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+
+    fur = apply_fur_material_overrides(stage)
+    eyes = apply_eye_material_overrides(stage)
+    coat = apply_coat_material_overrides(stage)
+    return fur, eyes, coat
+
+
 def _configure_rtx_settings(settings) -> None:
     """Enable cutout opacity, crisp water reflections/refraction, DLSS Quality & distance fog."""
     settings.set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
@@ -936,10 +947,7 @@ def run_s3(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1193,10 +1201,7 @@ def run_s4_tcp_server(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1612,10 +1617,7 @@ def run_s5_portal(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)

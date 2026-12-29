@@ -53,6 +53,8 @@ class CoatMaterialProfile:
     albedo_brightness: float = 1.12
     bump_factor: float = 1.0
     flip_tangent_v: bool = True
+    face_gain: float = 1.30
+    face_lift: float = 0.012
 
 
 DEFAULT_EYE_PROFILES: dict[str, EyeMaterialProfile] = {
@@ -339,7 +341,13 @@ def apply_coat_material_overrides(
         d_in = mdl_sh.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset)
         d_in.Set(Sdf.AssetPath(diff_p))
         d_in.GetAttr().SetColorSpace("sRGB")
-        _set_in(mdl_sh, "albedo_brightness", Sdf.ValueTypeNames.Float, float(profile.albedo_brightness))
+        # Lift the dark facial underfur in linear reflectance. Keep the nose,
+        # eye surround materials and the rest of the coat independently shaded.
+        face = key in ("_mask", "_muzzle")
+        brightness = profile.albedo_brightness * (profile.face_gain if face else 1.0)
+        _set_in(mdl_sh, "albedo_brightness", Sdf.ValueTypeNames.Float, float(brightness))
+        if face:
+            _set_in(mdl_sh, "albedo_add", Sdf.ValueTypeNames.Float, float(profile.face_lift))
         _set_in(mdl_sh, "diffuse_tint", Sdf.ValueTypeNames.Color3f, Gf.Vec3f(1.0, 1.0, 1.0))
 
         if rough_p:
