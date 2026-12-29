@@ -113,14 +113,14 @@ def tuft_texture(paint, color, name="fans"):
             tint *= rng.uniform(0.6, 1.19, n)[i] * (0.72 + 0.31 * t + 0.48 * band)
         rgb = np.where(a > opacity, tint, rgb)
         opacity = np.maximum(a, opacity)
-    fade = np.sin(np.pi * x).clip(0, 1) ** 1.55 * np.clip(
-        y * (5 if fan else 2.66) + 0.12 * np.sin(42 * x), 0, 1
+    fade = np.sin(np.pi * x).clip(0, 1) ** 1.24 * np.clip(
+        y * (5 if fan else 3.24) + 0.12 * np.sin(42 * x), 0, 1
     )
     rgba = np.empty((512, 512, 4), "f")
     # Fill transparent texels with shaft color to protect filtered edges.
     base = np.asarray(color) if fan else np.sqrt(color) * (0.79 if name == "ruff" else 0.85)
     rgba[:, :, :3] = base * np.where(opacity > 0, rgb, 0.86)[:, :, None]
-    rgba[:, :, 3] = fade * opacity * (0.77 if fan else 0.47)
+    rgba[:, :, 3] = fade * opacity * (0.76 if fan else 0.71)
     im = bpy.data.images.new(mat.name, 512, 512, alpha=True)
     im.pixels.foreach_set(rgba.ravel())
     im.filepath_raw = str(paint.path / (mat.name + ".png"))

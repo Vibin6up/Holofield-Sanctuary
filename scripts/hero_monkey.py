@@ -107,7 +107,8 @@ def build(arm, var, paint):
         bs = material.node_tree.nodes.get("Principled BSDF")
         bs.inputs["IOR"].default_value = 1.27
         bs.inputs["Specular IOR Level"].default_value = 0.12
-    claw = mat("claw", [0.031, 0.017, 0.012], rough=0.54)
+    claw = mat("claw", [0.031, 0.017, 0.012], rough=0.76)
+    claw.node_tree.nodes.get("Principled BSDF").inputs["Specular IOR Level"].default_value = 0.12
     m = Surface()
     spec = [
         (119, 1, 14, 17, "pelvis"),
@@ -141,8 +142,20 @@ def build(arm, var, paint):
         (
             z,
             y,
-            r * (1 - 0.166 * exp(-(((z - 214) / 48) ** 2)) - 0.458 * clamp((z - 305) / 23)),
-            d * (1 - 0.164 * exp(-(((z - 214) / 45) ** 2)) - 0.364 * clamp((z - 302) / 27)),
+            r
+            * (
+                1
+                - 0.166 * exp(-(((z - 214) / 48) ** 2))
+                - 0.12 * exp(-(((z - 287) / 26) ** 2))
+                - 0.26 * clamp((z - 305) / 27)
+            ),
+            d
+            * (
+                1
+                - 0.164 * exp(-(((z - 214) / 45) ** 2))
+                - 0.115 * exp(-(((z - 292) / 25) ** 2))
+                - 0.14 * clamp((z - 305) / 29)
+            ),
             w,
         )
         for z, y, r, d, w in spec
@@ -182,7 +195,7 @@ def build(arm, var, paint):
                 [13, 8, 17, 12][idx] * v**5,
             )
         )
-        rows[i] = (Vector(p0) + off, r + 0.8 * sin(v * 3), d, w)
+        rows[i] = (Vector(p0) + off, r + 0.56 * sin(v * 3), d + 0.45 * sin(v * 5), w)
     tr = m.loft(rows, 12, rings, None, (False, True))
     # Bridge the octagonal rump opening to twelve tail samples.
     from math import atan2
@@ -268,7 +281,14 @@ def build(arm, var, paint):
             q.y += 0.94 * exp(-(((abs(q.x) - 16) / 9) ** 2))
         if k == 5:
             q.y += 1.48 * exp(-(((abs(q.x) - 19) / 8) ** 2))
-        q.z += [0, -2.7, 1.3, -1.3][idx] * clamp((q.z - 391) / 12)
+        # Sweep the vault back from the supraorbital ridge while leaving
+        # the fixed orbital margins and the jaw hinge in their bind frame.
+        crown = clamp((q.z - 386) / 19)
+        temple = clamp((abs(q.x) - 24) / 13)
+        q.x *= 1 - 0.092 * crown - 0.045 * temple * exp(-(((q.z - 379) / 14) ** 2))
+        q.y -= crown * (3.6 + 2.1 * clamp((q.y - 25) / 34))
+        q.z -= crown * (4.1 + 0.064 * (q.y - 26))
+        q.z += [0, -1.4, 1.2, -0.62][idx] * crown
         return q
 
     face = h.loft(
@@ -421,9 +441,9 @@ def build(arm, var, paint):
                 (41, 1, 42, 14.6, 14.2, shin),
                 (40, -3, 30, 12.2, 12.5, blend(shin, foot, 0.06)),
                 (40, -5.5, 22, 11.4, 11.6, blend(shin, foot, 0.31)),
-                (40, -6.08, 18.8, 11.3, 11.7, blend(shin, foot, 0.46)),
-                (40, -5.8, 16, 11.2, 11.35, blend(shin, foot, 0.58)),
-                (40, -4, 12.6, 11.5, 10.8, blend(shin, foot, 0.84)),
+                (40, -5.9, 18.8, 11.1, 11.4, blend(shin, foot, 0.46)),
+                (40, -5.25, 16, 11.0, 10.94, blend(shin, foot, 0.58)),
+                (40, -3.65, 12.6, 11.15, 10.3, blend(shin, foot, 0.84)),
                 (40, 0, 10, 12, 9, foot),
                 (40.5, 6, 8.65, 12.6, 8.7, foot),
                 (41, 15, 8, 13, 8, foot),
@@ -454,7 +474,7 @@ def build(arm, var, paint):
                 z = (
                     rz
                     * sin(t)
-                    * (1 - 0.226 * cos(t) ** 2)
+                    * (1 - 0.144 * cos(t) ** 2)
                     * (1 - [0.084, -0.024, 0.125, 0.005][idx] * upper)
                     + s * [0.068, 0.101, 0.049, 0.12][idx] * x
                 )
@@ -464,8 +484,8 @@ def build(arm, var, paint):
                     z += (
                         (0.32 + 0.26 * s * cos(t)) * max(0, -sin(t))
                         - (0.63 + s * [0.135, -0.06, -0.14, 0.102][idx]) * upper
-                        - 0.73 * s * cos(t) * upper
-                        - 0.31 * s * cos(t) ** 3
+                        - 0.51 * s * cos(t) * upper
+                        - 0.22 * s * cos(t) ** 3
                     ) * min(1, j / 2)
                 r2 = x * x + z * z
                 # Avoid an abrupt cusp in the socket just beyond the cornea.
@@ -483,7 +503,7 @@ def build(arm, var, paint):
                 elif j == 1:
                     y = max(sphere + 1.46 + 0.19 * upper, rim + 0.53)
                 else:
-                    y = sphere + (0.87 if j == 2 else 0.31 if j == 3 else -1.35)
+                    y = sphere + (0.74 if j == 2 else 0.27 if j == 3 else -1.35)
                 if j < 2:
                     y += (3.78 if j == 0 else 1.22) * max(0, -sin(t)) ** 1.7
                 if j < 2:
@@ -524,24 +544,33 @@ def build(arm, var, paint):
         # Five-segment tufts. A shared flow at the root opens into a spray
         # of differently bowed, twisted and feathered ends behind each ear.
         for j in range(53):
-            a = -1.31 + 2.49 * ((j * 17) % 53 + rng.random()) / 53
-            reach = length * rng.uniform(27, 42.3)
+            # Interleave three depths independently of the fan angle.
+            # The front veil turns around the pinna, the rear sprays back.
+            layer = (j % 3) - 1
+            a = -1.23 + 2.43 * (((j * 23) % 53) + rng.random()) / 53
+            reach = length * rng.uniform(29, 43.2) * (1 - 0.105 * abs(layer))
             start = Vector(
-                (s * rng.uniform(30, 34), rng.uniform(17, 30), 376 + 8.4 * sin(a) + rng.uniform(-3, 3))
+                (
+                    s * rng.uniform(30, 34),
+                    rng.uniform(18, 32) + layer * 3,
+                    376 + 8.4 * sin(a) + rng.uniform(-3, 3),
+                )
             )
             end = Vector(
                 (
                     s * (40 + reach * cos(a)),
-                    start.y + rng.uniform(-26, 6),
+                    start.y + rng.uniform(-14, 4) + 15.8 * layer + 5 * cos(a),
                     374 + 1.013 * reach * sin(a) + [1, 3, -0.5, 2][idx],
                 )
             )
-            arc = Vector((s * rng.uniform(2, 6), rng.uniform(-5, 4), rng.uniform(2.1, 6.7)))
-            tangent = Vector((-s * sin(a), rng.uniform(-0.68, 0.68), cos(a))).normalized()
-            width = rng.uniform(3.94, 6.87) if j < 46 else rng.uniform(1.2, 2.8)
+            arc = Vector(
+                (s * rng.uniform(1, 4), rng.uniform(-5, 4) + 4.7 * layer, rng.uniform(2.1, 7.8))
+            )
+            tangent = Vector((-s * sin(a), rng.uniform(-0.94, 0.94) + layer * 0.42, cos(a))).normalized()
+            width = rng.uniform(4.05, 7.45) if j < 46 else rng.uniform(1.2, 2.8)
             twist = rng.uniform(-0.91, 0.91)
             last = None
-            for step, f in enumerate((0.21, 0.7, 1, 0.98, 0.85, 0.42)):
+            for step, f in enumerate((0.29, 0.81, 1, 0.96, 0.76, 0.29)):
                 t = step / 5
                 center = start.lerp(end, t) + arc * (4 * t * (1 - t))
                 span = (tangent + Vector((s * 0.3, 1, 0.28)) * twist * (t - 0.5)).normalized()
@@ -549,7 +578,7 @@ def build(arm, var, paint):
                 ring = [h.point(center + span * (k * f * width), w, "lock") for k in (-1, 1)]
                 for ix in ring:
                     h.groom_normals[ix] = (
-                        Vector((s * 0.41, 0.85, sin(a) * 0.51)).normalized(),
+                        Vector((s * 0.65, 0.47 + 0.76 * layer, sin(a) * 0.68)).normalized(),
                         0.84 - 0.27 * t,
                     )
                 if last:
@@ -719,8 +748,8 @@ def build(arm, var, paint):
     # Height, projection and jaw influence at the center of each band.
     bands = [
         (-1.07, -0.32, 0.98),
-        (-0.72, 0.02, 0.975),
-        (-0.52, 0.18, 0.956),
+        (-0.79, 0.09, 0.975),
+        (-0.52, 0.13, 0.956),
         (-0.39, -0.38, 0.917),
         (-0.31, -0.36, 0.877),
         (-0.26, -0.45, 0.792),
@@ -728,8 +757,8 @@ def build(arm, var, paint):
         (0, -2.74, 0.47),
         (0.24, -1.35, 0.165),
         (0.32, -0.4, 0.085),
-        (0.45, 0.34, 0.035),
-        (0.71, 0.02, 0.025),
+        (0.45, 0.19, 0.035),
+        (0.78, 0.10, 0.025),
         (1.47, -0.27, 0.015),
     ]
     previous = None
@@ -738,7 +767,7 @@ def build(arm, var, paint):
     for j in range(-11, 12):
         x = half_width * sin(j * TAU / 44)
         lateral = abs(x) / half_width
-        f = 1 - lateral**3
+        f = 1 - lateral**2.48
         strip = []
         for dz, depth, weight in bands:
             z = (
@@ -747,7 +776,7 @@ def build(arm, var, paint):
                 - 0.18 * exp(-((x / 3.6) ** 2))
                 + dz * f
             )
-            z += 0.27 * sin(x * 0.36 + idx) * f
+            z += 0.29 * sin(x * 0.36 + idx) * f + 0.23 * exp(-(((abs(x) - 4.1) / 2.9) ** 2)) * f
             if -0.4 < dz < -0.19:
                 # Convex tongue roll, central sulcus and rounded sides.
                 u = abs(x - 0.73) / 7.1
@@ -767,7 +796,7 @@ def build(arm, var, paint):
             jaw = arch + (weight - arch) * draw
             jaw += (0.108 + 0.027 * exp(-((x / 3.15) ** 2))) * draw * (1 - weight)
             jaw -= [0.149, 0.157, 0.133, 0.097][idx] * draw * weight
-            depth += 0.18 * (1 - lateral) * (1 - weight)
+            depth += 0.24 * (1 - lateral) * (1 - weight) - 0.46 * lateral**2
             if abs(j) == 11 and strip:
                 strip.append(strip[0])
             else:
@@ -880,6 +909,14 @@ def build(arm, var, paint):
             nasal_face(edge[i], edge[i + 1], outside[(i + 2) // 5])
         for i in (0, 1):
             nasal_face(outside[i], outside[i + 1], edge[3 + 5 * i])
+    # Round the unloaded sides of each heel without moving sole contacts.
+    for leg in limbs[1::2]:
+        for ring in leg[9:15]:
+            points = [m.v[ix].copy() for ix in ring]
+            for j, ix in enumerate(ring):
+                a, b = points[j - 1], points[(j + 1) % len(ring)]
+                v = m.v[ix]
+                v += (0.5 * (a + b) - v) * (0.18 * clamp((v.z - 4) / 7))
     # Flatten the heel and ball at the sole plane in the canonical rest pose.
     for i, v in enumerate(m.v):
         if any(k.startswith("foot_") for k in m.w[i]) and v.y < 38 and v.z < 4:
@@ -911,7 +948,7 @@ def build(arm, var, paint):
                 m.w[i] = blend("chest", "neck", weight * weight * (3 - 2 * weight))
             if v.y < 2:
                 dorsal = clamp((2 - v.y) / 31)
-                v.y -= dorsal * 6 * exp(-(((v.z - 326) / 24) ** 2))
+                v.y -= dorsal * 3.4 * exp(-(((v.z - 326) / 24) ** 2))
                 if v.z < 341:
                     weight = clamp((v.z - 283) / 62)
                     m.w[i] = blend("chest", "neck", weight)
@@ -929,6 +966,20 @@ def build(arm, var, paint):
             update[i] = weights
         for i, weights in update.items():
             m.w[i] = weights
+
+    def veil(base, tip, span, normal, material, start_weight, end_weight):
+        """A short, lifted spray with independent skinning at both ends."""
+        ids = []
+        for center, w, breadth in ((base, start_weight, 1.0), (tip, end_weight, 0.68)):
+            for sign in (-1, 1):
+                i = m.point(center + span * (sign * breadth), w, "lock")
+                m.groom_normals[i] = (normal, 0.9)
+                ids.append(i)
+        m.face((ids[0], ids[1], ids[3], ids[2]), material, [(0, 0), (1, 0), (1, 1), (0, 1)])
+
+    # Short undercoat and guard strands use the same four triangles as a
+    # single bent ribbon. Stagger the layers to break up the outer contour.
+    hair_rng = Random(896 + idx)
     # Dark gorget, grizzled saddle, pale flecking on forelimbs and haunches.
     for j in range(357):
         k = rng.randrange(2, 14) if j < 317 else rng.randrange(8, 13)
@@ -967,7 +1018,19 @@ def build(arm, var, paint):
         # Keep the rotating front collar clear of stacked cards.
         if k >= 10 and (n.y > 0 or abs(n.x) > 0.85):
             continue
-        lock(m, root, n, flow, width, material, w)
+        axis = (interp(k + 1) - interp(k)).normalized()
+        n = (n - axis * n.dot(axis)).normalized()
+        flow = (flow - n * flow.dot(n)).normalized() * flow.length
+        tangent = n.cross(flow).normalized()
+        roll = hair_rng.uniform(-0.33, 0.33)
+        outer = (tangent + n * roll).normalized()
+        length = hair_rng.uniform(0.77, 1.2)
+        veil(root - n * 0.32, root + flow * 0.9 + n * 3.2, tangent * width * 1.36, n, material, w, w)
+        base = root + tangent * hair_rng.uniform(-3.2, 3.2)
+        tip = (
+            base + flow * length + n * hair_rng.uniform(4.8, 8.6) + tangent * hair_rng.uniform(-2.6, 2.6)
+        )
+        veil(base - n * 0.22, tip, outer * width * 1.18, n, silver if j % 4 else buff, w, w)
 
     # Fine secondary tufts. Taper each to a single point to avoid
     # rectangular overlaps where a highlight grazes the shoulder or cheek.
@@ -1090,14 +1153,34 @@ def build(arm, var, paint):
                         [(0, (k - 1) * 0.5), (1, (k - 1) * 0.5), (1, k * 0.5), (0, k * 0.5)],
                     )
                 previous = pair
-    # Narrow hairs break the cylindrical outline without washing out the rings.
-    for j in range(110):
-        k = rng.randrange(2, 30)
-        col = (j * 5 + k) % 12
-        root = m.v[tr[k][col]]
-        n = (root - Vector(rows[k][0])).normalized()
-        flow = (Vector(rows[k + 1][0]) - Vector(rows[k][0])).normalized() * rng.uniform(10, 18)
-        lock(m, root, n, flow, 4.65, silver if j % 2 else charcoal, m.w[tr[k][col]])
+    # Spiral the brush around the actual tail rings. Tips follow the
+    # next ring through bends. Dither elevation independently of banding.
+    for j in range(220):
+        k = 1 + j % 29
+        u = 12 * ((j * 0.618033989 + hair_rng.uniform(-0.013, 0.013)) % 1)
+        col = int(u)
+
+        def on_ring(i):
+            return m.v[tr[i][col]].lerp(m.v[tr[i][(col + 1) % 12]], u - col)
+
+        p = on_ring(k)
+        q = on_ring(k + 1)
+        n = (p - Vector(rows[k][0])).normalized()
+        width_axis = (m.v[tr[k][(col + 1) % 12]] - m.v[tr[k][col]]).normalized()
+        taper = 1 - 0.45 * clamp((k - 24) / 5)
+        spread = width_axis * hair_rng.uniform(4.5, 6.4) * taper
+        end = p + (q - p) * hair_rng.uniform(0.88, 1.34) + n * hair_rng.uniform(4.6, 7.9) * taper
+        end += width_axis * hair_rng.uniform(-1.65, 1.65)
+        pale = sin(TAU * 10.5 * (k + 0.52) / 30 + 0.34 * sin(17 * k / 30 + paint.star * 71)) > 0
+        veil(
+            p - n * 0.35,
+            end,
+            spread,
+            n,
+            buff if pale else charcoal,
+            m.w[tr[k][col]],
+            m.w[tr[k + 1][col]],
+        )
     # Lay short wisps along the actual joint contours. Follow the ring weights
     # independently at each end so the hair follows flexion through the elbow.
     for rings_of_limb in limbs:

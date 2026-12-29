@@ -62,7 +62,15 @@ The nasal pad shares the muzzle boundary. A common relief function shapes both t
 
 Tapered fringe follows the underlying joint weights around the shoulders, cheeks and limbs. The torso count varies because each seeded groom drops locks that would overlap the front collar. Check for dark clumps in silhouette when changing the number of alpha layers. The curved fingers retain their original claw contacts. Test the drink and walk clips whenever moving the distal surfaces.
 
-The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.31–1.32 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
+The lower lip follows the jaw more strongly near the centre than at the corners. The added limb rings, blended shoulder weights and short fur smooth the silhouette during flexion. Tapered tail fur extends past the final joint. The seven-joint chain and MJCF collision shapes stay unchanged. The tail surface measures about 1.328–1.332 times the upright crown-to-rump span, excluding flyaways. Recheck clearance around branches in the assembled scene.
+
+### Form 7 anatomy and groom
+
+The vault narrows and slopes behind the orbital rim. The nape fills the gap below the occiput while the shoulders taper. The rigid eye spheres retain their pivots. The iris bake lifts the radial amber fibres around the dark pupil. The eyelids and lips have rounder cross sections. Gaze, expression controls and animation clips remain independent of render resolution.
+
+Each pinna has 53 curved ribbons across three depths. The seeded body groom (896 plus the variant index) splits a four-triangle lock into two offset sprays. The tail uses 220 tapered sprays around the rings, with roots and tips weighted to successive rings. These are textured surfaces. Use fractional cutout opacity in RTX and inspect grazing views of the tufts and back. Dark or opaque rectangles usually indicate lost alpha.
+
+Check the marmoset triangle counts after changes. Momo uses 14,930, Pip 14,986, Kiki 14,938 and Luna 14,910. The lighter claws still reach the contact targets. The heel changes spare the loaded sole. Test walking, drinking and climbing after rebuilding.
 
 ### Sunlight comparison
 

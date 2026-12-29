@@ -108,11 +108,11 @@ class Paint:
                     + 0.10 * np.sin(163 * a - 17 * r)
                     + 0.055 * noise
                 )
-                stroma = fibers * (0.47 + 0.53 * np.exp(-(((rim - 0.51) / 0.14) ** 2)))
+                stroma = fibers * (0.61 + 0.51 * np.exp(-(((rim - 0.51) / 0.15) ** 2)))
                 stroma += 0.19 * np.exp(-(((rim - 0.428 - 0.008 * np.cos(24 * a)) / 0.033) ** 2))
                 stroma *= np.clip((0.717 - rim) * 10, 0.12, 1)
                 # Gradual pigment falloff, no painted catchlight or fixed gaze.
-                stroma *= np.clip(1 - 1.16 * zz + 0.14 * np.sin(5 * a), 0.30, 1.46)
+                stroma *= np.clip(1 - 0.54 * zz + 0.09 * np.sin(5 * a), 0.68, 1.32)
                 # Irregular pigment crypts, projected radially from the pupil.
                 knots = np.zeros_like(r)
                 for _ in range(60):
@@ -122,9 +122,9 @@ class Paint:
                         -(((r - at) / length) ** 2)
                         - ((np.sin(a - azimuth) + 0.016 * jitter) / 0.053) ** 2
                     )
-                stroma *= 0.84 + 1.02 * knots
+                stroma *= 1.02 + 0.96 * knots
                 pupil = np.clip((r - 0.294 + 0.003 * noise + 0.004 * jitter) * 48, 0, 1)
-                iris = stroma[:, :, None] * color * [0.86, 1.0, 1.21] * pupil[:, :, None] + [
+                iris = stroma[:, :, None] * color * [0.91, 1.10, 1.30] * pupil[:, :, None] + [
                     0.004,
                     0.002,
                     0.0015,
@@ -256,11 +256,17 @@ class Paint:
                 ]
             if kind == "coat":
                 belly = np.exp(-(((x - 0.5) / 0.172) ** 4)) * np.clip((y - 0.06) * 10, 0, 1)
-                rgb *= 1 + (0.16 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
+                rgb *= 1 + (0.09 * np.sin(46 * y + 2 * np.sin(12 * x)) * (1 - belly))[:, :, None]
                 rgb = rgb * (1 - belly[:, :, None]) + self.belly * ((1 + field) * belly)[:, :, None]
-                band = 0.5 + 0.5 * np.sin(58 * y + 2 * np.sin(18 * x) + field * 2.9 + np.sin(77 * x))
+                band = 0.5 + 0.5 * np.sin(
+                    76 * y
+                    + 1.3 * np.sin(18 * x)
+                    + field * 4.1
+                    + np.sin(77 * x)
+                    + 0.48 * np.sin(214 * x + 9 * y)
+                )
                 # Dorsal ticking fades toward the belly where the coat lies flat.
-                rgb *= (0.49 + 0.76 * band * (1 - belly) + 0.36 * belly)[:, :, None]
+                rgb *= (0.65 + 0.47 * band * (1 - belly) + 0.24 * belly)[:, :, None]
                 ruff = np.clip((y - 0.47 + field * 0.13) * 3.9, 0, 1)
                 rgb = rgb * (1 - 0.28 * ruff[:, :, None])
             if kind in ("agouti", "coat"):
@@ -307,7 +313,7 @@ class Paint:
                 # Radial charcoal eye patches, pale forehead plume, warm bare muzzle.
                 dx = x - 0.5
                 u = np.abs(dx)
-                fuzz = field * 0.022 + 0.009 * strand + 0.005 * np.sin(65 * x + 4 * np.sin(11 * y))
+                fuzz = field * 0.022 + 0.016 * strand + 0.005 * np.sin(65 * x + 4 * np.sin(11 * y))
                 lean = {"momo": 0.057, "pip": -0.135, "kiki": 0.176, "luna": -0.044}[self.name]
                 sw = 0.005 * np.sin(23 * y + self.star * 50) + lean * (y - 0.68)
                 star = np.clip(
@@ -363,7 +369,7 @@ class Paint:
                 )
                 rgb += (edging * (0.058 + 0.044 * strand))[:, :, None] * [1.0, 0.87, 0.72]
                 rgb *= (1 - 0.16 * np.exp(-(((trough - 0.137) / 0.058) ** 2)))[:, :, None]
-                rgb = rgb * (1 - star[:, :, None]) + (0.56 * (1 + field * 0.63) * star)[:, :, None]
+                rgb = rgb * (1 - star[:, :, None]) + (0.49 * (1 + field * 0.74) * star)[:, :, None]
             if kind in ("face", "agouti", "coat"):
                 # The saved albedo PNGs encode sRGB. Keep low-value underfur
                 # above black in open shade without clipping the white blaze.
@@ -758,7 +764,7 @@ def digits(m, s, side, skin, nail, foot=False):
         # The claw contact points are shared with the action library.
         # Arc the phalanges without translating the loaded distal joints.
         bend = Vector(
-            (s * (i - 2) * 0.44 if i else 0, 0.66 * curl if foot else 0.87 * curl, 0.59 * curl)
+            (s * (i - 2) * 0.44 if i else 0, 0.84 * curl if foot else 1.14 * curl, 0.74 * curl)
         )
         m.loft(
             [
@@ -770,13 +776,13 @@ def digits(m, s, side, skin, nail, foot=False):
                     blend(palm, bone_name, 0.57),
                 ),
                 (q.lerp(p, 0.21) + bend * 0.68, radius * 1.02, radius * 1.04, bone_name),
-                (q.lerp(p, 0.065) + bend * 0.84, radius * 1.04, radius * 1.09, bone_name),
+                (q.lerp(p, 0.065) + bend * 0.84, radius * 0.99, radius * 1.05, bone_name),
                 (
                     q.lerp(r, 0.415)
                     + bend * 0.44
                     + Vector((0, 1.36 + curl * 0.18 if not foot else 0.77, 1.32 + curl * 0.18)),
-                    radius * 0.89,
-                    radius * 0.92,
+                    radius * 0.84,
+                    radius * 0.88,
                     bone_name,
                 ),
                 (
@@ -795,8 +801,8 @@ def digits(m, s, side, skin, nail, foot=False):
             m.spindle(
                 q.lerp(r, 0.77),
                 r + (r - q).normalized() * 2.6 + Vector((0, -0.5, -1)),
-                1.28,
-                1.15,
+                0.88,
+                0.81,
                 nail,
                 bone_name,
                 4,
