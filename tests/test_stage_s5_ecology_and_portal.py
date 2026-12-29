@@ -92,6 +92,9 @@ def test_s5_03_portal_http_server_api() -> None:
             assert "b-temp-in" in html
             assert "btn-cycle" in html
             assert "btn-mpov" in html
+            assert "cycleCharacter" in html
+            assert "toggleViewMode" in html
+            assert "cam-toast" in html
 
         for media_path in ("/frame.jpg", "/eyes.jpg"):
             with urllib.request.urlopen(f"{base}{media_path}", timeout=5) as r:

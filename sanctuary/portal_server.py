@@ -287,6 +287,15 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     background: rgba(12, 16, 21, 0.72); border: 1px solid rgba(255,255,255,0.22);
     backdrop-filter: blur(8px); font-weight: 600; padding: 6px 10px;
   }
+  .cam-toast {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 40;
+    padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    color: #e0f2fe; background: rgba(10, 14, 20, 0.78);
+    border: 1px solid rgba(56, 189, 248, 0.45); backdrop-filter: blur(10px);
+    pointer-events: none; opacity: 0; transition: opacity 0.18s ease;
+    white-space: nowrap;
+  }
+  .cam-toast.show { opacity: 1; }
   .viewport-box:fullscreen, .viewport-box:-webkit-full-screen, .viewport-box.vp-fullscreen {
     position: fixed; inset: 0; z-index: 9999; width: 100vw; height: 100vh;
     aspect-ratio: auto; border-radius: 0; border: none; background: #000;
@@ -353,7 +362,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.7</span></div>
+    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.8</span></div>
     <div class="pills">
       <span id="b-engine" class="badge">Isaac Sim 6.3</span>
       <span id="b-fps" class="badge">0.0 FPS</span>
@@ -369,6 +378,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div id="vp" class="viewport-box" draggable="false">
         <img id="vp-img" src="/frame.jpg" alt="Live Sanctuary Viewport" draggable="false" />
+        <div id="cam-toast" class="cam-toast"></div>
         <button id="btn-fs" class="btn-fs-overlay" type="button" title="Toggle Fullscreen">⛶ Fullscreen</button>
         <div id="vp-hint" class="vp-hint">Drag to orbit · Scroll to zoom · WASD/QE to pan</div>
 
@@ -402,7 +412,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <button data-hold="right">D</button>
               <button data-hold="turnL">↺</button>
               <button data-hold="turnR">↻</button>
-              <button id="fs-kneel">Kneel (C)</button>
+              <button id="fs-kneel">Kneel (X)</button>
               <button id="fs-wave">Wave (F)</button>
               <button id="fs-door">Door</button>
             </div>
@@ -443,7 +453,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-hold="right">D →</button>
         <button data-hold="turnL">↺ Turn L</button>
         <button data-hold="turnR">↻ Turn R</button>
-        <button id="btn-kneel">Kneel (C)</button>
+        <button id="btn-kneel">Kneel (X)</button>
         <button id="btn-wave">Wave / Call (F)</button>
         <span id="b-avatar" class="badge">Standing</span>
       </div>
@@ -510,11 +520,27 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const fsMpov = document.getElementById('fs-mpov');
 
   const marmosetCams = new Set(['momo', 'pip', 'kiki', 'luna']);
+  const charRing = ['momo', 'pip', 'kiki', 'luna', 'avatar'];
+  const camToast = document.getElementById('cam-toast');
+  let toastTimer = null;
   let stateDoorOpen = false;
   let statePaused = false;
   let stateCrouch = false;
   let stateCam = 'visitor';
   let stateMpov = '3p';
+
+  function showCamToast(text) {
+    camToast.textContent = text;
+    camToast.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => camToast.classList.remove('show'), 1400);
+  }
+  function labelForView(cam, mpov) {
+    if (cam === 'avatar') return 'Avatar · 1st Person HD';
+    if (cam === 'avatar_3p') return 'Avatar · 3rd Person';
+    const nm = cam.charAt(0).toUpperCase() + cam.slice(1);
+    return `${nm} · ${mpov === '1p' ? '1st Person HD' : '3rd Person'}`;
+  }
   let dragging = false;
   let lastX = 0, lastY = 0;
   let pendingYaw = 0, pendingPitch = 0, pendingDist = 0;
@@ -621,21 +647,15 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       heldKeys.add(k);
       e.preventDefault();
     } else if (k === 'c') {
+      cycleCharacter();
+    } else if (k === 'x') {
       stateCrouch = !stateCrouch;
       sendControl({ avatar_crouch: stateCrouch });
     } else if (k === 'f' || k === ' ') {
       sendControl({ avatar_wave: true });
       e.preventDefault();
     } else if (k === 'v') {
-      if (stateCam === 'avatar') {
-        stateCam = 'avatar_3p';
-        sendControl({ camera_mode: 'avatar_3p' });
-      } else if (stateCam === 'avatar_3p') {
-        stateCam = 'avatar';
-        sendControl({ camera_mode: 'avatar' });
-      } else {
-        toggleMarmosetPov();
-      }
+      toggleViewMode();
     } else if (k === 'h' && isInFullscreen()) {
       fsHud.classList.toggle('hud-hidden');
     } else if (k === 'escape' && vp.classList.contains('vp-fullscreen')) {
@@ -681,28 +701,55 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     stateDoorOpen = !stateDoorOpen;
     sendControl({ human_door_open: stateDoorOpen });
   }
-  function toggleMarmosetPov() {
-    stateMpov = stateMpov === '1p' ? '3p' : '1p';
-    const payload = { marmoset_pov: stateMpov };
-    if (stateMpov === '1p' && !marmosetCams.has(stateCam)) {
-      stateCam = 'momo';
-      payload.camera_mode = 'momo';
+  function cycleCharacter() {
+    const norm = stateCam === 'avatar_3p' ? 'avatar' : stateCam;
+    const idx = charRing.indexOf(norm);
+    const next = charRing[(idx + 1) % charRing.length];
+    if (next === 'avatar') {
+      stateCam = stateMpov === '1p' ? 'avatar' : 'avatar_3p';
+      sendControl({ camera_mode: stateCam });
+    } else {
+      stateCam = next;
+      sendControl({ camera_mode: next, marmoset_pov: stateMpov });
     }
-    sendControl(payload);
+    document.querySelectorAll('button[data-cam]').forEach(b => b.classList.toggle('active', b.dataset.cam === stateCam));
+    showCamToast(labelForView(stateCam, stateMpov));
+  }
+  function toggleViewMode() {
+    if (stateCam === 'avatar') {
+      stateCam = 'avatar_3p';
+      stateMpov = '3p';
+      sendControl({ camera_mode: 'avatar_3p', marmoset_pov: '3p' });
+    } else if (stateCam === 'avatar_3p') {
+      stateCam = 'avatar';
+      stateMpov = '1p';
+      sendControl({ camera_mode: 'avatar', marmoset_pov: '1p' });
+    } else {
+      stateMpov = stateMpov === '1p' ? '3p' : '1p';
+      if (!marmosetCams.has(stateCam)) stateCam = 'momo';
+      sendControl({ camera_mode: stateCam, marmoset_pov: stateMpov });
+    }
+    document.querySelectorAll('button[data-cam]').forEach(b => b.classList.toggle('active', b.dataset.cam === stateCam));
+    showCamToast(labelForView(stateCam, stateMpov));
   }
   btnKneel.addEventListener('click', toggleKneel);
   fsKneel.addEventListener('click', toggleKneel);
   btnWave.addEventListener('click', triggerWave);
   fsWave.addEventListener('click', triggerWave);
   fsDoor.addEventListener('click', toggleDoor);
-  btnMpov.addEventListener('click', toggleMarmosetPov);
-  fsMpov.addEventListener('click', toggleMarmosetPov);
+  btnMpov.addEventListener('click', toggleViewMode);
+  fsMpov.addEventListener('click', toggleViewMode);
 
   document.querySelectorAll('button[data-cam]').forEach(btn => {
     btn.addEventListener('click', () => {
       stateCam = btn.dataset.cam;
+      if (stateCam === 'avatar') stateMpov = '1p';
+      else if (stateCam === 'avatar_3p') stateMpov = '3p';
       document.querySelectorAll('button[data-cam]').forEach(b => b.classList.toggle('active', b.dataset.cam === stateCam));
       sendControl({ camera_mode: stateCam });
+      if (marmosetCams.has(stateCam) || stateCam === 'avatar' || stateCam === 'avatar_3p') {
+        showCamToast(labelForView(stateCam, stateMpov));
+      }
     });
   });
   document.querySelectorAll('button[data-tod]').forEach(btn => {
@@ -781,20 +828,20 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         fsMpov.className = is1p ? 'active' : '';
         fsMpov.textContent = is1p ? 'POV: 1P HD' : 'POV: 3P';
         if (stateCam === 'avatar' || stateCam === 'avatar_3p') {
-          vpHint.textContent = 'Avatar POV · Drag to look · WASD walk · Arrows turn · C kneel · F wave · V toggle 1P/3P';
+          vpHint.textContent = 'Avatar POV · Drag to look · WASD walk · Arrows turn · X kneel · F wave · C character · V 1P/3P';
         } else if (marmosetCams.has(stateCam)) {
           const nm = stateCam.charAt(0).toUpperCase() + stateCam.slice(1);
           vpHint.textContent = is1p
-            ? `${nm} · 1st Person Full HD (1920×1080) · V to toggle 3rd Person`
-            : `${nm} · 3rd Person · Drag to orbit · V for 1st Person HD`;
+            ? `${nm} · 1st Person Full HD (1920×1080) · C character · V 3rd Person`
+            : `${nm} · 3rd Person · Drag to orbit · C character · V 1st Person HD`;
         } else {
-          vpHint.textContent = 'Drag to orbit · Scroll to zoom · WASD/QE to pan';
+          vpHint.textContent = 'Drag to orbit · Scroll to zoom · WASD/QE pan · C character · V 1P/3P';
         }
         stateCrouch = !!s.controls.avatar_crouch;
         btnKneel.className = stateCrouch ? 'active' : '';
-        btnKneel.textContent = stateCrouch ? 'Stand Up (C)' : 'Kneel (C)';
+        btnKneel.textContent = stateCrouch ? 'Stand Up (X)' : 'Kneel (X)';
         fsKneel.className = stateCrouch ? 'active' : '';
-        fsKneel.textContent = stateCrouch ? 'Stand (C)' : 'Kneel (C)';
+        fsKneel.textContent = stateCrouch ? 'Stand (X)' : 'Kneel (X)';
         stateDoorOpen = !!s.controls.human_door_open;
         btnDoor.textContent = stateDoorOpen ? 'Human Door: Open' : 'Human Door: Closed';
         btnDoor.className = stateDoorOpen ? 'door-open' : '';
