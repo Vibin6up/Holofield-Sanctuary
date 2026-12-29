@@ -181,6 +181,7 @@ def main() -> int:
     from sanctuary.animation_library import compute_skeleton_fk
     from sanctuary.env_sensors import SanctuaryEnvSensors, circadian_weather_state
     from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    from sanctuary.eye_material_overrides import apply_eye_material_overrides
     from sanctuary.isaac_runtime import EYE_RES, _EnvironmentRig, _configure_rtx_settings
     from sanctuary.usd_skel_driver import UsdSkelTroopDriver
 
@@ -194,6 +195,7 @@ def main() -> int:
         app.update()
     stage = usd_ctx.get_stage()
     fur_rec = apply_fur_material_overrides(stage, mode=args.fur_mode)
+    apply_eye_material_overrides(stage, mode="omni_pbr" if args.fur_mode == "omni_pbr" else "none")
     print(f"[verify-s6] fur_mode={args.fur_mode} overridden={fur_rec.get('count', 0)}", flush=True)
 
     sensors = SanctuaryEnvSensors(args.usdc)

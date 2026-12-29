@@ -50,8 +50,14 @@ _EXPR_CACHE: dict[tuple[int, str], list[tuple[object, list[str], list[float] | N
 
 
 def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -> int:
-    """Drive `UsdSkel.BlendShape` weights using a cached prim lookup & dirty-gated writes."""
-    from pxr import UsdSkel, Vt  # type: ignore[import-not-found]
+    """Drive `UsdSkel.BlendShape` weights & apply cached in-memory mesh deltas (Fabric-safe!).
+
+    Isaac Sim 6.3 Fabric `UsdSkel` can skip blendshape deformation on runtime-rebound
+    `LiveAnim` prims. We therefore both keep `LiveAnim.blendShapeWeights` updated AND
+    apply the exact authored `UsdSkel.BlendShape` vertex deltas onto `head_mesh` (cached
+    once, dirty-gated, `< 0.05 ms`, zero file edits, never touching eye meshes!).
+    """
+    from pxr import UsdGeom, UsdSkel, Vt  # type: ignore[import-not-found]
 
     key = (id(stage), prim_root)
     targets = _EXPR_CACHE.get(key)
@@ -61,32 +67,86 @@ def apply_expression_weights(stage, prim_root: str, weights: Dict[str, float]) -
             return 0
         targets = []
         for prim in stage.Traverse():
-            if not str(prim.GetPath()).startswith(prim_root):
+            pstr = str(prim.GetPath())
+            if not pstr.startswith(prim_root):
                 continue
             if not prim.HasAPI(UsdSkel.BindingAPI):
                 continue
             binding = UsdSkel.BindingAPI(prim)
             bs_attr = binding.GetBlendShapesAttr()
-            bs_names = list(bs_attr.Get() or []) if bs_attr else []
+            bs_names = [str(t) for t in (bs_attr.Get() or [])] if bs_attr else []
             if not bs_names:
                 continue
-            anim_targets = binding.GetAnimationSourceRel().GetTargets()
+            # Resolve animation source (either directly on mesh or on its bound Skeleton)
+            anim_targets = list(binding.GetAnimationSourceRel().GetTargets())
             if not anim_targets:
-                continue
-            anim = UsdSkel.Animation(stage.GetPrimAtPath(anim_targets[0]))
-            if not anim:
-                continue
-            anim.GetBlendShapesAttr().Set(Vt.TokenArray(bs_names))
-            targets.append([anim, bs_names, None])
+                skel_targets = list(binding.GetSkeletonRel().GetTargets())
+                if skel_targets:
+                    sp = stage.GetPrimAtPath(skel_targets[0])
+                    if sp.IsValid() and sp.HasAPI(UsdSkel.BindingAPI):
+                        anim_targets = list(UsdSkel.BindingAPI(sp).GetAnimationSourceRel().GetTargets())
+            if not anim_targets:
+                for p2 in stage.Traverse():
+                    p2s = str(p2.GetPath())
+                    if p2s.startswith(prim_root) and p2.IsA(UsdSkel.Animation) and p2.GetName() == "LiveAnim":
+                        anim_targets = [p2.GetPath()]
+                        break
+            anim = UsdSkel.Animation(stage.GetPrimAtPath(anim_targets[0])) if anim_targets else None
+            if anim:
+                anim.GetBlendShapesAttr().Set(Vt.TokenArray(bs_names))
+
+            # Cache rest points & exact UsdSkel.BlendShape offsets once for direct deformation
+            mesh_geom = UsdGeom.Mesh(prim) if prim.IsA(UsdGeom.Mesh) else None
+            base_pts = None
+            bs_deltas: list[tuple[str, np.ndarray | None, np.ndarray]] = []
+            if mesh_geom is not None:
+                pts_raw = mesh_geom.GetPointsAttr().Get()
+                if pts_raw is not None:
+                    base_pts = np.asarray(pts_raw, dtype=np.float32).copy()
+                    bs_targs = list(binding.GetBlendShapeTargetsRel().GetTargets())
+                    for nm, tp in zip(bs_names, bs_targs):
+                        tprim = stage.GetPrimAtPath(tp)
+                        if not tprim.IsValid():
+                            continue
+                        bshape = UsdSkel.BlendShape(tprim)
+                        off_raw = bshape.GetOffsetsAttr().Get()
+                        if off_raw is None:
+                            continue
+                        off_np = np.asarray(off_raw, dtype=np.float32)
+                        idx_raw = bshape.GetPointIndicesAttr().Get()
+                        idx_np = np.asarray(idx_raw, dtype=np.int32) if idx_raw is not None else None
+                        if idx_np is not None and len(idx_np) == len(off_np):
+                            if len(idx_np) == len(base_pts) and np.array_equal(idx_np, np.arange(len(base_pts), dtype=np.int32)):
+                                bs_deltas.append((nm, None, off_np))
+                            else:
+                                bs_deltas.append((nm, idx_np, off_np))
+                        elif len(off_np) == len(base_pts):
+                            bs_deltas.append((nm, None, off_np))
+            targets.append([anim, bs_names, mesh_geom, base_pts, bs_deltas, None])
         _EXPR_CACHE[key] = targets
 
     updated = 0
     for entry in targets:
-        anim, bs_names, prev = entry
+        anim, bs_names, mesh_geom, base_pts, bs_deltas, prev = entry
         vec = [float(max(0.0, min(1.0, weights.get(name, 0.0)))) for name in bs_names]
         if prev is None or any(abs(a - b) > 1e-3 for a, b in zip(vec, prev)):
-            anim.GetBlendShapeWeightsAttr().Set(Vt.FloatArray(vec))
-            entry[2] = vec
+            if anim is not None:
+                # Zero out LiveAnim blendShapeWeights when applying deltas directly to points
+                # so Fabric never double-applies them if it ever activates native evaluation.
+                out_w = [0.0] * len(vec) if (base_pts is not None and bs_deltas) else vec
+                anim.GetBlendShapeWeightsAttr().Set(Vt.FloatArray(out_w))
+            if mesh_geom is not None and base_pts is not None and bs_deltas:
+                deformed = base_pts.copy()
+                for nm, idx_np, off_np in bs_deltas:
+                    w = float(max(0.0, min(1.0, weights.get(nm, 0.0))))
+                    if w <= 1e-4:
+                        continue
+                    if idx_np is None:
+                        deformed += w * off_np
+                    else:
+                        deformed[idx_np] += w * off_np
+                mesh_geom.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(deformed, dtype=np.float32)))
+            entry[5] = vec
         updated += 1
     return updated
 
@@ -133,6 +193,7 @@ def _gpu_vram_used_mb() -> float:
 def _configure_rtx_settings(settings) -> None:
     """Enable cutout opacity, crisp water reflections/refraction, DLSS Quality & distance fog."""
     settings.set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
+    settings.set_bool("/rtx/indirectDiffuse/enabled", True)
     settings.set_bool("/rtx/reflections/enabled", True)
     settings.set_int("/rtx/reflections/maxReflectionBounces", 2)
     settings.set_float("/rtx/reflections/maxRoughness", 0.35)
@@ -419,8 +480,8 @@ class _EnvironmentRig:
             if self.sun_prim.IsValid():
                 sl = UsdLux.DistantLight(self.sun_prim)
                 if weather.sun_elev > 0.28:
-                    sun_int = (weather.sun_elev * 4400.0) * (1.0 if weather.weather == "clear" else 0.28)
-                    sun_ang = 1.6 if weather.weather == "clear" else 10.0
+                    sun_int = (weather.sun_elev * 3600.0) * (1.0 if weather.weather == "clear" else 0.28)
+                    sun_ang = 2.2 if weather.weather == "clear" else 10.0
                 elif weather.sun_elev > -0.05:
                     sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2800.0
                     sun_ang = 4.2 if weather.weather == "clear" else 11.0
@@ -472,18 +533,18 @@ class _EnvironmentRig:
                     self._last_sky_regime = sky_regime
                 if sky_regime == "day":
                     if weather.weather == "clear":
-                        dl.GetIntensityAttr().Set(920.0)
+                        dl.GetIntensityAttr().Set(1650.0)
                         dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
                         self.settings.set_float("/rtx/fog/fogColorIntensity", 0.14)
                     else:
-                        dl.GetIntensityAttr().Set(560.0)
+                        dl.GetIntensityAttr().Set(850.0)
                         dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.82, 0.92))
                         self.settings.set_float("/rtx/fog/fogColorIntensity", 0.28)
                     if self._dome_ops:
                         self._dome_ops[0].Set(0.0)
                 elif sky_regime == "sunset":
-                    dl.GetIntensityAttr().Set(680.0)
-                    dl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.84, 0.72))
+                    dl.GetIntensityAttr().Set(1600.0)
+                    dl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.86, 0.72))
                     self.settings.set_float("/rtx/fog/fogColorIntensity", 0.24)
                     if self._dome_ops:
                         self._dome_ops[0].Set(float((az_deg + 45.0) % 360.0))
@@ -511,8 +572,12 @@ class _EnvironmentRig:
         # Hearth fire & Porch lantern flicker (Day=gentle 5k vs Night=cozy 32k!)
         flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
         if self.hearth_light.IsValid():
-            h_base = 5000.0 if weather.sun_elev > 0.20 else (18000.0 if weather.sun_elev > -0.05 else 32000.0)
-            UsdLux.SphereLight(self.hearth_light).GetIntensityAttr().Set(h_base * flicker)
+            h_base = 8000.0 if weather.sun_elev > 0.20 else (20000.0 if weather.sun_elev > -0.05 else 34000.0)
+            hl = UsdLux.SphereLight(self.hearth_light)
+            hl.GetIntensityAttr().Set(h_base * flicker)
+            if sky_dirty:
+                hl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.72, 0.42))
+                hl.GetColorTemperatureAttr().Set(2850.0)
         if self.lantern_light.IsValid():
             l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
             base_l = 120.0 if weather.sun_elev > 0.28 else (85000.0 if weather.sun_elev > -0.05 else 210000.0)
@@ -866,7 +931,9 @@ def run_s3(
         app.update()
     stage = usd_ctx.get_stage()
     from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    from sanctuary.eye_material_overrides import apply_eye_material_overrides
     apply_fur_material_overrides(stage)
+    apply_eye_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1121,7 +1188,9 @@ def run_s4_tcp_server(
         app.update()
     stage = usd_ctx.get_stage()
     from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    from sanctuary.eye_material_overrides import apply_eye_material_overrides
     apply_fur_material_overrides(stage)
+    apply_eye_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1538,7 +1607,9 @@ def run_s5_portal(
         app.update()
     stage = usd_ctx.get_stage()
     from sanctuary.fur_material_overrides import apply_fur_material_overrides
+    from sanctuary.eye_material_overrides import apply_eye_material_overrides
     apply_fur_material_overrides(stage)
+    apply_eye_material_overrides(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)

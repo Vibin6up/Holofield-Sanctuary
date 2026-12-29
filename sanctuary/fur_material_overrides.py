@@ -59,6 +59,8 @@ class FurLayerProfile:
     ior: float = 1.05
     # Optional albedo multiplier for OmniPBR / diffuse tint tuning
     albedo_brightness: float = 1.0
+    # Optional RGB tint multiplier to balance warm ground bounce on white tufts
+    diffuse_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
     # Clamp UVs so edge strands never wrap across card seams
     clamp_wrap: bool = True
     # Prefer opacityMode="presence" when threshold is 0 in UsdPreviewSurface
@@ -73,9 +75,10 @@ DEFAULT_FUR_PROFILES: dict[str, FurLayerProfile] = {
         usd_opacity_threshold=0.20,
         mdl_opacity_threshold=0.0,
         roughness=0.90,
-        specular_level=0.06,
+        specular_level=0.03,
         ior=1.04,
-        albedo_brightness=1.0,
+        albedo_brightness=1.24,
+        diffuse_tint=(0.93, 0.97, 1.0),
     ),
     "_ruff": FurLayerProfile(
         usd_opacity_threshold=0.20,
@@ -327,7 +330,7 @@ def apply_fur_material_overrides(
             diff_inp.GetAttr().SetColorSpace("sRGB")
 
             _set_shader_input(mdl_sh, "albedo_brightness", Sdf.ValueTypeNames.Float, float(prof.albedo_brightness))
-            _set_shader_input(mdl_sh, "diffuse_tint", Sdf.ValueTypeNames.Color3f, Gf.Vec3f(1.0, 1.0, 1.0))
+            _set_shader_input(mdl_sh, "diffuse_tint", Sdf.ValueTypeNames.Color3f, Gf.Vec3f(*prof.diffuse_tint))
             _set_shader_input(mdl_sh, "reflection_roughness_constant", Sdf.ValueTypeNames.Float, float(prof.roughness))
             _set_shader_input(mdl_sh, "reflection_roughness_texture_influence", Sdf.ValueTypeNames.Float, 0.0)
             _set_shader_input(mdl_sh, "metallic_constant", Sdf.ValueTypeNames.Float, 0.0)

@@ -300,6 +300,23 @@ class UsdSkelTroopDriver:
                 anim.CreateTranslationsAttr().Set(Vt.Vec3fArray(rest_t))
                 anim.CreateRotationsAttr().Set(Vt.QuatfArray(rest_q))
                 anim.CreateScalesAttr().Set(Vt.Vec3hArray(rest_s))
+                # Pre-author blendShapes & weights on LiveAnim BEFORE timeline.play() so
+                # Isaac Sim 6.3 Fabric UsdSkel registers live facial expression channels!
+                bs_found: list[str] = []
+                troop_root = stage.GetPrimAtPath(f"/World/Troop/{name}")
+                if troop_root.IsValid():
+                    for bp in Usd.PrimRange(troop_root):
+                        if bp.HasAPI(UsdSkel.BindingAPI):
+                            b_api = UsdSkel.BindingAPI(bp)
+                            bs_a = b_api.GetBlendShapesAttr()
+                            if bs_a:
+                                for tok in (bs_a.Get() or []):
+                                    ts = str(tok)
+                                    if ts not in bs_found:
+                                        bs_found.append(ts)
+                if bs_found:
+                    anim.CreateBlendShapesAttr().Set(Vt.TokenArray(bs_found))
+                    anim.CreateBlendShapeWeightsAttr().Set(Vt.FloatArray([0.0] * len(bs_found)))
                 binding = UsdSkel.BindingAPI.Apply(skel_prim)
                 binding.CreateAnimationSourceRel().SetTargets([Sdf.Path(anim_path)])
                 j_base = [j.split("/")[-1] for j in joints]
