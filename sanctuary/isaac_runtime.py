@@ -976,16 +976,6 @@ def run_s4_tcp_server(
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
-
-    # Pose marmosets into authentic crouched quadrupedal/perch postures for showcase renders!
-    from sanctuary.primate_motor import PrimateMotorController
-    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
-    s3_driver = UsdSkelTroopDriver(stage)
-    s3_ctrls = {name: PrimateMotorController(phase_offset=0.25 * idx) for idx, name in enumerate(TROOP_NAMES)}
-    for name in TROOP_NAMES:
-        spd = 0.28 if name in ("pip", "kiki") else 0.0
-        ds = s3_ctrls[name].step(fwd_speed=spd, perched=(name == "luna"), dt=0.06)
-        s3_driver.apply_pose(name, ds, s3_ctrls[name].state.pelvis_dz, s3_ctrls[name].state.eye_local_xyz)
     driver = UsdSkelTroopDriver(stage)
     controllers = {
         name: PrimateMotorController(phase_offset=0.25 * idx)
@@ -1294,16 +1284,6 @@ def run_s5_portal(
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
-
-    # Pose marmosets into authentic crouched quadrupedal/perch postures for showcase renders!
-    from sanctuary.primate_motor import PrimateMotorController
-    from sanctuary.usd_skel_driver import UsdSkelTroopDriver
-    s3_driver = UsdSkelTroopDriver(stage)
-    s3_ctrls = {name: PrimateMotorController(phase_offset=0.25 * idx) for idx, name in enumerate(TROOP_NAMES)}
-    for name in TROOP_NAMES:
-        spd = 0.28 if name in ("pip", "kiki") else 0.0
-        ds = s3_ctrls[name].step(fwd_speed=spd, perched=(name == "luna"), dt=0.06)
-        s3_driver.apply_pose(name, ds, s3_ctrls[name].state.pelvis_dz, s3_ctrls[name].state.eye_local_xyz)
     driver = UsdSkelTroopDriver(stage)
     controllers = {
         name: PrimateMotorController(phase_offset=0.25 * idx)
@@ -1375,7 +1355,20 @@ def run_s5_portal(
         dist = max(0.85, min(18.0, float(controls.get("orbit_dist", 5.4))))
         tx, ty, tz = [float(c) for c in controls.get("target_xyz", [-0.95, 0.35, 0.80])]
 
-        if mode in ("visitor", "orbit"):
+        if mode == "avatar":
+            p_cam.GetFocalLengthAttr().Set(20.0)
+            c_pos, c_tgt = driver.caregiver_eye_pose()
+            _aim_portal_cam(Gf.Vec3d(*c_pos), Gf.Vec3d(*c_tgt))
+        elif mode == "avatar_3p":
+            p_cam.GetFocalLengthAttr().Set(22.0)
+            cg = driver.caregiver
+            fx, fy = -math.sin(cg.yaw_rad), math.cos(cg.yaw_rad)
+            rx, ry = math.cos(cg.yaw_rad), math.sin(cg.yaw_rad)
+            cam_p = Gf.Vec3d(cg.x - 2.1 * fx + 0.35 * rx, cg.y - 2.1 * fy + 0.35 * ry, max(0.35, cg.z + cg.eye_height + 0.55))
+            tgt_p = Gf.Vec3d(cg.x + 1.2 * fx, cg.y + 1.2 * fy, cg.z + cg.eye_height * 0.85)
+            _aim_portal_cam(cam_p, tgt_p)
+        elif mode in ("visitor", "orbit"):
+            p_cam.GetFocalLengthAttr().Set(22.0)
             if mode == "visitor" and all(abs(m) < 1e-6 for m in move_delta) and controls.get("orbit_dirty", False) is False:
                 _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
                 return
@@ -1392,10 +1385,13 @@ def run_s5_portal(
             cz = max(0.25, tz + dist * math.sin(pitch))
             _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(tx, ty, tz))
         elif mode == "cabin":
+            p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(-1.95, 1.55, 1.35), Gf.Vec3d(-4.75, -0.05, 0.45))
         elif mode == "stream":
+            p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(5.45, -2.10, 1.42), Gf.Vec3d(3.65, 0.85, -0.05))
         elif mode in driver.agents:
+            p_cam.GetFocalLengthAttr().Set(22.0)
             ag = driver.agents[mode]
             fd = max(0.75, min(4.0, dist * 0.28))
             cx = ag.x + fd * math.cos(pitch) * math.cos(yaw)
@@ -1403,6 +1399,7 @@ def run_s5_portal(
             cz = max(0.25, ag.z + 0.26 + fd * math.sin(pitch))
             _aim_portal_cam(Gf.Vec3d(cx, cy, cz), Gf.Vec3d(ag.x, ag.y, ag.z + 0.22))
         else:
+            p_cam.GetFocalLengthAttr().Set(22.0)
             _aim_portal_cam(Gf.Vec3d(3.25, -3.35, 2.20), Gf.Vec3d(-0.95, 0.35, 0.80))
 
     timeline = omni.timeline.get_timeline_interface()
@@ -1500,8 +1497,19 @@ def run_s5_portal(
                 else:
                     outdoor_wet = max(0.0, outdoor_wet - 0.015)
 
-            env_rig.set_human_door(1.0 if controls.get("human_door_open", False) else 0.0)
-            driver.human_door_open = bool(controls.get("human_door_open", False))
+            av = bridge.consume_avatar_input()
+            driver.step_caregiver(
+                fwd_delta=float(av["fwd"]),
+                strafe_delta=float(av["strafe"]),
+                dyaw=float(av["dyaw"]),
+                dpitch=float(av["dpitch"]),
+                crouch=bool(av["crouch"]),
+                trigger_wave=bool(av["wave"]),
+                dt=dt,
+            )
+            door_open = bool(controls.get("human_door_open", False)) or bool(driver.caregiver_near_human_door)
+            env_rig.set_human_door(1.0 if door_open else 0.0)
+            driver.human_door_open = door_open
             env_rig.apply(w, outdoor_wet, tick=tick, step_precip=not paused)
             _update_portal_cam(controls, move_delta)
 
@@ -1669,6 +1677,14 @@ def run_s5_portal(
                         "weather": w.weather,
                         "outdoor_temp_c": round(w.outdoor_temp_c, 1),
                         "cct_kelvin": round(w.cct_kelvin, 0),
+                    },
+                    "caregiver": {
+                        "x": round(driver.caregiver.x, 2),
+                        "y": round(driver.caregiver.y, 2),
+                        "z": round(driver.caregiver.z, 2),
+                        "yaw_deg": round(math.degrees(driver.caregiver.yaw_rad) % 360.0, 1),
+                        "crouching": bool(driver.caregiver.crouching),
+                        "inside_cabin": bool(-5.45 <= driver.caregiver.x <= -1.55 and -2.45 <= driver.caregiver.y <= 2.45),
                     },
                     "agents": [
                         {

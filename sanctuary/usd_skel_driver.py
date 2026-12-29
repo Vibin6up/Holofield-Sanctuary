@@ -112,6 +112,20 @@ class AgentKinematics:
 
 
 @dataclass
+class CaregiverKinematics:
+    x: float = 2.35
+    y: float = -1.95
+    z: float = 0.0
+    yaw_rad: float = math.radians(132.0)
+    pitch_rad: float = -0.10
+    crouching: bool = False
+    eye_height: float = 1.64
+    wave_timer: float = 0.0
+    walk_phase: float = 0.0
+    speed: float = 0.0
+
+
+@dataclass
 class _SkelHandle:
     skel_prim: Usd.Prim
     anim: UsdSkel.Animation
@@ -169,6 +183,10 @@ class UsdSkelTroopDriver:
         self._gums: list[tuple[float, float, float]] = []
         self._door_angle_deg: float = 0.0
         self.human_door_open: bool = False
+        self.caregiver_near_human_door: bool = False
+        self.caregiver = CaregiverKinematics()
+        self._cg_root: Optional[tuple[UsdGeom.XformOp, UsdGeom.XformOp]] = None
+        self._cg_skel: Optional[_SkelHandle] = None
         self._solid_aabbs: list[_AABB] = []
         self._obstacles: list[_CylObstacle] = []
         self._call_queue: list[dict] = []
@@ -260,6 +278,51 @@ class UsdSkelTroopDriver:
         for idx, name in enumerate(self.agents):
             d0 = init_ctrl.step(fwd_speed=0.0, perched=(name == "luna"), dt=0.06)
             self.apply_pose(name, d0, init_ctrl.state.pelvis_dz, init_ctrl.state.eye_local_xyz)
+
+        # Bind Caregiver root ops + runtime UsdSkel.Animation (zero edits to caregiver.usdc!)
+        cg_prim = stage.GetPrimAtPath("/World/Troop/caregiver")
+        if cg_prim.IsValid():
+            cxf = UsdGeom.Xformable(cg_prim)
+            cops = cxf.GetOrderedXformOps()
+            t_op = cops[0] if len(cops) >= 1 else cxf.AddTranslateOp()
+            r_op = cops[1] if len(cops) >= 2 else cxf.AddRotateZOp()
+            self._cg_root = (t_op, r_op)
+            tv = t_op.Get()
+            rv = r_op.Get()
+            if tv is not None:
+                self.caregiver.x = float(tv[0])
+                self.caregiver.y = float(tv[1])
+                self.caregiver.z = float(tv[2])
+            if rv is not None:
+                self.caregiver.yaw_rad = math.radians(float(rv))
+        cg_skel_path = "/World/Troop/caregiver/CaregiverArmature/CaregiverArmature"
+        cg_skel_prim = stage.GetPrimAtPath(cg_skel_path)
+        if cg_skel_prim.IsValid() and cg_skel_prim.IsA(UsdSkel.Skeleton):
+            sk = UsdSkel.Skeleton(cg_skel_prim)
+            joints = list(sk.GetJointsAttr().Get() or [])
+            rest_xforms = list(sk.GetRestTransformsAttr().Get() or [])
+            rt, rq, rs = [], [], []
+            for m in rest_xforms:
+                tr, qt, sc = UsdSkel.DecomposeTransform(m)
+                rt.append(tr)
+                rq.append(qt)
+                rs.append(sc)
+            anim_path = "/World/Troop/caregiver/CaregiverArmature/LiveAnim"
+            anim = UsdSkel.Animation.Define(stage, anim_path)
+            anim.CreateJointsAttr().Set(Vt.TokenArray(joints))
+            anim.CreateTranslationsAttr().Set(Vt.Vec3fArray(rt))
+            anim.CreateRotationsAttr().Set(Vt.QuatfArray(rq))
+            anim.CreateScalesAttr().Set(Vt.Vec3hArray(rs))
+            UsdSkel.BindingAPI.Apply(cg_skel_prim).CreateAnimationSourceRel().SetTargets([Sdf.Path(anim_path)])
+            self._cg_skel = _SkelHandle(
+                skel_prim=cg_skel_prim,
+                anim=anim,
+                joints=joints,
+                joint_basenames=[j.split("/")[-1] for j in joints],
+                rest_t=rt,
+                rest_q=rq,
+                rest_s=rs,
+            )
 
     def _build_static_obstacles(self) -> None:
         # Solid cabin interior AABBs (NEVER enter fire or clip firewood!)
@@ -733,6 +796,175 @@ class UsdSkelTroopDriver:
                 rec = {"caller": a.name, "kind": "trill", "t": round(self._sim_time, 1)}
                 a.last_call_event = rec
                 self.recent_call_events = (self.recent_call_events + [rec])[-6:]
+
+    def step_caregiver(
+        self,
+        *,
+        fwd_delta: float = 0.0,
+        strafe_delta: float = 0.0,
+        dyaw: float = 0.0,
+        dpitch: float = 0.0,
+        crouch: bool = False,
+        trigger_wave: bool = False,
+        dt: float = 0.06,
+    ) -> CaregiverKinematics:
+        """Move, look, kneel & wave with the embodied Caregiver avatar (+ auto-open Human Door)."""
+        from sanctuary.primate_motor import quat_from_axis_angle, quat_from_euler_xyz
+
+        cg = self.caregiver
+        cg.yaw_rad += float(dyaw)
+        cg.pitch_rad = max(-1.15, min(0.95, cg.pitch_rad + float(dpitch)))
+        cg.crouching = bool(crouch)
+        cg.wave_timer = max(0.0, cg.wave_timer - dt)
+
+        # Forward is local +Y, right is local +X
+        fx, fy = -math.sin(cg.yaw_rad), math.cos(cg.yaw_rad)
+        rx, ry = math.cos(cg.yaw_rad), math.sin(cg.yaw_rad)
+        move_x = fx * float(fwd_delta) + rx * float(strafe_delta)
+        move_y = fy * float(fwd_delta) + ry * float(strafe_delta)
+        nx, ny = cg.x + move_x, cg.y + move_y
+
+        # Outer fence clamp
+        lim = 6.70
+        nx = max(-lim, min(lim, nx))
+        ny = max(-lim, min(lim, ny))
+
+        # Auto-open Human Door when Caregiver approaches (-1.50, -1.27)
+        door_dist = math.hypot(nx - (-1.50), ny - (-1.27))
+        self.caregiver_near_human_door = door_dist < 0.95
+        door_passable = self.human_door_open or self.caregiver_near_human_door
+
+        # Cabin walls (allow smooth passage through Human Doorway y in [-1.66, -0.88])
+        in_hdoor = door_passable and (-1.66 <= ny <= -0.88)
+        was_in = (-5.42 <= cg.x <= -1.52) and (-2.42 <= cg.y <= 2.42)
+        if was_in:
+            ny = max(-2.22, min(2.22, ny))
+            nx = max(-5.18, nx)
+            if nx > -1.72 and not in_hdoor:
+                nx = -1.72
+        else:
+            if -5.74 <= nx <= -1.26 and -2.74 <= ny <= 2.74:
+                if in_hdoor and cg.x >= -1.42:
+                    pass
+                else:
+                    dl = abs(nx - (-5.74))
+                    dr = abs(-1.26 - nx)
+                    db = abs(ny - (-2.74))
+                    dn = abs(2.74 - ny)
+                    m = min(dl, dr, db, dn)
+                    if m == dl:
+                        nx = -5.74
+                    elif m == dr:
+                        nx = -1.26
+                    elif m == db:
+                        ny = -2.74
+                    else:
+                        ny = 2.74
+
+        # Solid interior & exterior props (hearth firebox, firewood, trees, bucket)
+        cg_r = 0.24
+        for box in self._solid_aabbs:
+            nx, ny, _ = self._resolve_aabb_push(nx, ny, cg_r, box)
+        for tx, ty, tr in TREE_TRUNKS:
+            dx, dy = nx - tx, ny - ty
+            d = math.hypot(dx, dy)
+            if d < tr + cg_r and d > 1e-6:
+                nx = tx + (dx / d) * (tr + cg_r)
+                ny = ty + (dy / d) * (tr + cg_r)
+        dx_b, dy_b = nx - (-0.85), ny - (-1.88)
+        d_b = math.hypot(dx_b, dy_b)
+        if d_b < 0.24 + cg_r and d_b > 1e-6:
+            nx = -0.85 + (dx_b / d_b) * (0.24 + cg_r)
+            ny = -1.88 + (dy_b / d_b) * (0.24 + cg_r)
+
+        step_dist = math.hypot(nx - cg.x, ny - cg.y)
+        cg.speed = step_dist / max(1e-3, dt)
+        cg.x, cg.y = nx, ny
+        cg.z = self._ground_z(nx, ny)
+        if step_dist > 1e-4:
+            cg.walk_phase = (cg.walk_phase + step_dist * 4.2) % (2.0 * math.pi)
+
+        # Keep dynamic Caregiver obstacle synced so marmosets navigate around YOU!
+        updated_obs = []
+        found_cg = False
+        for o in self._obstacles:
+            if o.name == "Caregiver":
+                updated_obs.append(_CylObstacle("Caregiver", cg.x, cg.y, 0.38, "SOLID"))
+                found_cg = True
+            else:
+                updated_obs.append(o)
+        if not found_cg:
+            updated_obs.append(_CylObstacle("Caregiver", cg.x, cg.y, 0.38, "SOLID"))
+        self._obstacles = updated_obs
+
+        # Smooth kneel / stand eye height interpolation
+        tgt_eye = 0.82 if cg.crouching else 1.64
+        cg.eye_height += (tgt_eye - cg.eye_height) * min(1.0, 9.0 * dt)
+
+        # Friendly Wave / Call Troop triggers marmoset orientation & trill calls!
+        if trigger_wave:
+            cg.wave_timer = 2.0
+            for ag in self.agents.values():
+                d = math.hypot(cg.x - ag.x, cg.y - ag.y)
+                if d < 5.0:
+                    ag.head_yaw = max(-0.75, min(0.75, math.atan2(-(cg.x - ag.x), cg.y - ag.y) - ag.yaw_rad))
+                    if ag.call_timer <= 0.0 and not ag.sleeping:
+                        ag.call_timer = 0.8
+                        ag.call_kind = "trill"
+                        ag.social_calls += 1
+                        ag.reward_pending += 0.2
+
+        # Push root transform + light procedural 36-bone walk/kneel/wave animation
+        if self._cg_root is not None:
+            t_op, r_op = self._cg_root
+            t_op.Set(Gf.Vec3d(cg.x, cg.y, cg.z))
+            r_op.Set(math.degrees(cg.yaw_rad))
+
+        if self._cg_skel is not None:
+            sh = self._cg_skel
+            k_frac = max(0.0, min(1.0, (1.64 - cg.eye_height) / (1.64 - 0.82)))
+            walk_amp = min(1.0, cg.speed / 1.8) * 0.38
+            sw = math.sin(cg.walk_phase) * walk_amp
+            deltas: dict[str, np.ndarray] = {
+                "thigh_L": quat_from_axis_angle((1.0, 0.0, 0.0), sw + 0.78 * k_frac),
+                "shin_L": quat_from_axis_angle((1.0, 0.0, 0.0), -abs(sw) * 0.6 - 1.15 * k_frac),
+                "thigh_R": quat_from_axis_angle((1.0, 0.0, 0.0), -sw + 0.78 * k_frac),
+                "shin_R": quat_from_axis_angle((1.0, 0.0, 0.0), -abs(sw) * 0.6 - 1.15 * k_frac),
+                "upperarm_L": quat_from_axis_angle((1.0, 0.0, 0.0), -sw * 0.55),
+            }
+            if cg.wave_timer > 0.0:
+                w_env = min(1.0, cg.wave_timer * 2.0)
+                w_osc = 0.28 * math.sin(cg.wave_timer * 10.5)
+                deltas["upperarm_R"] = quat_from_euler_xyz(1.35 * w_env, 0.0, (-0.85 + w_osc) * w_env)
+                deltas["forearm_R"] = quat_from_axis_angle((1.0, 0.0, 0.0), 0.75 * w_env)
+            else:
+                deltas["upperarm_R"] = quat_from_axis_angle((1.0, 0.0, 0.0), sw * 0.55)
+
+            rot_out: list[Gf.Quatf] = []
+            for bname, rq in zip(sh.joint_basenames, sh.rest_q):
+                dq = deltas.get(bname)
+                rot_out.append(_gf_quat_mul(rq, dq) if dq is not None else rq)
+            sh.anim.GetRotationsAttr().Set(Vt.QuatfArray(rot_out))
+            if sh.rest_t:
+                t_out = list(sh.rest_t)
+                rt0 = sh.rest_t[0]
+                t_out[0] = Gf.Vec3f(float(rt0[0]), float(rt0[1]), float(rt0[2]) - 0.54 * k_frac)
+                sh.anim.GetTranslationsAttr().Set(Vt.Vec3fArray(t_out))
+
+        return cg
+
+    def caregiver_eye_pose(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """First-person Caregiver eye camera placed 0.20 m ahead of face (zero head clipping!)."""
+        cg = self.caregiver
+        fx, fy = -math.sin(cg.yaw_rad), math.cos(cg.yaw_rad)
+        cp, sp = math.cos(cg.pitch_rad), math.sin(cg.pitch_rad)
+        cam_x = cg.x + 0.20 * fx
+        cam_y = cg.y + 0.20 * fy
+        cam_z = cg.z + cg.eye_height
+        tgt_x = cam_x + 2.0 * fx * cp
+        tgt_y = cam_y + 2.0 * fy * cp
+        tgt_z = cam_z + 2.0 * sp
+        return (cam_x, cam_y, cam_z), (tgt_x, tgt_y, tgt_z)
 
     def positions_array(self) -> np.ndarray:
         return np.array([[self.agents[n].x, self.agents[n].y, self.agents[n].z + 0.1] for n in ("momo", "pip", "kiki", "luna")], dtype=np.float32)

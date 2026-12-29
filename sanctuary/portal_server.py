@@ -22,7 +22,7 @@ _FALLBACK_JPEG = bytes.fromhex(
     "ffd8ffe000104a46494600010101004800480000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffc9000b080001000101011100ffcc000600101005ffda0008010100003f00d2cf20ffd9"
 )
 
-_ALLOWED_CAMERAS = {"visitor", "cabin", "stream", "momo", "pip", "kiki", "luna", "orbit"}
+_ALLOWED_CAMERAS = {"avatar", "avatar_3p", "visitor", "cabin", "stream", "momo", "pip", "kiki", "luna", "orbit"}
 _ALLOWED_WEATHER = {"auto", "clear", "rain", "snow"}
 _ALLOWED_TOD = {"auto", "day", "sunset", "night", "manual"}
 
@@ -55,8 +55,10 @@ class PortalBridge:
             "time_phase": 0.48,
             "human_door_open": False,
             "paused": False,
+            "avatar_crouch": False,
         }
         self._move_delta = [0.0, 0.0, 0.0]
+        self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False}
 
     def update_media(
         self,
@@ -108,6 +110,13 @@ class PortalBridge:
             self._move_delta = [0.0, 0.0, 0.0]
             return out
 
+    def consume_avatar_input(self) -> dict[str, Any]:
+        with self._lock:
+            out = dict(self._avatar_input)
+            out["crouch"] = bool(self._controls.get("avatar_crouch", False))
+            self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False}
+            return out
+
     def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             cam = payload.get("camera_mode")
@@ -122,17 +131,27 @@ class PortalBridge:
                 elif cam == "orbit":
                     self._controls["orbit_dirty"] = True
 
+            is_avatar = self._controls["camera_mode"] in ("avatar", "avatar_3p")
+
             if "orbit_dyaw" in payload:
-                self._controls["orbit_yaw"] = float(self._controls["orbit_yaw"]) + float(payload["orbit_dyaw"])
-                self._controls["orbit_dirty"] = True
-                if self._controls["camera_mode"] == "visitor":
-                    self._controls["camera_mode"] = "orbit"
+                dy = float(payload["orbit_dyaw"])
+                if is_avatar:
+                    self._avatar_input["dyaw"] += dy
+                else:
+                    self._controls["orbit_yaw"] = float(self._controls["orbit_yaw"]) + dy
+                    self._controls["orbit_dirty"] = True
+                    if self._controls["camera_mode"] == "visitor":
+                        self._controls["camera_mode"] = "orbit"
             if "orbit_dpitch" in payload:
-                p = float(self._controls["orbit_pitch"]) + float(payload["orbit_dpitch"])
-                self._controls["orbit_pitch"] = max(0.08, min(1.38, p))
-                self._controls["orbit_dirty"] = True
-                if self._controls["camera_mode"] == "visitor":
-                    self._controls["camera_mode"] = "orbit"
+                dp = float(payload["orbit_dpitch"])
+                if is_avatar:
+                    self._avatar_input["dpitch"] -= dp
+                else:
+                    p = float(self._controls["orbit_pitch"]) + dp
+                    self._controls["orbit_pitch"] = max(0.08, min(1.38, p))
+                    self._controls["orbit_dirty"] = True
+                    if self._controls["camera_mode"] == "visitor":
+                        self._controls["camera_mode"] = "orbit"
             if "orbit_ddist" in payload:
                 d = float(self._controls["orbit_dist"]) + float(payload["orbit_ddist"])
                 self._controls["orbit_dist"] = max(0.85, min(18.0, d))
@@ -141,11 +160,26 @@ class PortalBridge:
                     self._controls["camera_mode"] = "orbit"
 
             if "move" in payload and isinstance(payload["move"], (list, tuple)) and len(payload["move"]) == 3:
-                for i in range(3):
-                    self._move_delta[i] += max(-1.5, min(1.5, float(payload["move"][i])))
-                self._controls["orbit_dirty"] = True
-                if self._controls["camera_mode"] == "visitor":
-                    self._controls["camera_mode"] = "orbit"
+                mx = max(-1.5, min(1.5, float(payload["move"][0])))
+                my = max(-1.5, min(1.5, float(payload["move"][1])))
+                mz = max(-1.5, min(1.5, float(payload["move"][2])))
+                if is_avatar:
+                    self._avatar_input["strafe"] += mx
+                    self._avatar_input["fwd"] += my
+                else:
+                    self._move_delta[0] += mx
+                    self._move_delta[1] += my
+                    self._move_delta[2] += mz
+                    self._controls["orbit_dirty"] = True
+                    if self._controls["camera_mode"] == "visitor":
+                        self._controls["camera_mode"] = "orbit"
+
+            if "avatar_crouch" in payload:
+                self._controls["avatar_crouch"] = bool(payload["avatar_crouch"])
+            if payload.get("avatar_wave"):
+                self._avatar_input["wave"] = True
+            if "avatar_dyaw" in payload:
+                self._avatar_input["dyaw"] += max(-0.8, min(0.8, float(payload["avatar_dyaw"])))
 
             wm = payload.get("weather_mode")
             if isinstance(wm, str) and wm in _ALLOWED_WEATHER:
@@ -278,11 +312,13 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div id="vp" class="viewport-box" draggable="false">
         <img id="vp-img" src="/frame.jpg" alt="Live Sanctuary Viewport" draggable="false" />
-        <div class="vp-hint">Drag to orbit · Scroll to zoom · WASD/QE to pan</div>
+        <div id="vp-hint" class="vp-hint">Drag to orbit · Scroll to zoom · WASD/QE to pan</div>
       </div>
 
       <div class="row" id="cam-row">
         <span class="label">Camera</span>
+        <button data-cam="avatar">Enter Avatar (1st Person)</button>
+        <button data-cam="avatar_3p">Follow Avatar</button>
         <button data-cam="visitor" class="active">Visitor</button>
         <button data-cam="cabin">Cabin Hearth</button>
         <button data-cam="stream">Stream</button>
@@ -291,6 +327,19 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-cam="kiki">Kiki</button>
         <button data-cam="luna">Luna</button>
         <button data-cam="orbit">Free Cam</button>
+      </div>
+
+      <div class="row" id="avatar-row">
+        <span class="label">Avatar</span>
+        <button data-hold="fwd">W ↑</button>
+        <button data-hold="back">S ↓</button>
+        <button data-hold="left">A ←</button>
+        <button data-hold="right">D →</button>
+        <button data-hold="turnL">↺ Turn L</button>
+        <button data-hold="turnR">↻ Turn R</button>
+        <button id="btn-kneel">Kneel (C)</button>
+        <button id="btn-wave">Wave / Call (F)</button>
+        <span id="b-avatar" class="badge">Standing</span>
       </div>
 
       <div class="row" id="env-row">
@@ -336,13 +385,20 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const todSlider = document.getElementById('tod-slider');
   const btnDoor = document.getElementById('btn-door');
   const btnPause = document.getElementById('btn-pause');
+  const btnKneel = document.getElementById('btn-kneel');
+  const btnWave = document.getElementById('btn-wave');
+  const vpHint = document.getElementById('vp-hint');
 
   let stateDoorOpen = false;
   let statePaused = false;
+  let stateCrouch = false;
+  let stateCam = 'visitor';
   let dragging = false;
   let lastX = 0, lastY = 0;
   let pendingYaw = 0, pendingPitch = 0, pendingDist = 0;
   let ctrlFlushTimer = null;
+  const heldKeys = new Set();
+  const heldBtns = new Set();
 
   function sendControl(payload) {
     return fetch('/api/control', {
@@ -400,18 +456,65 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     e.preventDefault();
   }, { passive: false });
 
+  // Smooth continuous keyboard walking/turning loop (60 ms cadence!)
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
     const k = e.key.toLowerCase();
-    const mv = { w: [0, 0.35, 0], s: [0, -0.35, 0], a: [-0.35, 0, 0], d: [0.35, 0, 0], q: [0, 0, -0.25], e: [0, 0, 0.25] }[k];
-    if (mv) { sendControl({ move: mv }); e.preventDefault(); }
+    if (['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+      heldKeys.add(k);
+      e.preventDefault();
+    } else if (k === 'c') {
+      stateCrouch = !stateCrouch;
+      sendControl({ avatar_crouch: stateCrouch });
+    } else if (k === 'f' || k === ' ') {
+      sendControl({ avatar_wave: true });
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('keyup', (e) => heldKeys.delete(e.key.toLowerCase()));
+  window.addEventListener('blur', () => { heldKeys.clear(); heldBtns.clear(); });
+
+  document.querySelectorAll('#avatar-row button[data-hold]').forEach(btn => {
+    const act = btn.dataset.hold;
+    const start = (e) => { heldBtns.add(act); e.preventDefault(); };
+    const stop = () => heldBtns.delete(act);
+    btn.addEventListener('pointerdown', start);
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointerleave', stop);
+    btn.addEventListener('pointercancel', stop);
+  });
+
+  setInterval(() => {
+    let strafe = 0, fwd = 0, dz = 0, dyaw = 0;
+    const step = 0.22;
+    if (heldKeys.has('w') || heldKeys.has('arrowup') || heldBtns.has('fwd')) fwd += step;
+    if (heldKeys.has('s') || heldKeys.has('arrowdown') || heldBtns.has('back')) fwd -= step;
+    if (heldKeys.has('a') || heldBtns.has('left')) strafe -= step;
+    if (heldKeys.has('d') || heldBtns.has('right')) strafe += step;
+    if (heldKeys.has('q')) dz -= 0.16;
+    if (heldKeys.has('e')) dz += 0.16;
+    if (heldKeys.has('arrowleft') || heldBtns.has('turnL')) dyaw += 0.11;
+    if (heldKeys.has('arrowright') || heldBtns.has('turnR')) dyaw -= 0.11;
+    const p = {};
+    if (Math.abs(strafe) > 0 || Math.abs(fwd) > 0 || Math.abs(dz) > 0) p.move = [strafe, fwd, dz];
+    if (Math.abs(dyaw) > 0) p.avatar_dyaw = dyaw;
+    if (Object.keys(p).length > 0) sendControl(p);
+  }, 60);
+
+  btnKneel.addEventListener('click', () => {
+    stateCrouch = !stateCrouch;
+    sendControl({ avatar_crouch: stateCrouch });
+  });
+  btnWave.addEventListener('click', () => {
+    sendControl({ avatar_wave: true });
   });
 
   document.querySelectorAll('#cam-row button[data-cam]').forEach(btn => {
     btn.addEventListener('click', () => {
+      stateCam = btn.dataset.cam;
       document.querySelectorAll('#cam-row button').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
-      sendControl({ camera_mode: btn.dataset.cam });
+      sendControl({ camera_mode: stateCam });
     });
   });
   document.querySelectorAll('#env-row button[data-tod]').forEach(btn => {
@@ -469,6 +572,16 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       bb.className = s.brains_connected ? 'badge live' : 'badge warn';
 
       if (s.controls) {
+        stateCam = s.controls.camera_mode || 'visitor';
+        document.querySelectorAll('#cam-row button[data-cam]').forEach(b => {
+          b.classList.toggle('active', b.dataset.cam === stateCam);
+        });
+        vpHint.textContent = (stateCam === 'avatar' || stateCam === 'avatar_3p')
+          ? 'Avatar POV · Drag to look · WASD walk · Arrows turn · C kneel · F wave'
+          : 'Drag to orbit · Scroll to zoom · WASD/QE to pan';
+        stateCrouch = !!s.controls.avatar_crouch;
+        btnKneel.className = stateCrouch ? 'active' : '';
+        btnKneel.textContent = stateCrouch ? 'Stand Up (C)' : 'Kneel (C)';
         stateDoorOpen = !!s.controls.human_door_open;
         btnDoor.textContent = stateDoorOpen ? 'Human Door: Open' : 'Human Door: Closed';
         btnDoor.className = stateDoorOpen ? 'door-open' : '';
@@ -478,6 +591,11 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         if (s.controls.time_of_day !== 'manual' && wx.phase !== undefined) {
           todSlider.value = wx.phase;
         }
+      }
+      if (s.caregiver) {
+        const cg = s.caregiver;
+        const posTxt = `${cg.crouching ? 'Kneeling' : 'Standing'}${cg.inside_cabin ? ' · Cabin' : ''} (${cg.x}, ${cg.y})`;
+        document.getElementById('b-avatar').textContent = posTxt;
       }
 
       const al = document.getElementById('agent-list');

@@ -171,3 +171,54 @@ def test_s5_5_04_complete_obstacle_avoidance(tmp_path: Path) -> None:
     # 5) Pet-door flap triggers open & LOW_CRAWL_PETDOOR
     _, _, _, _, at_door = driver._resolve_collisions("momo", -1.25, 0.0, -1.48, 0.0)
     assert at_door is True
+
+
+def test_s5_5_05_caregiver_avatar_control_and_api(tmp_path: Path) -> None:
+    from sanctuary.portal_server import PortalBridge
+
+    stage_copy = tmp_path / "world_cg.usdc"
+    shutil.copy2(USDC_PATH, stage_copy)
+    stage = Usd.Stage.Open(str(stage_copy))
+    driver = UsdSkelTroopDriver(stage)
+
+    x0, y0 = driver.caregiver.x, driver.caregiver.y
+    # Walk forward & turn
+    driver.step_caregiver(fwd_delta=0.6, dyaw=0.15, dpitch=-0.1, dt=0.06)
+    assert math.hypot(driver.caregiver.x - x0, driver.caregiver.y - y0) > 0.3
+
+    # Dynamic Caregiver obstacle follows avatar position
+    cg_obs = [o for o in driver._obstacles if o.name == "Caregiver"]
+    assert len(cg_obs) == 1
+    assert math.hypot(cg_obs[0].x - driver.caregiver.x, cg_obs[0].y - driver.caregiver.y) < 1e-4
+
+    # Kneeling drops eye height smoothly toward marmoset eye level
+    for _ in range(25):
+        driver.step_caregiver(crouch=True, dt=0.06)
+    assert driver.caregiver.eye_height < 0.90
+
+    # Eye camera stays 0.20 m ahead of Caregiver head (zero head clipping)
+    cpos, ctgt = driver.caregiver_eye_pose()
+    assert abs(math.hypot(cpos[0] - driver.caregiver.x, cpos[1] - driver.caregiver.y) - 0.20) < 1e-4
+    assert math.hypot(ctgt[0] - cpos[0], ctgt[1] - cpos[1]) > 0.1
+
+    # Approaching Human Door auto-opens it
+    driver.caregiver.x, driver.caregiver.y = -0.95, -1.27
+    driver.step_caregiver(dt=0.06)
+    assert driver.caregiver_near_human_door is True
+
+    # Wave triggers friendly trill calls from nearby marmosets
+    calls_before = sum(a.social_calls for a in driver.agents.values())
+    driver.step_caregiver(trigger_wave=True, dt=0.06)
+    calls_after = sum(a.social_calls for a in driver.agents.values())
+    assert calls_after > calls_before
+
+    # PortalBridge routes drag/WASD/kneel/wave directly to avatar when camera_mode="avatar"
+    bridge = PortalBridge()
+    bridge.apply_control({"camera_mode": "avatar"})
+    bridge.apply_control({"orbit_dyaw": 0.2, "orbit_dpitch": 0.1, "move": [0.1, 0.3, 0.0], "avatar_crouch": True, "avatar_wave": True})
+    av = bridge.consume_avatar_input()
+    assert abs(av["dyaw"] - 0.2) < 1e-6
+    assert abs(av["dpitch"] - (-0.1)) < 1e-6
+    assert abs(av["strafe"] - 0.1) < 1e-6 and abs(av["fwd"] - 0.3) < 1e-6
+    assert av["crouch"] is True and av["wave"] is True
+
