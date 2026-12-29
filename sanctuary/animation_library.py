@@ -56,6 +56,12 @@ _NOMINAL_SPEEDS: dict[str, float] = {
 
 _LOCOMOTION_LOOPS = frozenset({"walk_quad", "run_bound", "crawl_low_petdoor"})
 _UPPER_CALL_BONES = frozenset({"chest", "neck", "head", "jaw", "ear_L", "tuft_L", "ear_R", "tuft_R"})
+_UPPER_EAT_BONES = frozenset({
+    "spine_02", "chest", "neck", "head", "jaw",
+    "ear_L", "tuft_L", "ear_R", "tuft_R",
+    "clavicle_L", "upperarm_L", "forearm_L", "hand_L", "thumb_L", "fingers_L",
+    "clavicle_R", "upperarm_R", "forearm_R", "hand_R", "thumb_R", "fingers_R",
+})
 _CG_WAVE_OVERLAY_BONES = frozenset({
     "clavicle_R", "upperarm_R", "forearm_R", "hand_R",
     "thumb_R", "thumb_tip_R", "index_R", "index_tip_R", "fingers_R",
@@ -476,6 +482,7 @@ class ComposedPose:
     grip_center: np.ndarray     # (3,) float32 character-local (midpoint of palms & fingers)
     jaw_pos: np.ndarray         # (3,) float32 character-local
     oneshot_done: bool
+    overlay_frame: float = 0.0
 
 
 @dataclass
@@ -562,6 +569,10 @@ class CharacterAnimationController:
         # Precompute binary joint masks for masked upper-body overlays
         self._mask_call = np.array(
             [1.0 if jn in _UPPER_CALL_BONES else 0.0 for jn in self.target_joint_names],
+            dtype=np.float32,
+        )
+        self._mask_eat = np.array(
+            [1.0 if jn in _UPPER_EAT_BONES else 0.0 for jn in self.target_joint_names],
             dtype=np.float32,
         )
         self._mask_cg_wave = np.array(
@@ -670,8 +681,9 @@ class CharacterAnimationController:
                 t_cur = (1.0 - alpha) * t_prev + alpha * t_cur
                 q_cur = quat_slerp_batch(q_prev, q_cur, alpha)
 
-        # Optional masked upper-body overlay (call during locomotion / wave during kneel or walk)
+        # Optional masked upper-body overlay (eat/call when perched, call during locomotion, wave during kneel/walk)
         active_overlay_name: Optional[str] = None
+        active_overlay_frame: float = 0.0
         if overlay_clip is not None:
             self.trigger_overlay(overlay_clip)
         else:
@@ -695,8 +707,14 @@ class CharacterAnimationController:
 
             if self._overlay.active and self._overlay.weight > 1e-4:
                 active_overlay_name = self._overlay.clip_name
+                active_overlay_frame = float(self._overlay.frame)
                 _, q_ov = ov_data.sample(self._overlay.frame, self._remaps[self._overlay.clip_name])
-                mask = self._mask_cg_wave if self.species == "caregiver" else self._mask_call
+                if self.species == "caregiver":
+                    mask = self._mask_cg_wave
+                elif self._overlay.clip_name == "forage_eat":
+                    mask = self._mask_eat
+                else:
+                    mask = self._mask_call
                 w_vec = mask * _smoothstep01(self._overlay.weight)
                 # Blend masked joints cleanly with shortest-path SLERP
                 for j_i in np.flatnonzero(w_vec > 1e-4):
@@ -718,7 +736,8 @@ class CharacterAnimationController:
             hc = max(-0.22, min(0.22, float(head_cock)))
             if self.species == "marmoset":
                 # Keep locomotion subtle so authored posture shines
-                gaze_scale = 0.55 if self.current_clip in ("forage_eat", "drink_lap", "climb_vertical") else 0.85
+                is_eating = self.current_clip == "forage_eat" or active_overlay_name == "forage_eat"
+                gaze_scale = 0.55 if (is_eating or self.current_clip in ("drink_lap", "climb_vertical")) else 0.85
                 hy *= gaze_scale
                 hp *= gaze_scale
                 hc *= 0.45 if self.current_clip in ("idle_quad_alert", "idle_perch_sit") else 0.0
@@ -806,6 +825,7 @@ class CharacterAnimationController:
             grip_center=grip,
             jaw_pos=jaw_p,
             oneshot_done=self.oneshot_done,
+            overlay_frame=active_overlay_frame,
         )
 
 

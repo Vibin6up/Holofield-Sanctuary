@@ -334,3 +334,81 @@ def test_s6_08_behaviors_caregiver_fallback_and_framerate_independence(tmp_path:
     d = pc.step(fwd_speed=0.25, dt=0.06)
     fb_driver.apply_pose("momo", d, pelvis_dz=pc.state.pelvis_dz, eye_local_xyz=pc.state.eye_local_xyz)
     assert fb_driver.agents["momo"].max_joint_deg > 10.0
+
+
+def test_s6_09_perched_upper_body_eat_and_call_blend(tmp_path: Path) -> None:
+    _, driver = _load_stage_driver(tmp_path, name="world_perch_blend.usdc")
+    luna = driver.agents["luna"]
+    ctrl = driver._anim_ctrls["luna"]
+    lib = driver.anim_library
+    ctrl.current_clip = "idle_perch_sit"
+    ctrl.prev_clip = None
+
+    # Warm up overlay to weight=1.0 while perched & eating
+    pose = None
+    for _ in range(8):
+        pose = driver.step_agent_animation(
+            "luna",
+            behavior=BehaviorState.FORAGE_EAT,
+            perched=True,
+            dt=0.03,
+            vergence_rad=0.0,
+        )
+    assert pose is not None
+    assert pose.clip_name == "idle_perch_sit"
+    assert pose.overlay_clip == "forage_eat"
+    assert luna.active_overlay == "forage_eat"
+
+    # Lower-body bones remain identical to idle_perch_sit; upper arms match forage_eat!
+    _, q_sit = lib.clips["idle_perch_sit"].sample(pose.frame, ctrl._remaps["idle_perch_sit"])
+    _, q_eat = lib.clips["forage_eat"].sample(pose.overlay_frame, ctrl._remaps["forage_eat"])
+    for jname in ("pelvis", "thigh_L", "shin_L", "foot_L", "thigh_R", "shin_R", "foot_R"):
+        ji = ctrl.joint_index[jname]
+        dot = abs(float(np.dot(pose.rotations[ji], q_sit[ji])))
+        assert dot > 0.999, f"Perched lower-body bone {jname} drifted during eat overlay: dot={dot:.5f}"
+    for jname in ("upperarm_L", "forearm_L", "upperarm_R", "forearm_R"):
+        ji = ctrl.joint_index[jname]
+        dot = abs(float(np.dot(pose.rotations[ji], q_eat[ji])))
+        assert dot > 0.99, f"Perched upper-body bone {jname} did not follow forage_eat: dot={dot:.5f}"
+
+    # Held-food bite shrinking works cleanly under perched forage_eat overlay (5 -> 16 -> 23 -> 30)
+    fruit = driver._fruits[0]
+    luna.eating_timer = 1.5
+    driver._attach_held_food(luna, fruit, is_treat=False)
+    scales = []
+    for target_f in (5, 16, 23, 30):
+        ctrl._overlay.frame = float(target_f)
+        ctrl._overlay.weight = 1.0
+        ctrl._overlay.active = True
+        ctrl._overlay.fade_out = False
+        ctrl._overlay.clip_name = "forage_eat"
+        driver.step_agent_animation("luna", behavior=BehaviorState.FORAGE_EAT, perched=True, dt=0.0)
+        scales.append(float(fruit["s_op"].Get()[0]))
+    assert scales[0] > scales[1] > scales[2] > scales[3], f"Expected shrinking perched bite scales: {scales}"
+    driver._release_held_food(luna)
+    luna.eating_timer = 0.0
+
+    # Perched VOCAL_CONTACT_CALL (phee) keeps idle_perch_sit lower body while articulating jaw!
+    ctrl._overlay.active = False
+    ctrl.current_clip = "idle_perch_sit"
+    ctrl.prev_clip = None
+    call_pose = None
+    for _ in range(18):
+        call_pose = driver.step_agent_animation(
+            "luna",
+            behavior=BehaviorState.VOCAL_CONTACT_CALL,
+            perched=True,
+            calling_kind="phee",
+            dt=0.03,
+            vergence_rad=0.0,
+        )
+    assert call_pose is not None
+    assert call_pose.clip_name == "idle_perch_sit"
+    assert call_pose.overlay_clip == "call_phee"
+    _, q_sit2 = lib.clips["idle_perch_sit"].sample(call_pose.frame, ctrl._remaps["idle_perch_sit"])
+    for jname in ("pelvis", "thigh_L", "shin_L", "foot_L", "thigh_R", "shin_R", "foot_R"):
+        ji = ctrl.joint_index[jname]
+        dot = abs(float(np.dot(call_pose.rotations[ji], q_sit2[ji])))
+        assert dot > 0.999, f"Perched lower-body bone {jname} drifted during call_phee overlay: dot={dot:.5f}"
+    i_jaw = ctrl.joint_index["jaw"]
+    assert abs(float(np.dot(call_pose.rotations[i_jaw], q_sit2[i_jaw]))) < 0.999, "Expected jaw articulation from call_phee overlay"

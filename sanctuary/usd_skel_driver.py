@@ -146,6 +146,8 @@ class AgentKinematics:
     fk_grip_local: tuple[float, float, float] = (0.0, 0.135, 0.180)
     active_clip: str = ""
     active_frame: float = 0.0
+    active_overlay: str = ""
+    active_overlay_frame: float = 0.0
 
 
 @dataclass
@@ -761,14 +763,18 @@ class UsdSkelTroopDriver:
             self._release_held_food(ag)
         ctrl = self._anim_ctrls.get(ag.name)
         sc = ctrl.target_scale if ctrl is not None else 1.0
-        # Reference fruit diameter is ~32 mm for Momo, scaled per character
-        ref_mult = 0.36 * sc if item.get("kind") == "apple" else (0.30 * sc if item.get("kind") == "pear" else 0.18 * sc)
+        kind = str(item.get("kind", "apple"))
+        # Reference fruit diameter is ~32-35 mm for Momo, scaled per character
+        ref_mult = 0.46 * sc if kind == "apple" else (0.36 * sc if kind == "pear" else 0.19 * sc)
+        # Apple USD meshes are bottom-pivoted (+0.0333 m local Z center); pears/bananas are centered
+        pivot_z_offset = 0.0333 if kind == "apple" else 0.0
         bs = item["base_scale"]
         ag.held_food = {
             "item": item,
             "is_treat": is_treat,
             "base_scale": bs,
             "held_scale": (bs[0] * ref_mult, bs[1] * ref_mult, bs[2] * ref_mult),
+            "pivot_z_offset": pivot_z_offset,
             "socket_pos": tuple(item["pos"]),
         }
         UsdGeom.Imageable(item["prim"]).MakeVisible()
@@ -783,15 +789,21 @@ class UsdSkelTroopDriver:
             return
         gx, gy, gz = ag.fk_grip_local
         c, s = math.cos(ag.yaw_rad), math.sin(ag.yaw_rad)
-        wx = ag.x + gx * c - gy * s
-        wy = ag.y + gx * s + gy * c
-        wz = ag.z + gz
-        item = hf["item"]
-        item["t_op"].Set(Gf.Vec3d(wx, wy, wz))
         # Step fruit size down cleanly across Astra's authored bite frames (15, 22, 29)
-        f_cur = ag.active_frame if ag.active_clip == "forage_eat" else 0.0
+        if ag.active_clip == "forage_eat":
+            f_cur = ag.active_frame
+        elif ag.active_overlay == "forage_eat":
+            f_cur = ag.active_overlay_frame
+        else:
+            f_cur = 0.0
         bite_s = 0.18 if f_cur >= 29.0 else (0.44 if f_cur >= 22.0 else (0.72 if f_cur >= 15.0 else 1.0))
         hs = hf["held_scale"]
+        pz_off = float(hf.get("pivot_z_offset", 0.0)) * hs[2] * bite_s
+        wx = ag.x + gx * c - gy * s
+        wy = ag.y + gx * s + gy * c
+        wz = ag.z + gz - pz_off
+        item = hf["item"]
+        item["t_op"].Set(Gf.Vec3d(wx, wy, wz))
         item["s_op"].Set(Gf.Vec3f(hs[0] * bite_s, hs[1] * bite_s, hs[2] * bite_s))
 
     def apply_authored_pose(
@@ -818,6 +830,8 @@ class UsdSkelTroopDriver:
 
         ag.active_clip = pose.clip_name
         ag.active_frame = pose.frame
+        ag.active_overlay = pose.overlay_clip or ""
+        ag.active_overlay_frame = float(pose.overlay_frame)
         ag.fk_eye_L_pos = (float(pose.eye_L_pos[0]), float(pose.eye_L_pos[1]), float(pose.eye_L_pos[2]))
         ag.fk_eye_R_pos = (float(pose.eye_R_pos[0]), float(pose.eye_R_pos[1]), float(pose.eye_R_pos[2]))
         mid_f = 0.5 * (pose.eye_L_fwd + pose.eye_R_fwd)
@@ -873,9 +887,15 @@ class UsdSkelTroopDriver:
         target_clip = select_marmoset_clip(
             b, perched=perched, grooming_role=grooming_role, calling_kind=calling_kind,
         )
-        # Allow vocalizations to layer cleanly over locomotion without breaking stride!
+        # Layer forage_eat / vocal calls over idle_perch_sit when perched, and vocal calls over locomotion!
         ov_clip: Optional[str] = None
-        if calling_kind and b in (
+        if perched and b == BehaviorState.FORAGE_EAT:
+            target_clip = "idle_perch_sit"
+            ov_clip = "forage_eat"
+        elif perched and b == BehaviorState.VOCAL_CONTACT_CALL:
+            target_clip = "idle_perch_sit"
+            ov_clip = "call_trill" if calling_kind == "trill" else "call_phee"
+        elif calling_kind and b in (
             BehaviorState.QUADRUPED_WALK, BehaviorState.BOUND_GALLOP, BehaviorState.LOW_CRAWL_PETDOOR, BehaviorState.VERTICAL_CLIMB
         ):
             ov_clip = "call_trill" if calling_kind == "trill" else "call_phee"
