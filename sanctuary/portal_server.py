@@ -40,7 +40,13 @@ class PortalBridge:
             "fps": 0.0,
             "vram_used_mb": 0.0,
             "brains_connected": False,
-            "weather": {"phase": 0.45, "weather": "clear", "outdoor_temp_c": 21.0, "cct_kelvin": 5600},
+            "weather": {
+                "phase": 0.45,
+                "weather": "clear",
+                "outdoor_temp_c": 21.0,
+                "indoor_temp_c": 26.2,
+                "cct_kelvin": 5600,
+            },
             "agents": [],
         }
         self._controls: dict[str, Any] = {
@@ -56,6 +62,7 @@ class PortalBridge:
             "human_door_open": False,
             "paused": False,
             "avatar_crouch": False,
+            "day_length_sec": 900.0,
         }
         self._move_delta = [0.0, 0.0, 0.0]
         self._avatar_input = {"fwd": 0.0, "strafe": 0.0, "dyaw": 0.0, "dpitch": 0.0, "wave": False}
@@ -199,6 +206,9 @@ class PortalBridge:
             if "paused" in payload:
                 self._controls["paused"] = bool(payload["paused"])
 
+            if "day_length_sec" in payload:
+                self._controls["day_length_sec"] = max(30.0, min(7200.0, float(payload["day_length_sec"])))
+
             return {
                 **self._controls,
                 "target_xyz": list(self._controls["target_xyz"]),
@@ -244,6 +254,10 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   }
   .badge.live { color: #10b981; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.12); }
   .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+  .badge.temp-cold { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.48); background: rgba(14, 165, 233, 0.16); }
+  .badge.temp-cool { color: #5eead4; border-color: rgba(45, 212, 191, 0.42); background: rgba(20, 184, 166, 0.12); }
+  .badge.temp-mild { color: #86efac; border-color: rgba(74, 222, 128, 0.42); background: rgba(34, 197, 94, 0.12); }
+  .badge.temp-warm { color: #fcd34d; border-color: rgba(251, 191, 36, 0.48); background: rgba(245, 158, 11, 0.16); }
   .grid { display: grid; grid-template-columns: 1fr 310px; gap: 12px; align-items: start; }
   @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
   .card {
@@ -335,12 +349,14 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.0</span></div>
+    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.4</span></div>
     <div class="pills">
       <span id="b-engine" class="badge">Isaac Sim 6.3</span>
       <span id="b-fps" class="badge">0.0 FPS</span>
       <span id="b-vram" class="badge">VRAM -- MiB</span>
-      <span id="b-weather" class="badge">Clear · 21°C</span>
+      <span id="b-weather" class="badge">CLEAR</span>
+      <span id="b-temp-out" class="badge temp-mild">Out: 21.0°C (70°F)</span>
+      <span id="b-temp-in" class="badge temp-warm">Cabin: 26.2°C (79°F)</span>
       <span id="b-brains" class="badge warn">Brains: Standby</span>
     </div>
   </div>
@@ -357,6 +373,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           <div class="fs-bar">
             <div class="fs-group">
               <span id="fs-status" class="badge live">LIVE</span>
+              <span id="fs-temp-out" class="badge temp-mild">Out 21°C / 70°F</span>
+              <span id="fs-temp-in" class="badge temp-warm">Cabin 26°C / 79°F</span>
               <span id="fs-avatar" class="badge">Standing</span>
             </div>
             <div class="fs-group" id="fs-cam-group">
@@ -431,6 +449,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <button data-tod="sunset">Sunset</button>
         <button data-tod="night">Night</button>
         <input id="tod-slider" type="range" min="0" max="1" step="0.01" value="0.48" title="Time of Day Phase" />
+        <button id="btn-cycle" type="button" title="Day/Night Cycle Length">Cycle: 15m</button>
       </div>
 
       <div class="row" id="wx-row">
@@ -468,6 +487,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const todSlider = document.getElementById('tod-slider');
   const btnDoor = document.getElementById('btn-door');
   const btnPause = document.getElementById('btn-pause');
+  const btnCycle = document.getElementById('btn-cycle');
   const btnKneel = document.getElementById('btn-kneel');
   const btnWave = document.getElementById('btn-wave');
   const vpHint = document.getElementById('vp-hint');
@@ -671,6 +691,12 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     });
   });
   btnDoor.addEventListener('click', toggleDoor);
+  const cycleOpts = [900, 300, 120];
+  let cycleIdx = 0;
+  btnCycle.addEventListener('click', () => {
+    cycleIdx = (cycleIdx + 1) % cycleOpts.length;
+    sendControl({ day_length_sec: cycleOpts[cycleIdx] });
+  });
   btnPause.addEventListener('click', () => {
     statePaused = !statePaused;
     sendControl({ paused: statePaused });
@@ -697,8 +723,17 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById('b-fps').textContent = (s.fps ?? 0).toFixed(1) + ' FPS';
       document.getElementById('b-vram').textContent = 'VRAM ' + Math.round(s.vram_used_mb || 0) + ' MiB';
       const wx = s.weather || {};
-      document.getElementById('b-weather').textContent =
-        (wx.weather || 'clear').toUpperCase() + ' · ' + (wx.outdoor_temp_c ?? 21) + '°C';
+      const tempClass = (c) => c < 10 ? 'temp-cold' : (c < 17 ? 'temp-cool' : (c < 24 ? 'temp-mild' : 'temp-warm'));
+      const toF = (c) => Math.round(c * 9 / 5 + 32);
+      const tOut = (wx.outdoor_temp_c ?? 21.0);
+      const tIn = (wx.indoor_temp_c ?? 26.2);
+      document.getElementById('b-weather').textContent = (wx.weather || 'clear').toUpperCase();
+      const bTempOut = document.getElementById('b-temp-out');
+      bTempOut.textContent = `Out: ${tOut.toFixed(1)}°C (${toF(tOut)}°F)`;
+      bTempOut.className = `badge ${tempClass(tOut)}`;
+      const bTempIn = document.getElementById('b-temp-in');
+      bTempIn.textContent = `Cabin: ${tIn.toFixed(1)}°C (${toF(tIn)}°F)`;
+      bTempIn.className = `badge ${tempClass(tIn)}`;
       const bb = document.getElementById('b-brains');
       bb.textContent = s.brains_connected ? '4 Brains Live' : 'Brains: Standby';
       bb.className = s.brains_connected ? 'badge live' : 'badge warn';
@@ -727,9 +762,19 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         if (s.controls.time_of_day !== 'manual' && wx.phase !== undefined) {
           todSlider.value = wx.phase;
         }
+        if (s.controls.day_length_sec) {
+          const mins = Math.round(s.controls.day_length_sec / 60);
+          btnCycle.textContent = `Cycle: ${mins}m`;
+        }
       }
       document.getElementById('fs-status').textContent =
-        `${(s.fps ?? 0).toFixed(1)} FPS · ${(wx.weather || 'clear').toUpperCase()} · ${wx.outdoor_temp_c ?? 21}°C`;
+        `${(s.fps ?? 0).toFixed(1)} FPS · ${(wx.weather || 'clear').toUpperCase()}`;
+      const fsTempOut = document.getElementById('fs-temp-out');
+      fsTempOut.textContent = `Out ${Math.round(tOut)}°C / ${toF(tOut)}°F`;
+      fsTempOut.className = `badge ${tempClass(tOut)}`;
+      const fsTempIn = document.getElementById('fs-temp-in');
+      fsTempIn.textContent = `Cabin ${Math.round(tIn)}°C / ${toF(tIn)}°F`;
+      fsTempIn.className = `badge ${tempClass(tIn)}`;
       if (s.caregiver) {
         const cg = s.caregiver;
         const posTxt = `${cg.crouching ? 'Kneeling' : 'Standing'}${cg.inside_cabin ? ' · Cabin' : ''} (${cg.x}, ${cg.y})`;

@@ -318,10 +318,13 @@ class _EnvironmentRig:
         moon_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, weather.moon_elev))))
         if self.moon_prim.IsValid():
             ml = UsdLux.DistantLight(self.moon_prim)
-            ml.GetIntensityAttr().Set(max(0.0, weather.moon_elev) * 420.0)
+            moon_factor = max(0.28, weather.moon_elev) if weather.sun_elev < 0.0 else max(0.0, weather.moon_elev)
+            ml.GetIntensityAttr().Set(float(moon_factor * 1150.0))
+            ml.GetAngleAttr().Set(3.0)
+            ml.GetColorAttr().Set(Gf.Vec3f(0.72, 0.84, 1.0))
             if len(self._moon_ops) >= 2:
                 self._moon_ops[0].Set(float((az_deg + 180.0) % 360.0))
-                self._moon_ops[1].Set(float(90.0 - max(10.0, moon_elev_deg)))
+                self._moon_ops[1].Set(float(90.0 - max(18.0, moon_elev_deg)))
         if self.moon_orb.IsValid():
             if weather.moon_elev > 0.04 and len(self._orb_ops) >= 1:
                 rad = 52.0
@@ -359,11 +362,11 @@ class _EnvironmentRig:
                 if self._dome_ops:
                     self._dome_ops[0].Set(float((az_deg + 45.0) % 360.0))
             else:
-                # Readable blue-silver night sky fill via dikhololo_night_2k.hdr!
+                # Luminous moonlit night sky fill via dikhololo_night_2k.hdr!
                 dl.GetTextureFileAttr().Set(self.hdris["night"])
-                dl.GetIntensityAttr().Set(520.0)
-                dl.GetColorAttr().Set(Gf.Vec3f(0.72, 0.82, 1.0))
-                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.28)
+                dl.GetIntensityAttr().Set(1150.0)
+                dl.GetColorAttr().Set(Gf.Vec3f(0.76, 0.86, 1.0))
+                self.settings.set_float("/rtx/fog/fogColorIntensity", 0.24)
                 if self._dome_ops:
                     self._dome_ops[0].Set(float((az_deg + 90.0) % 360.0))
 
@@ -376,11 +379,14 @@ class _EnvironmentRig:
         # Hearth fire & Porch lantern flicker
         flicker = 1.0 + 0.14 * math.sin(tick * 0.45) + 0.07 * math.sin(tick * 1.13)
         if self.hearth_light.IsValid():
-            UsdLux.SphereLight(self.hearth_light).GetIntensityAttr().Set(24000.0 * flicker)
+            h_base = 24000.0 if weather.sun_elev > 0.05 else 36000.0
+            UsdLux.SphereLight(self.hearth_light).GetIntensityAttr().Set(h_base * flicker)
         if self.lantern_light.IsValid():
             l_flicker = 1.0 + 0.08 * math.sin(tick * 0.72 + 1.1)
-            base_l = 200.0 if weather.sun_elev > 0.28 else (45000.0 if weather.sun_elev > -0.05 else 85000.0)
-            UsdLux.SphereLight(self.lantern_light).GetIntensityAttr().Set(base_l * l_flicker)
+            base_l = 200.0 if weather.sun_elev > 0.28 else (90000.0 if weather.sun_elev > -0.05 else 190000.0)
+            l_sp = UsdLux.SphereLight(self.lantern_light)
+            l_sp.GetIntensityAttr().Set(base_l * l_flicker)
+            l_sp.GetColorTemperatureAttr().Set(2300.0)
 
         # Dual role for existing 3 RectLights (ZERO extra lights!): daytime sky bounce vs. night hearth GI
         for fill_prim, base_int, tag in self.daylight_fills:
@@ -392,17 +398,17 @@ class _EnvironmentRig:
                 rl.GetIntensityAttr().Set(base_int * scale)
                 rl.GetColorAttr().Set(Gf.Vec3f(*col))
             elif weather.sun_elev > -0.05:
-                rl.GetIntensityAttr().Set(base_int * 0.28)
-                rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.68, 0.42))
+                rl.GetIntensityAttr().Set(base_int * 0.36)
+                rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.70, 0.44))
             else:
                 if tag in ("south", "north"):
-                    # Warm indirect hearth bounce illuminating walls, ceiling & Luna!
-                    rl.GetIntensityAttr().Set(950.0 * flicker)
-                    rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.52, 0.22))
+                    # Warm indirect hearth bounce illuminating walls, ceiling, pet-door & troop!
+                    rl.GetIntensityAttr().Set(2400.0 * flicker)
+                    rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.62, 0.30))
                 else:
-                    # Subtle cool moonlight rim near East window
-                    rl.GetIntensityAttr().Set(180.0)
-                    rl.GetColorAttr().Set(Gf.Vec3f(0.48, 0.68, 1.0))
+                    # Crisp cool moonlight spill near East window & doorway
+                    rl.GetIntensityAttr().Set(550.0)
+                    rl.GetColorAttr().Set(Gf.Vec3f(0.56, 0.74, 1.0))
 
         # Real-time dual-layer flowing stream (MDL normal scroll + 1,067-vert waves & analytical normals)
         if self.water_mdl_prim.IsValid():
@@ -1326,7 +1332,7 @@ def run_s5_portal(
     p_t = p_xf.AddTranslateOp()
     p_o = p_xf.AddOrientOp()
 
-    portal_rp = rep.create.render_product("/World/Cameras/PortalCam", (1024, 576))
+    portal_rp = rep.create.render_product("/World/Cameras/PortalCam", (1920, 1080))
     portal_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     portal_annot.attach([portal_rp])
 
@@ -1467,6 +1473,7 @@ def run_s5_portal(
     phase = 0.45
     last_brain_ts = 0.0
     last_fps_ts = time.perf_counter()
+    last_phase_ts = time.perf_counter()
     fps_count = 0
     fps_ema = 0.0
     vram_mb = _gpu_vram_used_mb()
@@ -1487,7 +1494,10 @@ def run_s5_portal(
             move_delta = bridge.consume_move_delta()
             paused = bool(controls.get("paused", False))
 
-            # Time of day & weather overrides from browser UI
+            # True wall-clock day/night cycle (default 900 s = 15 real minutes per 24h!)
+            now_phase_ts = time.perf_counter()
+            dt_wall = max(0.0, min(0.5, now_phase_ts - last_phase_ts))
+            last_phase_ts = now_phase_ts
             tod_mode = str(controls.get("time_of_day", "auto"))
             if tod_mode == "day":
                 phase = 0.48
@@ -1498,12 +1508,25 @@ def run_s5_portal(
             elif tod_mode == "manual":
                 phase = float(controls.get("time_phase", phase)) % 1.0
             elif not paused:
-                phase = (phase + 0.00028) % 1.0
+                day_len_s = max(30.0, float(controls.get("day_length_sec", 900.0)))
+                phase = (phase + dt_wall / day_len_s) % 1.0
 
             w_mode = str(controls.get("weather_mode", "auto"))
             w_override = None if w_mode == "auto" else w_mode
             p_override = 0.85 if w_mode in ("rain", "snow") else (0.0 if w_mode == "clear" else None)
-            w = circadian_weather_state(phase, weather_override=w_override, precip_override=p_override)
+            base_out = 13.0 + 9.0 * (-math.cos(2.0 * math.pi * phase))
+            if w_mode == "snow":
+                t_override: float | None = min(1.0, base_out - 15.0)
+            elif w_mode == "rain":
+                t_override = base_out - 4.0
+            else:
+                t_override = None
+            w = circadian_weather_state(
+                phase,
+                weather_override=w_override,
+                precip_override=p_override,
+                outdoor_temp_override=t_override,
+            )
 
             if not paused:
                 if w.weather == "rain":
@@ -1524,6 +1547,11 @@ def run_s5_portal(
             door_open = bool(controls.get("human_door_open", False)) or bool(driver.caregiver_near_human_door)
             env_rig.set_human_door(1.0 if door_open else 0.0)
             driver.human_door_open = door_open
+            hx, hy, hz = sensors.hearth_pos
+            d2_cabin = (-3.15 - hx) ** 2 + (0.0 - hy) ** 2 + (0.35 - hz) ** 2
+            hearth_cabin = 12.0 / (1.0 + 0.65 * d2_cabin)
+            draft_cool = 2.4 * max(0.0, (22.0 - w.outdoor_temp_c) / 22.0) if door_open else 0.0
+            indoor_temp_c = round(float(w.indoor_base_temp_c + hearth_cabin - draft_cool), 1)
             env_rig.apply(w, outdoor_wet, tick=tick, step_precip=not paused)
             _update_portal_cam(controls, move_delta)
 
@@ -1659,6 +1687,7 @@ def run_s5_portal(
                         "phase": round(w.phase, 4),
                         "sun_elev": round(w.sun_elev, 4),
                         "outdoor_temp_c": round(w.outdoor_temp_c, 2),
+                        "indoor_temp_c": indoor_temp_c,
                         "weather": w.weather,
                         "raining": w.weather == "rain",
                         "snowing": w.weather == "snow",
@@ -1677,7 +1706,7 @@ def run_s5_portal(
 
             brains_live = (now - last_brain_ts) < 3.0 if last_brain_ts > 0.0 else False
             bridge.update_media(
-                frame_jpg=_encode_jpeg_bytes(vis_rgb, quality=82),
+                frame_jpg=_encode_jpeg_bytes(vis_rgb, quality=90),
                 eyes_jpg=_encode_jpeg_bytes(_stitch_eyes_strip(eyes), quality=88),
                 telemetry={
                     "engine": f"NVIDIA Isaac Sim {isaac_ver}",
@@ -1690,6 +1719,7 @@ def run_s5_portal(
                         "sun_elev": round(w.sun_elev, 3),
                         "weather": w.weather,
                         "outdoor_temp_c": round(w.outdoor_temp_c, 1),
+                        "indoor_temp_c": indoor_temp_c,
                         "cct_kelvin": round(w.cct_kelvin, 0),
                     },
                     "caregiver": {

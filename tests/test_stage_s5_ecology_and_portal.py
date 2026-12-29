@@ -88,6 +88,9 @@ def test_s5_03_portal_http_server_api() -> None:
             html = r.read().decode("utf-8")
             assert "setPointerCapture" in html
             assert "Holofield Sanctuary" in html
+            assert "b-temp-out" in html
+            assert "b-temp-in" in html
+            assert "btn-cycle" in html
 
         for media_path in ("/frame.jpg", "/eyes.jpg"):
             with urllib.request.urlopen(f"{base}{media_path}", timeout=5) as r:
@@ -104,6 +107,7 @@ def test_s5_03_portal_http_server_api() -> None:
                 "time_of_day": "sunset",
                 "human_door_open": True,
                 "paused": True,
+                "day_length_sec": 300,
             }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -116,11 +120,13 @@ def test_s5_03_portal_http_server_api() -> None:
         with urllib.request.urlopen(f"{base}/api/state", timeout=5) as r:
             assert r.status == 200
             state = json.loads(r.read().decode("utf-8"))
+            assert "indoor_temp_c" in state["weather"]
             ctrl = state["controls"]
             assert ctrl["camera_mode"] == "stream"
             assert ctrl["weather_mode"] == "rain"
             assert ctrl["time_of_day"] == "sunset"
             assert ctrl["human_door_open"] is True
             assert ctrl["paused"] is True
+            assert ctrl["day_length_sec"] == 300.0
     finally:
         srv.close()

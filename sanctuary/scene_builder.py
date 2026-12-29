@@ -918,7 +918,7 @@ def _build_stream(
     # Tessellated 96x10 animated wave WaterSurface (1,067 verts, doNotCastShadows=True!)
     segs_y = 96
     segs_x = 10
-    w_half = 0.86
+    w_half = 0.94
     w_pts: list[Gf.Vec3f] = []
     w_nrms: list[Gf.Vec3f] = []
     w_uvs: list[Gf.Vec2f] = []
@@ -996,6 +996,8 @@ def _build_stream(
         fpv.Set(fuv)
         _bind_mat(fm.GetPrim(), foam_mat)
         _no_shadow(fm.GetPrim())
+        # Hide flat un-rippled quad patches so OmniGlass waves run seamlessly bank-to-bank
+        UsdGeom.Imageable(fm.GetPrim()).MakeInvisible()
 
     # Downstream wake eddies behind stepping stones + riffle edges beside boulders
     stone_wakes = [
