@@ -116,6 +116,16 @@ def check(assets):
         assert abs(slip).max() < 0.35
         print(f"Walk {side} max midstance relative slip {abs(slip).max():.3f} mm/frame")
 
+    drink = sample("drink_lap")
+    for side in ("L", "R"):
+        # Follow the same loaded vertex through the glance and return.
+        paw = drink[side + "F"]
+        pad = paw[:, paw[0, :, 2].argmin()]
+        drift = np.linalg.norm(np.ptp(pad[:, :2], axis=0))
+        assert drift < 0.35
+        assert np.max(abs(height(drink, side + "F"))) < 1
+        print(f"Drinking {side} pad travel bounds {drift:.3f} mm")
+
     hop = sample("leap_hop")
     for side in ("L", "R"):
         hind = hop[side + "H"]

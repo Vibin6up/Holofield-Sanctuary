@@ -180,7 +180,7 @@ def curve(t, *knots):
     return knots[-1][1]
 
 
-def support_paw(p, side, s, location, pitch, spread, curl, pole):
+def support_paw(p, side, s, location, pitch, spread, curl, pole, plant=False):
     """Roll around the central claw instead of resting on the thumb tip."""
     _, y, z = location
     load = 1 - ramp(z, 0.0315, 0.045)
@@ -191,13 +191,17 @@ def support_paw(p, side, s, location, pitch, spread, curl, pole):
     pos = Vector(location)
     # Resolve wrist orientation again after shifting the target. The
     # forearm frame can change when the wrist approaches its joint limit.
-    for _ in range(3):
+    for _ in range(16 if plant else 3):
         paw(p, side, s, True, pos, pitch, spread, curl, pole)
         p.put("thumb" + side, turn(y=s * (10 * load - 3 * (1 - load))))
         if not load:
             break
         contact = p.point("fingers" + side, tip)
         offset = contact - p.pos["hand" + side]
+        if plant:
+            # Keep the pad centered even at the wrist cone during the drinking glance.
+            pos += Vector((s * 0.068, y + 0.035, 0)) - contact
+            continue
         pos.y = y + load * (0.035 - offset.y)
         pos.z = z - load * (0.0311 + offset.z)
 
@@ -374,6 +378,7 @@ def four_feet(bones, name, t):
             8 - (5 * al if stride else 0),
             fingers,
             -22 if crawl else -15,
+            plant=drink,
         )
     tail(
         p,
@@ -812,7 +817,7 @@ def caregiver(bones, name, t):
             )
             if wave_arm:
                 # Wave from the wrist with the palm out and the elbow leading.
-                greeting = turn(y=19 * swing) @ turn(164, 0, -75 - 6 * swing**2)
+                greeting = turn(y=19 * swing) @ turn(164 + 4 * follow, 0, -96 - 8 * swing)
                 wrist = wrist.slerp(greeting, 0.86 * wave_arm * (1 - 0.46 * ramp(t, 0.715, 0.94)))
             p.put("hand" + side, wrist, True)
         bend = 14 - 3 * s if kneel else 16 + 2 * s
