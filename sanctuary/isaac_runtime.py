@@ -1351,6 +1351,9 @@ def run_s4_tcp_server(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=None,
+                        outdoor_temp_c=float(w.outdoor_temp_c),
+                        coat_wet=float(coat_wet[idx]),
+                        sun_elev=float(w.sun_elev),
                         leap=leap_c,
                         interact=interact_c,
                         climb_vert=climb_c,
@@ -1393,6 +1396,9 @@ def run_s4_tcp_server(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=deltas,
+                        outdoor_temp_c=float(w.outdoor_temp_c),
+                        coat_wet=float(coat_wet[idx]),
+                        sun_elev=float(w.sun_elev),
                         dt=dt,
                     )
                 expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)

@@ -108,6 +108,8 @@ class AgentKinematics:
     eating_timer: float = 0.0
     drinking_timer: float = 0.0
     groom_timer: float = 0.0
+    groom_cooldown_s: float = 0.0
+    groom_blocked: bool = False
     groom_role: str = ""
     groom_partner: str = ""
     call_timer: float = 0.0
@@ -1002,6 +1004,26 @@ class UsdSkelTroopDriver:
             rt.Set(Gf.Vec3d(0.018, float(ey), float(ez)))
             rr.Set(_look_quat_local(ag.head_yaw + ag.vergence_rad, ag.head_pitch))
 
+    def _end_grooming(self, ag: AgentKinematics) -> None:
+        """Release both roles, including when only one partner needs to move."""
+        partner = self.agents.get(ag.groom_partner)
+        for member in (ag, partner):
+            if member is None or (member is not ag and member.groom_partner != ag.name):
+                continue
+            member.groom_timer = 0.0
+            member.groom_role = ""
+            member.groom_partner = ""
+            member.groom_cooldown_s = 18.0
+
+    @staticmethod
+    def _can_groom(ag: AgentKinematics) -> bool:
+        return (
+            not ag.groom_blocked and ag.groom_cooldown_s <= 0.0 and ag.groom_timer <= 0.0
+            and ag.eating_timer <= 0.0 and ag.drinking_timer <= 0.0 and not ag.sleeping
+            and ag.grounded and ag.leap_timer <= 0.0 and not ag.climbing and not ag.arboreal_mode
+            and not ag.at_pet_door and not ag.in_bush and math.hypot(*ag.vel_xyz[:2]) < 0.08
+        )
+
     def step_agent(
         self,
         name: str,
@@ -1034,6 +1056,23 @@ class UsdSkelTroopDriver:
             "climb_vert": float(climb_vert),
             "call_cmd": str(call_cmd or ""),
         }
+        in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
+        assist_on = self.instinct_assist >= 0.5
+        night = sun_elev <= -0.05
+        needs_shelter = not in_cabin and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or night)
+        wants_shelter = assist_on and needs_shelter
+        # Discovery mode still lets brains choose the route. In either mode,
+        # do not immobilize a cold animal or override an active movement command.
+        ag.groom_blocked = (
+            night or needs_shelter or math.hypot(fwd, strafe) > 0.12
+            or leap > 0.25 or abs(climb_vert) > 0.2 or abs(interact) > 0.5
+        )
+        ag.groom_cooldown_s = max(0.0, ag.groom_cooldown_s - dt)
+        if ag.groom_timer > 0.0 or ag.groom_role:
+            ag.groom_timer -= dt
+            if ag.groom_timer <= 1e-6 or ag.groom_blocked or ag.sleeping:
+                self._end_grooming(ag)
+
         if not ag.sleeping:
             yaw_scale = 0.2 if (ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0) else 1.0
             ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5 * yaw_scale
@@ -1049,10 +1088,6 @@ class UsdSkelTroopDriver:
         # Tick innate FAP timers
         ag.eating_timer = max(0.0, ag.eating_timer - dt)
         ag.drinking_timer = max(0.0, ag.drinking_timer - dt)
-        ag.groom_timer = max(0.0, ag.groom_timer - dt)
-        if ag.groom_timer <= 0.0:
-            ag.groom_role = ""
-            ag.groom_partner = ""
         ag.call_timer = max(0.0, ag.call_timer - dt)
         if ag.call_timer <= 0.0:
             ag.call_kind = ""
@@ -1062,9 +1097,6 @@ class UsdSkelTroopDriver:
             ag.leap_timer = max(0.0, ag.leap_timer - dt)
 
         old_x, old_y, old_z = ag.x, ag.y, ag.z
-        in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
-        assist_on = self.instinct_assist >= 0.5
-        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
 
         # ── Real 3D Arboreal Tree-Trunk & Branch Climbing ──
         if ag.arboreal_mode == "trunk" and 0 <= ag.arboreal_tree_idx < len(TREE_SPECS):
@@ -1205,8 +1237,6 @@ class UsdSkelTroopDriver:
             ag.indoor_dwell_s = 0.0
         ag.bush_dwell_s = (ag.bush_dwell_s + dt) if ag.in_bush else 0.0
 
-        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap (disabled when instinct_assist < 0.5)!
-        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
         # Symmetric daytime foraging exit instinct: warm sunny day & lingered indoors -> walk ALL the way out onto the porch!
         wants_forage_out = (
             assist_on
@@ -1540,13 +1570,13 @@ class UsdSkelTroopDriver:
         names = list(self.agents.keys())
         for i in range(len(names)):
             a = self.agents[names[i]]
-            if a.groom_timer > 0.0 or a.eating_timer > 0.0 or a.drinking_timer > 0.0:
+            if not self._can_groom(a):
                 continue
             for j in range(i + 1, len(names)):
                 b = self.agents[names[j]]
-                if b.groom_timer > 0.0 or b.eating_timer > 0.0 or b.drinking_timer > 0.0:
+                if not self._can_groom(b):
                     continue
-                if math.hypot(a.x - b.x, a.y - b.y) < 0.48:
+                if abs(a.z - b.z) < 0.10 and math.hypot(a.x - b.x, a.y - b.y) < 0.48:
                     # Pair exact distance & relative orientation for realistic groom_give / groom_receive contact
                     a.groom_timer = 3.0
                     a.groom_role = "groomer"
