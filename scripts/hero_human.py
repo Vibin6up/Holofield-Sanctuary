@@ -853,6 +853,22 @@ def build(arm, var, paint):
             v.x *= 1 - 0.06 * amount
             v.y *= 1 - 0.04 * amount
 
+        # Shape the shirt front, pockets and placket as one draped surface.
+        # Leave the sleeves, back, collar and fitted waist in their original positions.
+        if (
+            1230 < v.z < 1430
+            and v.y > 0
+            and any(key in ("spine_02", "chest", "upper_chest") for key in m.w[i])
+        ):
+            height = ease((v.z - 1230) / 100) * ease((1430 - v.z) / 95)
+            front = height * ease(v.y / 80)
+            fullness = exp(-(((abs(v.x) - 69) / 54) ** 2))
+            # Ease the center fold below the pocket flaps so the button
+            # strip bends gradually across the widest part of the shirt.
+            relief = exp(-((v.x / 30) ** 2) - ((v.z - 1325) / 28) ** 2)
+            v.y += front * (11 + 15 * fullness - 3.6 * relief)
+            v.x *= 1 + 0.046 * height * ease(v.y / 36)
+
     # Narrow each leg around its own centerline, fading out at seat and boot.
     for row in trouser_rows:
         center = sum((m.v[i] for i in row), Vector()) / len(row)
