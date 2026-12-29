@@ -349,7 +349,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.4</span></div>
+    <div class="brand">Holofield Sanctuary <span class="badge">v0.5.5</span></div>
     <div class="pills">
       <span id="b-engine" class="badge">Isaac Sim 6.3</span>
       <span id="b-fps" class="badge">0.0 FPS</span>

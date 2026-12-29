@@ -1472,6 +1472,7 @@ def run_s5_portal(
     tick = 0
     phase = 0.45
     last_brain_ts = 0.0
+    last_cmds: list[dict] = [{} for _ in TROOP_NAMES]
     last_fps_ts = time.perf_counter()
     last_phase_ts = time.perf_counter()
     fps_count = 0
@@ -1560,51 +1561,31 @@ def run_s5_portal(
             res_q = None
             try:
                 pkt, res_q = req_q.get_nowait()
+                last_cmds = list(pkt.commands)
                 last_brain_ts = time.perf_counter()
             except queue.Empty:
                 pass
 
-            if pkt is not None and not paused:
-                cmds = list(pkt.commands)
+            brains_live = (time.perf_counter() - last_brain_ts) < 2.5 if last_brain_ts > 0.0 else False
+            dt_sim = max(0.025, min(0.08, dt_wall)) if dt_wall > 1e-4 else 0.055
+
+            if not paused:
                 for idx, name in enumerate(TROOP_NAMES):
-                    cmd = cmds[idx] if idx < len(cmds) else {}
+                    cmd = last_cmds[idx] if (brains_live and idx < len(last_cmds)) else {}
                     fwd = float(cmd.get("fwd", 0.0))
                     strafe = float(cmd.get("strafe", 0.0))
                     b_dyaw = float(cmd.get("body_dyaw", 0.0))
                     h_dyaw = float(cmd.get("head_dyaw", 0.0))
                     h_pitch = float(cmd.get("head_pitch", 0.0))
                     z_fix = float(cmd.get("z_fix", 1.2))
-                    ne = float(cmd.get("ne", 0.25))
+                    ne = float(cmd.get("ne", 0.22))
                     da = float(cmd.get("da", 0.0))
                     sero = float(cmd.get("serotonin", 0.3))
                     pain = float(cmd.get("pain", 0.0))
                     hunger = float(cmd.get("hunger", 0.3))
-                    ag_prev = driver.agents[name]
 
-                    lp_phase = 1.0 - (ag_prev.leap_timer / max(1e-3, ag_prev.leap_duration)) if ag_prev.leap_timer > 0.0 else 0.0
-                    deltas = controllers[name].step(
-                        fwd_speed=fwd,
-                        strafe_speed=strafe,
-                        body_dyaw=b_dyaw,
-                        head_dyaw=h_dyaw,
-                        head_pitch=h_pitch,
-                        z_fix_m=z_fix,
-                        arousal_ne=ne,
-                        eating=(ag_prev.eating_timer > 0.0),
-                        drinking=(ag_prev.drinking_timer > 0.0),
-                        in_bush=ag_prev.in_bush,
-                        at_pet_door=ag_prev.at_pet_door,
-                        climbing=ag_prev.climbing,
-                        climb_pitch_rad=ag_prev.climb_pitch_rad,
-                        leaping=(ag_prev.leap_timer > 0.0),
-                        leap_phase=lp_phase,
-                        grooming_role=ag_prev.groom_role,
-                        calling_kind=ag_prev.call_kind,
-                        sleeping=ag_prev.sleeping,
-                        perched=ag_prev.perched,
-                        dt=dt,
-                    )
-                    driver.step_agent(
+                    # 1) Advance kinematics first (captures BOTH brain commands AND shelter instinct!)
+                    ag_now = driver.step_agent(
                         name,
                         fwd=fwd,
                         strafe=strafe,
@@ -1612,46 +1593,56 @@ def run_s5_portal(
                         head_yaw=controllers[name].state.head_yaw,
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
-                        joint_deltas=deltas,
-                        pelvis_dz=controllers[name].state.pelvis_dz,
-                        eye_local_xyz=controllers[name].state.eye_local_xyz,
-                        behavior_name=controllers[name].state.behavior.value,
+                        joint_deltas=None,
                         outdoor_temp_c=float(w.outdoor_temp_c),
                         coat_wet=float(coat_wet[idx]),
                         sun_elev=float(w.sun_elev),
-                        dt=dt,
+                        dt=dt_sim,
                     )
-                    expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
-                    apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
-                    last_actions[name] = controllers[name].state.behavior.value
-                driver.step_world_props(dt=dt)
-                last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
-                coat_wet = last_env["coat_wetness"]
-                body_temp = last_env["body_temp_c"]
-            elif not paused:
-                # Idle breathing, head-cocks, tail wave & innate FAPs stay alive even without brains!
-                for idx, name in enumerate(TROOP_NAMES):
-                    ag_prev = driver.agents[name]
+                    real_speed = math.hypot(ag_now.vel_xyz[0], ag_now.vel_xyz[1])
+
+                    # 2) Synthesize limb gait & FAP pose from realized speed + fresh contact state
+                    lp_phase = 1.0 - (ag_now.leap_timer / max(1e-3, ag_now.leap_duration)) if ag_now.leap_timer > 0.0 else 0.0
                     deltas = controllers[name].step(
-                        fwd_speed=0.0,
-                        arousal_ne=0.22,
-                        eating=(ag_prev.eating_timer > 0.0),
-                        drinking=(ag_prev.drinking_timer > 0.0),
-                        grooming_role=ag_prev.groom_role,
-                        calling_kind=ag_prev.call_kind,
-                        sleeping=ag_prev.sleeping,
-                        perched=ag_prev.perched,
-                        dt=dt,
+                        fwd_speed=real_speed,
+                        strafe_speed=0.0,
+                        body_dyaw=b_dyaw,
+                        head_dyaw=h_dyaw,
+                        head_pitch=h_pitch,
+                        z_fix_m=z_fix,
+                        arousal_ne=ne,
+                        eating=(ag_now.eating_timer > 0.0),
+                        drinking=(ag_now.drinking_timer > 0.0),
+                        in_bush=ag_now.in_bush,
+                        at_pet_door=ag_now.at_pet_door,
+                        climbing=ag_now.climbing,
+                        climb_pitch_rad=ag_now.climb_pitch_rad,
+                        leaping=(ag_now.leap_timer > 0.0),
+                        leap_phase=lp_phase,
+                        grooming_role=ag_now.groom_role,
+                        calling_kind=ag_now.call_kind,
+                        sleeping=ag_now.sleeping,
+                        perched=ag_now.perched,
+                        dt=dt_sim,
                     )
+
+                    # 3) Apply 40-bone UsdSkel pose & gaze-synced stereo eye cameras
                     driver.apply_pose(
-                        name, deltas,
+                        name,
+                        deltas,
                         pelvis_dz=controllers[name].state.pelvis_dz,
                         eye_local_xyz=controllers[name].state.eye_local_xyz,
+                        head_yaw=controllers[name].state.head_yaw,
+                        head_pitch=controllers[name].state.head_pitch,
+                        vergence_rad=controllers[name].state.vergence_rad,
                     )
-                    ag_prev.behavior = controllers[name].state.behavior.value
-                    last_actions[name] = ag_prev.behavior
-                driver.step_world_props(dt=dt)
-                last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt)
+                    ag_now.behavior = controllers[name].state.behavior.value
+                    last_actions[name] = ag_now.behavior
+                    if brains_live:
+                        expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
+                        apply_expression_weights(stage, f"/World/Troop/{name}", expr_w)
+                driver.step_world_props(dt=dt_sim)
+                last_env = sensors.step(driver.positions_array(), driver.down_speeds_array(), coat_wet, body_temp, w, dt=dt_sim)
                 coat_wet = last_env["coat_wetness"]
                 body_temp = last_env["body_temp_c"]
 

@@ -106,6 +106,21 @@ def test_s5_5_02_quadrupedal_fk_and_tail04_fix() -> None:
         w = max(-1.0, min(1.0, abs(float(dt_q[f"tail_0{seg}"][0]))))
         assert math.degrees(2.0 * math.acos(w)) < 65.0
 
+    # Verify crisp, unmistakable limb swing across a full walk cycle (>= 25 deg!)
+    ctrl3 = PrimateMotorController()
+    thigh_rx: list[float] = []
+    uarm_rx: list[float] = []
+    for _ in range(30):
+        dw = ctrl3.step(fwd_speed=0.25, dt=0.05)
+        for store, bone in ((thigh_rx, "thigh_L"), (uarm_rx, "upperarm_L")):
+            qw, qx, qy, qz = [float(c) for c in dw[bone]]
+            pitch = math.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+            store.append(math.degrees(pitch))
+    thigh_sweep = max(thigh_rx) - min(thigh_rx)
+    uarm_sweep = max(uarm_rx) - min(uarm_rx)
+    assert thigh_sweep >= 25.0, f"thigh_L walk sweep too small: {thigh_sweep:.1f} deg"
+    assert uarm_sweep >= 25.0, f"upperarm_L walk sweep too small: {uarm_sweep:.1f} deg"
+
 
 def test_s5_5_03_all_innate_faps_and_behaviors() -> None:
     ctrl = PrimateMotorController()

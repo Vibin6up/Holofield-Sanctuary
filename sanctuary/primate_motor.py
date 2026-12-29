@@ -422,7 +422,7 @@ class PrimateMotorController:
         self._phase_offset = float(phase_offset)
         self._cock_timer = 0.0
 
-    def _limb_swing_lift(self, phase: float, speed_norm: float, *, duty: float = 0.65, amp: float = 0.056) -> tuple[float, float]:
+    def _limb_swing_lift(self, phase: float, speed_norm: float, *, duty: float = 0.65, amp: float = 0.115) -> tuple[float, float]:
         p = phase % 1.0
         if p < duty:
             s = p / duty
@@ -431,7 +431,7 @@ class PrimateMotorController:
         else:
             s = (p - duty) / max(1e-4, 1.0 - duty)
             stride = (-0.5 + s) * amp * speed_norm
-            lift = math.sin(s * math.pi) * 0.040 * speed_norm
+            lift = math.sin(s * math.pi) * 0.048 * speed_norm
         return stride, lift
 
     def step(
@@ -461,7 +461,7 @@ class PrimateMotorController:
     ) -> dict[str, np.ndarray]:
         dt = max(1e-3, min(0.25, float(dt)))
         speed = math.hypot(float(fwd_speed), float(strafe_speed))
-        speed_norm = max(0.0, min(1.0, speed / 0.55))
+        speed_norm = max(0.0, min(1.0, speed / 0.32))
 
         behavior = _select_behavior_state(
             behavior_hint=behavior_hint,
@@ -575,15 +575,23 @@ class PrimateMotorController:
         elif behavior == BehaviorState.LEAP_HOP:
             spine_pump = -0.18 * math.sin(math.pi * max(0.0, min(1.0, leap_phase)))
         elif behavior == BehaviorState.QUADRUPED_WALK:
-            pelvis_bob = 0.006 * speed_norm * abs(math.sin(2.0 * math.pi * gp))
+            pelvis_bob = 0.011 * speed_norm * abs(math.sin(2.0 * math.pi * gp))
 
         self.state.pelvis_dz = float(b[13]) + pelvis_bob
         self.state.eye_local_xyz = (0.0, float(b[14]), float(b[15]))
 
         deltas: dict[str, np.ndarray] = {bn.name: _quat_identity() for bn in MARMOSET_BONES}
 
+        # Active swing amplitude by state
+        if behavior in (BehaviorState.QUADRUPED_WALK, BehaviorState.BOUND_GALLOP, BehaviorState.LOW_CRAWL_PETDOOR):
+            walk_sn = max(0.45, speed_norm) if behavior == BehaviorState.LOW_CRAWL_PETDOOR else speed_norm
+        elif behavior == BehaviorState.VERTICAL_CLIMB:
+            walk_sn = max(0.60, speed_norm)
+        else:
+            walk_sn = 0.0
+
         # Pelvis & Spine (axial yaw = ry, roll = rz, forward pitch = -rx!)
-        gait_lat = 0.10 * speed_norm * math.sin(2.0 * math.pi * gp) if behavior != BehaviorState.CURLED_SLEEP else 0.0
+        gait_lat = 0.15 * walk_sn * math.sin(2.0 * math.pi * gp) if behavior != BehaviorState.CURLED_SLEEP else 0.0
         pelvis_yaw = gait_lat
         pelvis_roll = 0.12 if behavior == BehaviorState.CURLED_SLEEP else 0.06 * gait_lat
         deltas["pelvis"] = quat_from_euler_xyz(float(b[0]) + 0.35 * spine_pump, pelvis_yaw, pelvis_roll)
@@ -591,27 +599,20 @@ class PrimateMotorController:
         deltas["spine_02"] = quat_from_euler_xyz(float(b[2]) + spine_pump + 0.02 * breath, -0.35 * pelvis_yaw, 0.06 if behavior == BehaviorState.CURLED_SLEEP else 0.0)
         deltas["chest"] = quat_from_euler_xyz(float(b[3]) + 0.5 * spine_pump + 0.025 * breath, -0.35 * pelvis_yaw, -0.03 * pelvis_roll)
 
-        # Active swing amplitude by state
-        if behavior in (BehaviorState.QUADRUPED_WALK, BehaviorState.BOUND_GALLOP, BehaviorState.LOW_CRAWL_PETDOOR):
-            walk_sn = max(0.28, speed_norm) if behavior == BehaviorState.LOW_CRAWL_PETDOOR else speed_norm
-        elif behavior == BehaviorState.VERTICAL_CLIMB:
-            walk_sn = max(0.55, speed_norm)
-        else:
-            walk_sn = 0.0
-
         # Hindlimbs (LH, RH)
         for key, hip_name, knee_name, foot_name, toe_name in (
             ("LH", "thigh_L", "shin_L", "foot_L", "toes_L"),
             ("RH", "thigh_R", "shin_R", "foot_R", "toes_R"),
         ):
             stride, lift = self._limb_swing_lift(gp + phases[key], walk_sn, duty=duty)
-            hip_swing = math.atan2(stride, 0.13) + 0.18 * (lift / 0.040)
-            knee_flex = -0.14 * walk_sn - 0.52 * (lift / 0.040)
+            lift_n = lift / 0.048
+            hip_swing = 1.55 * math.atan2(stride, 0.13) + 0.28 * lift_n
+            knee_flex = -0.18 * walk_sn - 0.68 * lift_n
             hip_abd = (0.30 if hip_name.endswith("_L") else -0.30) if behavior == BehaviorState.VERTICAL_CLIMB else 0.0
             deltas[hip_name] = quat_from_euler_xyz(float(b[6]) + hip_swing, 0.0, hip_abd)
             deltas[knee_name] = quat_from_axis_angle((1.0, 0.0, 0.0), float(b[7]) + knee_flex)
             deltas[foot_name] = quat_from_axis_angle((1.0, 0.0, 0.0), _clamp_rom_rad(foot_name, float(b[8]) - 0.5 * (hip_swing + knee_flex)))
-            toe_ang = 0.65 if behavior == BehaviorState.VERTICAL_CLIMB else (0.18 * (lift / 0.040) if walk_sn > 0.05 else 0.0)
+            toe_ang = 0.65 if behavior == BehaviorState.VERTICAL_CLIMB else (0.18 * lift_n if walk_sn > 0.05 else 0.0)
             deltas[toe_name] = quat_from_axis_angle((1.0, 0.0, 0.0), _clamp_rom_rad(toe_name, toe_ang))
 
         # Forelimbs (LF, RF) + innate door-push / grooming / eating overlays
@@ -621,14 +622,15 @@ class PrimateMotorController:
         ):
             sign = 1.0 if side == "L" else -1.0
             stride, lift = self._limb_swing_lift(gp + phases[key], walk_sn, duty=duty)
-            sh_add = math.atan2(stride, 0.115)
-            el_add = 0.36 * (lift / 0.040)
+            lift_n = lift / 0.048
+            sh_add = 1.55 * math.atan2(stride, 0.115) + 0.22 * lift_n
+            el_add = 0.55 * lift_n
 
             if at_pet_door and behavior == BehaviorState.LOW_CRAWL_PETDOOR:
                 # Alternating forehand push against hinged PetDoorFlap!
                 push_wave = max(0.0, math.sin(2.0 * math.pi * gp + (0.0 if side == "L" else math.pi)))
-                sh_add = 0.42 * push_wave
-                el_add = -0.18 * push_wave
+                sh_add = 0.62 * push_wave
+                el_add = -0.26 * push_wave
             elif behavior == BehaviorState.SOCIAL_GROOM and grooming_role != "recipient":
                 groom_wave = math.sin(self._cock_timer * 6.5 + (0.0 if side == "L" else math.pi))
                 sh_add = 0.16 * groom_wave

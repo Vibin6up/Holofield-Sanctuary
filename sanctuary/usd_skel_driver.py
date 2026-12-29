@@ -555,8 +555,17 @@ class UsdSkelTroopDriver:
         joint_deltas: dict[str, np.ndarray],
         pelvis_dz: float = 0.0,
         eye_local_xyz: tuple[float, float, float] = (0.0, 0.238, 0.191),
+        head_yaw: Optional[float] = None,
+        head_pitch: Optional[float] = None,
+        vergence_rad: Optional[float] = None,
     ) -> None:
         ag = self.agents[name]
+        if head_yaw is not None:
+            ag.head_yaw = float(head_yaw)
+        if head_pitch is not None:
+            ag.head_pitch = float(head_pitch)
+        if vergence_rad is not None:
+            ag.vergence_rad = float(vergence_rad)
         if name in self._skels:
             sh = self._skels[name]
             rot_out: list[Gf.Quatf] = []
@@ -596,7 +605,7 @@ class UsdSkelTroopDriver:
         head_yaw: float,
         head_pitch: float,
         vergence_rad: float,
-        joint_deltas: dict[str, np.ndarray],
+        joint_deltas: Optional[dict[str, np.ndarray]] = None,
         pelvis_dz: float = 0.0,
         eye_local_xyz: tuple[float, float, float] = (0.0, 0.238, 0.191),
         behavior_name: str = "",
@@ -717,7 +726,8 @@ class UsdSkelTroopDriver:
             t_op, r_op = self._roots[name]
             t_op.Set(Gf.Vec3d(ag.x, ag.y, ag.z))
             r_op.Set(math.degrees(ag.yaw_rad))
-        self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
+        if joint_deltas is not None:
+            self.apply_pose(name, joint_deltas, pelvis_dz=pelvis_dz, eye_local_xyz=eye_local_xyz)
         return ag
 
     def step_world_props(self, dt: float = 0.06) -> None:
