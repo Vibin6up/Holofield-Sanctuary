@@ -7,7 +7,7 @@
 #   ./scripts/sanctuary_ctl.sh status
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 CACHE_DIR="${REPO_ROOT}/.cache"
 PID_FILE="${CACHE_DIR}/portal.pid"
 LOG_FILE="${CACHE_DIR}/portal.log"
