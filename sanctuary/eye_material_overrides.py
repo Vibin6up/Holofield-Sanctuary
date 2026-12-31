@@ -17,13 +17,9 @@ Separate from `fur_material_overrides.py`. Never modifies any hero `.usdc` or
 texture file on disk — all changes apply strictly in memory on the composed
 USD stage and are cleanly reversible via `revert_*`.
 
-Translates Astra's Blender marmoset eye targets:
-  - Roughness: 0.177   - IOR: 1.216
-  - Coat:      0.032   - Coat roughness: 0.155
-  - Specular:  0.19
-into OmniPBR.mdl parameters that preserve warm brown/amber iris readability under
-both direct sunlight and shadowed brow ridges, with zero painted catchlights,
-zero glass-marble glare, and full preservation of independent eye articulation.
+The marmoset iris has a radial albedo map. Use a small non-emissive
+reflection lobe in RTX and a matching low clearcoat in USD Preview.
+The wet lid and the matte orbital rim have independent profiles.
 """
 from __future__ import annotations
 
@@ -57,16 +53,18 @@ class CoatMaterialProfile:
     albedo_brightness: float = 1.12
     bump_factor: float = 1.0
     flip_tangent_v: bool = True
+    face_gain: float = 1.30
+    face_lift: float = 0.012
 
 
 DEFAULT_EYE_PROFILES: dict[str, EyeMaterialProfile] = {
     "_iris": EyeMaterialProfile(
-        roughness=0.05,
-        specular_level=0.36,
-        ior=1.36,
-        albedo_brightness=1.32,
-        clearcoat=0.12,
-        clearcoat_roughness=0.04,
+        roughness=0.135,
+        specular_level=0.22,
+        ior=1.23,
+        albedo_brightness=1.44,
+        clearcoat=0.032,
+        clearcoat_roughness=0.155,
     ),
     "_waterline": EyeMaterialProfile(
         roughness=0.45,
@@ -343,7 +341,13 @@ def apply_coat_material_overrides(
         d_in = mdl_sh.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset)
         d_in.Set(Sdf.AssetPath(diff_p))
         d_in.GetAttr().SetColorSpace("sRGB")
-        _set_in(mdl_sh, "albedo_brightness", Sdf.ValueTypeNames.Float, float(profile.albedo_brightness))
+        # Lift the dark facial underfur in linear reflectance. Keep the nose,
+        # eye surround materials and the rest of the coat independently shaded.
+        face = key in ("_mask", "_muzzle")
+        brightness = profile.albedo_brightness * (profile.face_gain if face else 1.0)
+        _set_in(mdl_sh, "albedo_brightness", Sdf.ValueTypeNames.Float, float(brightness))
+        if face:
+            _set_in(mdl_sh, "albedo_add", Sdf.ValueTypeNames.Float, float(profile.face_lift))
         _set_in(mdl_sh, "diffuse_tint", Sdf.ValueTypeNames.Color3f, Gf.Vec3f(1.0, 1.0, 1.0))
 
         if rough_p:

@@ -338,3 +338,165 @@ def test_s7_06_four_cabin_sleeping_beds() -> None:
             sun_elev=-0.25, dt=0.06,
         )
         assert momo.sleeping is True, f"Bed at ({bx}, {by}) should trigger sleeping=True at night"
+
+
+def test_s7_07_climb_dismount_dry_bank_drinking_and_anchored_discovery_props() -> None:
+    from pxr import UsdGeom
+    from sanctuary.scene_builder import _stream_x
+
+    stage = Usd.Stage.Open(str(USDC_PATH))
+    assert stage is not None
+    driver = UsdSkelTroopDriver(stage)
+    disc = driver.discovery
+
+    # 1) Ground contact beside Tree_0 MUST NOT stick marmoset in climbing animation
+    momo = driver.agents["momo"]
+    momo.x, momo.y, momo.z = 1.30, 2.75, 0.0
+    momo.yaw_rad = 0.0
+    momo.arboreal_cooldown_s = 12.0
+    for _ in range(15):
+        driver.step_agent(
+            "momo", fwd=0.35, strafe=0.0, body_dyaw=0.0,
+            head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+            sun_elev=0.8, dt=0.06,
+        )
+        assert momo.climbing is False, "Walking beside Tree_0 on the ground must not latch climb_vertical"
+        assert momo.climb_pitch_rad == 0.0
+
+    # 2) Full trunk-to-ground dismount clears climbing and climb_pitch_rad
+    momo.x, momo.y, momo.z = 1.30, 2.75, 0.0
+    momo.yaw_rad = 0.0
+    momo.arboreal_cooldown_s = 0.0
+    saw_branch = False
+    for _ in range(520):
+        driver.step_agent(
+            "momo", fwd=0.40, strafe=0.0, body_dyaw=0.0,
+            head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+            sun_elev=0.8, dt=0.06,
+        )
+        if momo.arboreal_mode == "branch":
+            saw_branch = True
+        if saw_branch and momo.arboreal_mode == "":
+            break
+    assert saw_branch and momo.arboreal_mode == ""
+    assert momo.climbing is False
+    assert momo.climb_pitch_rad == 0.0
+
+    # 3) Stream hydro-barrier enforces dry shoreline (>= 1.00 m) & BirchFootlog bridges both banks
+    assert disc.footlog_half_len >= 1.05
+    sy_bar = -2.5
+    sx_bar = _stream_x(sy_bar)
+    rx, _, bumped, _, _ = driver._resolve_collisions("pip", sx_bar - 1.3, sy_bar, sx_bar, sy_bar)
+    assert bumped and abs(rx - sx_bar) >= 0.99, f"Agent entered water: dx={abs(rx - sx_bar):.3f}"
+
+    # 4) Dry-bank drinking triggers once, sets cooldown, and does NOT loop
+    pip = driver.agents["pip"]
+    pip.x, pip.y = _stream_x(2.2) - 1.05, 2.2
+    pip.z = driver._ground_z(pip.x, pip.y)
+    pip.drinks = 0
+    pip.drinking_timer = 0.0
+    pip.drink_cooldown_s = 0.0
+    pip.arboreal_cooldown_s = 20.0
+    driver.step_agent(
+        "pip", fwd=0.0, strafe=0.0, body_dyaw=0.0,
+        head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+        sun_elev=0.8, dt=0.06,
+    )
+    assert pip.drinks == 1 and pip.drinking_timer > 0.0
+    assert pip.drink_cooldown_s > 15.0
+    for _ in range(80):
+        driver.step_agent(
+            "pip", fwd=0.0, strafe=0.0, body_dyaw=0.0,
+            head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+            sun_elev=0.8, dt=0.06,
+        )
+    assert pip.drinks == 1, f"Drinking looped! drinks={pip.drinks}"
+    assert pip.drinking_timer == 0.0
+
+    # 5) Astra's grooming cooldown + nighttime interruption
+    kiki, luna = driver.agents["kiki"], driver.agents["luna"]
+    kiki.x, kiki.y, kiki.z = 0.5, 0.5, driver._ground_z(0.5, 0.5)
+    luna.x, luna.y, luna.z = 0.8, 0.5, driver._ground_z(0.8, 0.5)
+    kiki.groom_cooldown_s = 0.0
+    luna.groom_cooldown_s = 0.0
+    kiki.groom_blocked = False
+    luna.groom_blocked = False
+    driver.step_world_props(dt=0.06)
+    assert kiki.groom_role == "groomer" and luna.groom_role == "recipient"
+    driver.step_agent(
+        "kiki", fwd=0.0, strafe=0.0, body_dyaw=0.0,
+        head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+        sun_elev=-0.25, dt=0.06,
+    )
+    assert kiki.groom_timer == 0.0 and kiki.groom_role == ""
+    assert luna.groom_timer == 0.0 and luna.groom_role == ""
+    assert kiki.groom_cooldown_s >= 17.0 and luna.groom_cooldown_s >= 17.0
+
+    # 6) Anchored PulleyBasket ropes & CoopFeeder beams/cords/trays
+    for p in (
+        "/World/Discovery/PulleyBasket/Beam",
+        "/World/Discovery/PulleyBasket/TreeBrace",
+        "/World/Discovery/PulleyBasket/RopeTop",
+        "/World/Discovery/PulleyBasket/BasketRope",
+        "/World/Discovery/PulleyBasket/CounterweightRope",
+        "/World/Discovery/CoopFeeder/TopBeam",
+        "/World/Discovery/CoopFeeder/PullCord_0",
+        "/World/Discovery/CoopFeeder/PullCord_1",
+        "/World/Discovery/CoopFeeder/RewardTray_0",
+        "/World/Discovery/CoopFeeder/RewardTray_1",
+    ):
+        assert stage.GetPrimAtPath(p).IsValid(), f"Missing anchored prop prim: {p}"
+
+    assert disc._pulley_basket_rope_s is not None and disc._pulley_cw_rope_s is not None
+    b_scale0 = float(disc._pulley_basket_rope_s.Get()[2])
+    cw_scale0 = float(disc._pulley_cw_rope_s.Get()[2])
+    tx, ty = disc.pulley_toggle_xy
+    momo.x, momo.y, momo.z = tx, ty, 0.0
+    for _ in range(15):
+        disc.step(driver.agents, driver.caregiver, dt=0.06, instinct_assist=0.0, agent_inputs={"momo": {"interact": -0.9}})
+    b_scale1 = float(disc._pulley_basket_rope_s.Get()[2])
+    cw_scale1 = float(disc._pulley_cw_rope_s.Get()[2])
+    assert b_scale1 > b_scale0 + 0.25, f"BasketRope did not lengthen: {b_scale0:.3f} -> {b_scale1:.3f}"
+    assert cw_scale1 < cw_scale0 - 0.20, f"CounterweightRope did not shorten: {cw_scale0:.3f} -> {cw_scale1:.3f}"
+    assert UsdGeom.Mesh(stage.GetPrimAtPath("/World/Discovery/PulleyBasket/BasketRope/Cord")).GetPointsAttr().Get()
+
+
+def test_s7_08_cabin_exterior_plinth_clearance_and_shelter_routing() -> None:
+    stage = Usd.Stage.Open(str(USDC_PATH))
+    assert stage is not None
+    driver = UsdSkelTroopDriver(stage)
+
+    # 1) Exterior collision push-out keeps agents strictly outside stone foundation plinth + AGENT_RADIUS
+    rx, _, bumped, _, _ = driver._resolve_collisions("pip", -6.10, 0.0, -5.55, 0.0)
+    assert bumped and rx <= -5.82 + 1e-6, f"Clipped West plinth: x={rx:.3f}"
+    _, ry, bumped, _, _ = driver._resolve_collisions("pip", -3.50, 3.10, -3.50, 2.55)
+    assert bumped and ry >= 2.82 - 1e-6, f"Clipped North plinth: y={ry:.3f}"
+    _, ry, bumped, _, _ = driver._resolve_collisions("pip", -3.50, -3.10, -3.50, -2.55)
+    assert bumped and ry <= -2.82 + 1e-6, f"Clipped South plinth: y={ry:.3f}"
+
+    # 2) Shelter routing from North, South, and West exterior walls walks cleanly around corners into cabin
+    for label, sx, sy in (
+        ("north", -3.50, 3.05),
+        ("south", -3.50, -3.05),
+        ("west", -6.05, 0.20),
+    ):
+        momo = driver.agents["momo"]
+        momo.x, momo.y, momo.z = sx, sy, driver._ground_z(sx, sy)
+        momo.yaw_rad = 0.0
+        momo.eating_timer = 0.0
+        momo.groom_timer = 0.0
+        momo.drinking_timer = 0.0
+        momo.sleeping = False
+        momo.arboreal_mode = ""
+        momo.arboreal_cooldown_s = 30.0
+        entered = False
+        for _ in range(850):
+            driver.step_agent(
+                "momo", fwd=0.0, strafe=0.0, body_dyaw=0.0,
+                head_yaw=0.0, head_pitch=0.0, vergence_rad=0.03,
+                outdoor_temp_c=1.0, coat_wet=0.0, sun_elev=0.5, dt=0.06,
+            )
+            if -5.45 <= momo.x <= -1.55 and -2.45 <= momo.y <= 2.45:
+                entered = True
+                break
+        assert entered, f"Failed to route from {label} exterior wall into cabin; ended at ({momo.x:.2f}, {momo.y:.2f})"

@@ -572,8 +572,67 @@ def bake_water_foam_rgba(
     return out_path
 
 
+def bake_sisal(out_dir: Path, *, force: bool = False) -> dict[str, Path]:
+    """Periodic three-strand sisal, one circumference by 3.6 diameters."""
+    paths = {key: out_dir / f"sisal_v1_{key}.png" for key in ("diff", "nor", "rough", "ao")}
+    if not force and all(p.is_file() for p in paths.values()):
+        return paths
+
+    # File rows run downward while USD texture V increases upward.
+    h, w = 1024, 512
+    y, x = np.mgrid[:h, :w].astype(np.float32)
+    u, v = (x + 0.5) / w, 1 - (y + 0.5) / h
+    rng = np.random.default_rng(347)
+
+    def noise(x, y, nx, ny):
+        """Interpolated periodic noise in the moving frame of the yarn."""
+        grid = rng.normal(size=(ny, nx)).astype(np.float32)
+        x, y = x * nx, y * ny
+        ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
+        dx, dy = (x - ix).astype(np.float32), (y - iy).astype(np.float32)
+        lo = grid[iy % ny, ix % nx] * (1 - dx) + grid[iy % ny, (ix + 1) % nx] * dx
+        hi = grid[(iy + 1) % ny, ix % nx] * (1 - dx) + grid[(iy + 1) % ny, (ix + 1) % nx] * dx
+        return lo * (1 - dy) + hi * dy
+
+    strand = u - v + 0.003 * noise(u - v, v, 9, 7)
+    phase = np.cos(6 * np.pi * strand)
+    groove = ((1 - phase) * 0.5) ** 4
+    # The component yarns are countertwisted relative to the lay.
+    yarn = strand + 0.014 * np.sin(6 * np.pi * strand) + v / 3
+    # Each vertical tile shifts the fibre coordinates by 2/3 of a turn.
+    # Sample a three-period field so every octave joins at the UV seam.
+    yarn += 0.003 * noise(3 * yarn, v, 7, 13) + 0.002 * noise(3 * yarn, v, 21, 41)
+    ridges = (0.5 + 0.5 * np.cos(2 * np.pi * 30 * yarn)) ** 3
+    flax = noise(3 * yarn, v, 70, 23)
+    flecks = noise(3 * yarn, v, 118, 101)
+    tone = noise(strand, v, 14, 6)
+    fibers = 0.113 * flax + 0.069 * flecks + 0.049 * tone - 0.145 * ridges
+    tint = 1.02 - 0.31 * groove + fibers
+    rgb = tint[..., None] * np.array([0.78, 0.644, 0.451], dtype=np.float32)
+    rgb += np.maximum(0, flax - 1)[:, :, None] * [0.008, 0.018, 0.034]
+
+    # Scale derivatives by the physical texel aspect. Keep the deep channel
+    # narrow; the larger twist is already present in the rope silhouette.
+    height = -0.006 * groove - 0.0015 * ridges + 0.00065 * flax + 0.00018 * flecks
+    du = (np.roll(height, -1, 1) - np.roll(height, 1, 1)) * (w / 2)
+    dv = (np.roll(height, 1, 0) - np.roll(height, -1, 0)) * (h * np.pi / 7.2)
+    n = np.stack((-du, -dv, np.ones_like(du)), axis=-1)
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    maps = {
+        "diff": rgb,
+        "nor": n * 0.5 + 0.5,
+        "ao": 1 - 0.2 * groove - 0.06 * ridges,
+        "rough": 0.81 + 0.09 * groove - 0.035 * flax + 0.024 * flecks,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, values in maps.items():
+        Image.fromarray(np.rint(values.clip(0, 1) * 255).astype(np.uint8)).save(paths[name])
+    return paths
+
+
 def bake_all(dl_dir: Path = DL_DIR, out_dir: Path = TEX_OUT_DIR, *, force: bool = False) -> dict[str, Path]:
     res: dict[str, Path] = {}
+    res.update({f"sisal_{k}": v for k, v in bake_sisal(out_dir, force=force).items()})
     terr = bake_terrain_composite(dl_dir, out_dir, force=force)
     bark = bake_bark_moss_blend(dl_dir, out_dir, force=force)
     flame = bake_hearth_flame_card(out_dir, force=force)

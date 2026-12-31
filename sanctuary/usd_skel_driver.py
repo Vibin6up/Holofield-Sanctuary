@@ -107,7 +107,10 @@ class AgentKinematics:
     bumped: bool = False
     eating_timer: float = 0.0
     drinking_timer: float = 0.0
+    drink_cooldown_s: float = 0.0
     groom_timer: float = 0.0
+    groom_cooldown_s: float = 0.0
+    groom_blocked: bool = False
     groom_role: str = ""
     groom_partner: str = ""
     call_timer: float = 0.0
@@ -657,44 +660,44 @@ class UsdSkelTroopDriver:
 
         if in_east_door_tunnel:
             # Free bidirectional crossing straight through open pet/human doorway!
-            if new_x < -5.30:
-                new_x = -5.30
+            if new_x < -5.26:
+                new_x = -5.26
                 bumped = True
         elif was_inside:
-            # Clamp North/South/West walls strictly
-            if new_y < -2.32:
-                new_y = -2.32
+            # Clamp North/South/West walls strictly inside inner trim (prevent tail/body clipping)
+            if new_y < -2.26:
+                new_y = -2.26
                 bumped = True
-            elif new_y > 2.32:
-                new_y = 2.32
+            elif new_y > 2.26:
+                new_y = 2.26
                 bumped = True
-            if new_x < -5.30:
-                new_x = -5.30
+            if new_x < -5.26:
+                new_x = -5.26
                 bumped = True
             # East wall passable ONLY at open pet-door or open human door
             if new_x > -1.64 and not (in_pet_door or in_human_door):
                 new_x = -1.64
                 bumped = True
         else:
-            # Outside cabin: cannot enter [-5.64, -1.36] x [-2.64, 2.64] except through doorways
-            if -5.64 <= new_x <= -1.36 and -2.64 <= new_y <= 2.64:
+            # Outside cabin: keep clear of stone foundation plinth (-5.66, +-2.66) + AGENT_RADIUS (0.16)
+            if -5.82 <= new_x <= -1.32 and -2.82 <= new_y <= 2.82:
                 if (in_pet_door or in_human_door) and old_x >= -1.60:
                     pass  # clean entry through East wall doorway!
                 else:
                     # Push out along shortest escape edge
-                    dl = abs(new_x - (-5.64))
-                    dr = abs(-1.36 - new_x)
-                    db = abs(new_y - (-2.64))
-                    dn = abs(2.64 - new_y)
+                    dl = abs(new_x - (-5.82))
+                    dr = abs(-1.32 - new_x)
+                    db = abs(new_y - (-2.82))
+                    dn = abs(2.82 - new_y)
                     m = min(dl, dr, db, dn)
                     if m == dl:
-                        new_x = -5.64
+                        new_x = -5.82
                     elif m == dr:
-                        new_x = -1.36
+                        new_x = -1.32
                     elif m == db:
-                        new_y = -2.64
+                        new_y = -2.82
                     else:
-                        new_y = 2.64
+                        new_y = 2.82
                     bumped = True
 
         # 3) Solid cabin interior AABBs (Hearth firebox & FirewoodStack)
@@ -726,13 +729,14 @@ class UsdSkelTroopDriver:
 
         # 5) Deep stream hydro-barrier (unless safely crossing SteppingStone_0..3 or BirchFootlog!)
         # Note: y=-2.5 always remains blocked because neither stones nor footlog span there.
+        # Keep agents on the true dry shoreline (|ds| >= 1.00 m, outside WaterSurface & 0.72 m soak zone).
         on_support = self.discovery.support_height_and_tilt(new_x, new_y)[0] is not None
         if self._on_stepping_stone(new_x, new_y) is None and not on_support:
             sx = _stream_x(new_y)
             ds = new_x - sx
-            if abs(ds) < 0.60:
+            if abs(ds) < 1.00:
                 side_s = -1.0 if (old_x - _stream_x(old_y)) <= 0.0 else 1.0
-                new_x = sx + side_s * 0.60
+                new_x = sx + side_s * 1.00
                 bumped = True
 
         # 6) Inter-marmoset personal space
@@ -1002,6 +1006,26 @@ class UsdSkelTroopDriver:
             rt.Set(Gf.Vec3d(0.018, float(ey), float(ez)))
             rr.Set(_look_quat_local(ag.head_yaw + ag.vergence_rad, ag.head_pitch))
 
+    def _end_grooming(self, ag: AgentKinematics) -> None:
+        """Release both roles, including when only one partner needs to move."""
+        partner = self.agents.get(ag.groom_partner)
+        for member in (ag, partner):
+            if member is None or (member is not ag and member.groom_partner != ag.name):
+                continue
+            member.groom_timer = 0.0
+            member.groom_role = ""
+            member.groom_partner = ""
+            member.groom_cooldown_s = 18.0
+
+    @staticmethod
+    def _can_groom(ag: AgentKinematics) -> bool:
+        return (
+            not ag.groom_blocked and ag.groom_cooldown_s <= 0.0 and ag.groom_timer <= 0.0
+            and ag.eating_timer <= 0.0 and ag.drinking_timer <= 0.0 and not ag.sleeping
+            and ag.grounded and ag.leap_timer <= 0.0 and not ag.climbing and not ag.arboreal_mode
+            and not ag.at_pet_door and not ag.in_bush and math.hypot(*ag.vel_xyz[:2]) < 0.08
+        )
+
     def step_agent(
         self,
         name: str,
@@ -1034,6 +1058,23 @@ class UsdSkelTroopDriver:
             "climb_vert": float(climb_vert),
             "call_cmd": str(call_cmd or ""),
         }
+        in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
+        assist_on = self.instinct_assist >= 0.5
+        night = sun_elev <= -0.05
+        needs_shelter = not in_cabin and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or night)
+        wants_shelter = assist_on and needs_shelter
+        # Discovery mode still lets brains choose the route. In either mode,
+        # do not immobilize a cold animal or override an active movement command.
+        ag.groom_blocked = (
+            night or needs_shelter or math.hypot(fwd, strafe) > 0.12
+            or leap > 0.25 or abs(climb_vert) > 0.2 or abs(interact) > 0.5
+        )
+        ag.groom_cooldown_s = max(0.0, ag.groom_cooldown_s - dt)
+        if ag.groom_timer > 0.0 or ag.groom_role:
+            ag.groom_timer -= dt
+            if ag.groom_timer <= 1e-6 or ag.groom_blocked or ag.sleeping:
+                self._end_grooming(ag)
+
         if not ag.sleeping:
             yaw_scale = 0.2 if (ag.eating_timer > 0.0 or ag.drinking_timer > 0.0 or ag.groom_timer > 0.0) else 1.0
             ag.yaw_rad += float(body_dyaw) * float(dt) * 2.5 * yaw_scale
@@ -1048,11 +1089,23 @@ class UsdSkelTroopDriver:
 
         # Tick innate FAP timers
         ag.eating_timer = max(0.0, ag.eating_timer - dt)
+        ag.drink_cooldown_s = max(0.0, ag.drink_cooldown_s - dt)
+        was_drinking = ag.drinking_timer > 0.0
         ag.drinking_timer = max(0.0, ag.drinking_timer - dt)
-        ag.groom_timer = max(0.0, ag.groom_timer - dt)
-        if ag.groom_timer <= 0.0:
-            ag.groom_role = ""
-            ag.groom_partner = ""
+        if was_drinking and (
+            ag.drinking_timer <= 0.0
+            or wants_shelter
+            or ag.sleeping
+            or leap > 0.25
+            or abs(climb_vert) > 0.2
+        ):
+            finished_drink = ag.drinking_timer <= 0.0 and not (wants_shelter or ag.sleeping)
+            ag.drinking_timer = 0.0
+            ag.drink_cooldown_s = max(ag.drink_cooldown_s, 22.0)
+            if finished_drink:
+                # Turn gently away from the stream edge so the animal doesn't stare back into the barrier
+                sx_away = ag.x - _stream_x(ag.y)
+                ag.yaw_rad = math.atan2(-(1.0 if sx_away >= 0.0 else -1.0), 0.35)
         ag.call_timer = max(0.0, ag.call_timer - dt)
         if ag.call_timer <= 0.0:
             ag.call_kind = ""
@@ -1062,9 +1115,6 @@ class UsdSkelTroopDriver:
             ag.leap_timer = max(0.0, ag.leap_timer - dt)
 
         old_x, old_y, old_z = ag.x, ag.y, ag.z
-        in_cabin = (-5.45 <= ag.x <= -1.55) and (-2.45 <= ag.y <= 2.45)
-        assist_on = self.instinct_assist >= 0.5
-        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
 
         # ── Real 3D Arboreal Tree-Trunk & Branch Climbing ──
         if ag.arboreal_mode == "trunk" and 0 <= ag.arboreal_tree_idx < len(TREE_SPECS):
@@ -1119,12 +1169,17 @@ class UsdSkelTroopDriver:
                 ag.arboreal_tree_idx = -1
                 ag.arboreal_branch_idx = -1
                 ag.climbing = False
+                ag.climb_pitch_rad = 0.0
                 ag.arboreal_cooldown_s = 12.0
                 ag.leap_timer = 0.25
-                dism_r = 0.40 * sc + AGENT_RADIUS + 0.20
-                ag.x = tx + math.cos(ag.arboreal_az) * dism_r
-                ag.y = ty + math.sin(ag.arboreal_az) * dism_r
+                dism_r = 0.40 * sc + AGENT_RADIUS + 0.22
+                tx_d = max(-6.85, min(6.85, tx + math.cos(ag.arboreal_az) * dism_r))
+                ty_d = max(-6.85, min(6.85, ty + math.sin(ag.arboreal_az) * dism_r))
+                rx_d, ry_d, _, _, _ = self._resolve_collisions(name, ag.x, ag.y, tx_d, ty_d)
+                ag.x, ag.y = rx_d, ry_d
                 ag.z = self._ground_z(ag.x, ag.y)
+                # Face away from the tree trunk so next forward step leaves the trunk cleanly
+                ag.yaw_rad = math.atan2(-math.cos(ag.arboreal_az), math.sin(ag.arboreal_az))
             if behavior_name:
                 ag.behavior = behavior_name
             if name in self._roots:
@@ -1164,6 +1219,7 @@ class UsdSkelTroopDriver:
             ag.in_bush = False
             ag.at_pet_door = False
             ag.climbing = False
+            ag.climb_pitch_rad = 0.0
             ag.perched = spd_3d < 0.05
             ag.sleeping = False
             ag.head_yaw = float(head_yaw)
@@ -1205,8 +1261,6 @@ class UsdSkelTroopDriver:
             ag.indoor_dwell_s = 0.0
         ag.bush_dwell_s = (ag.bush_dwell_s + dt) if ag.in_bush else 0.0
 
-        # Shelter instinct: cold/wet/night outside gently biases steering toward PetDoorFlap (disabled when instinct_assist < 0.5)!
-        wants_shelter = assist_on and (not in_cabin) and (outdoor_temp_c < 15.0 or coat_wet > 0.28 or sun_elev < -0.05)
         # Symmetric daytime foraging exit instinct: warm sunny day & lingered indoors -> walk ALL the way out onto the porch!
         wants_forage_out = (
             assist_on
@@ -1222,12 +1276,25 @@ class UsdSkelTroopDriver:
         eff_fwd = float(fwd)
         eff_strafe = float(strafe)
         if wants_shelter and ag.eating_timer <= 0.0 and ag.groom_timer <= 0.0:
-            to_door_x = -1.50 - ag.x
-            to_door_y = 0.0 - ag.y
-            tgt_yaw = math.atan2(-to_door_x, to_door_y)
+            door_y = 0.0
+            if self.human_door_open and abs(ag.y - (-1.27)) < abs(ag.y):
+                door_y = -1.27
+            if ag.x < -5.65 and abs(ag.y) < 3.00:
+                # Behind West wall -> walk around nearest West corner
+                wp_x, wp_y = -6.05, (3.10 if ag.y >= 0.0 else -3.10)
+            elif ag.x < -0.25 and abs(ag.y) >= 2.35:
+                # Along North/South exterior wall -> walk East clear of Bucket_0 & PorchPost_0
+                wp_x, wp_y = -0.05, (3.10 if ag.y >= 0.0 else -3.10)
+            elif abs(ag.y - door_y) > 0.25:
+                # East side -> align cleanly in front of doorway on porch before entering
+                wp_x, wp_y = -0.85, door_y
+            else:
+                # Aligned with doorway -> walk all the way inside cabin
+                wp_x, wp_y = -2.10, door_y
+            tgt_yaw = math.atan2(-(wp_x - ag.x), wp_y - ag.y)
             err = (tgt_yaw - ag.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
-            ag.yaw_rad += max(-0.08, min(0.08, err * 0.22))
-            eff_fwd = max(eff_fwd, 0.26)
+            ag.yaw_rad += max(-0.14, min(0.14, err * 0.35))
+            eff_fwd = max(eff_fwd, 0.30)
         elif wants_forage_out:
             exit_y = 0.0
             if self.human_door_open and abs(ag.y - (-1.27)) < abs(ag.y):
@@ -1365,11 +1432,16 @@ class UsdSkelTroopDriver:
         ag.vergence_rad = float(vergence_rad)
         ag.reward_pending = 0.0
 
-        # Climb detection (on ClimbingRamp_East or hugging Tree_0..2 bark near GumPatch)
+        # Climb detection (on ClimbingRamp_East only; real tree climbing is handled by arboreal_mode == "trunk")
         on_east_ramp = in_cabin and (-2.02 <= ag.x <= -1.62) and (0.42 <= ag.y < 0.88)
-        near_tree_climb = any(math.hypot(ag.x - tx, ag.y - ty) < tr + 0.26 and ag.eating_timer <= 0.0 for tx, ty, tr in TREE_TRUNKS)
-        ag.climbing = on_east_ramp or (near_tree_climb and abs(eff_fwd) > 0.12)
-        ag.climb_pitch_rad = 0.92 if on_east_ramp else 0.16
+        ag.climbing = (
+            on_east_ramp
+            and not ag.sleeping
+            and ag.eating_timer <= 0.0
+            and ag.drinking_timer <= 0.0
+            and ag.groom_timer <= 0.0
+        )
+        ag.climb_pitch_rad = 0.92 if ag.climbing else 0.0
 
         # Caregiver-tossed fruit treats (high reward + happy trill + held bite grip!)
         if ag.eating_timer <= 0.0 and ag.held_food is None:
@@ -1411,17 +1483,32 @@ class UsdSkelTroopDriver:
                     ag.fruits_eaten += 1
                     break
 
-        # Innate FAP #3: Stream-bank drinking (dry apron [0.60..0.96] outside deep bed!)
+        # Innate FAP #3: Stream-bank drinking (dry bank [0.98..1.24] outside water + cooldown to prevent loops!)
         ds_stream = abs(ag.x - _stream_x(ag.y))
-        if 0.60 <= ds_stream <= 0.96 and abs(ag.y) < 7.0 and ag.drinking_timer <= 0.0 and ag.eating_timer <= 0.0:
+        on_stone = self._on_stepping_stone(ag.x, ag.y) is not None
+        if (
+            0.98 <= ds_stream <= 1.24
+            and abs(ag.y) < 6.8
+            and not on_stone
+            and ag.drinking_timer <= 0.0
+            and ag.drink_cooldown_s <= 0.0
+            and ag.eating_timer <= 0.0
+            and ag.groom_timer <= 0.0
+            and not ag.sleeping
+            and not wants_shelter
+            and ag.grounded
+            and not ag.climbing
+            and ag.arboreal_mode == ""
+        ):
             ag.drinking_timer = 40.0 / 30.0
+            ag.drink_cooldown_s = 22.0
             ag.reward_pending += 0.25
             ag.drinks += 1
-            # Align mouth directly toward real water surface while forepaws stay planted on bank!
+            # Align mouth directly toward real water surface while forepaws stay planted on dry bank!
             sx_t = _stream_x(ag.y)
             ag.yaw_rad = math.atan2(-(sx_t - ag.x), 0.0)
             ag.head_yaw = 0.0
-        elif ag.drinking_timer > 0.0 and 0.55 <= ds_stream <= 1.05:
+        elif ag.drinking_timer > 0.0 and 0.92 <= ds_stream <= 1.32:
             sx_t = _stream_x(ag.y)
             ag.yaw_rad = math.atan2(-(sx_t - ag.x), 0.0)
 
@@ -1540,13 +1627,13 @@ class UsdSkelTroopDriver:
         names = list(self.agents.keys())
         for i in range(len(names)):
             a = self.agents[names[i]]
-            if a.groom_timer > 0.0 or a.eating_timer > 0.0 or a.drinking_timer > 0.0:
+            if not self._can_groom(a):
                 continue
             for j in range(i + 1, len(names)):
                 b = self.agents[names[j]]
-                if b.groom_timer > 0.0 or b.eating_timer > 0.0 or b.drinking_timer > 0.0:
+                if not self._can_groom(b):
                     continue
-                if math.hypot(a.x - b.x, a.y - b.y) < 0.48:
+                if abs(a.z - b.z) < 0.10 and math.hypot(a.x - b.x, a.y - b.y) < 0.48:
                     # Pair exact distance & relative orientation for realistic groom_give / groom_receive contact
                     a.groom_timer = 3.0
                     a.groom_role = "groomer"

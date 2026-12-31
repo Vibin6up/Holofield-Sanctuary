@@ -20,6 +20,7 @@ from pathlib import Path
 
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
+from sanctuary.cabin_surfaces import board_faces, sisal_rope, stopper
 from sanctuary.procedural_textures import bake_all
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -206,6 +207,7 @@ def _add_box_mesh(
     uv_flip_u: bool = False,
     uv_flip_v: bool = False,
     jitter_seed: int | None = None,
+    board_seed: int | None = None,
     world_uv: bool = False,
     no_shadow: bool = False,
 ) -> UsdGeom.Mesh:
@@ -235,6 +237,13 @@ def _add_box_mesh(
     indices: list[int] = []
     uvs: list[Gf.Vec2f] = []
     for f_idx, (a, b, c, d, su, sv, norm_ax) in enumerate(faces):
+        if f_idx == 1 and board_seed is not None:
+            for quad, texcoords in board_faces(center, size, board_seed):
+                counts.append(4)
+                indices.extend(range(len(pts), len(pts) + 4))
+                pts.extend(quad)
+                uvs.extend(Gf.Vec2f(*st) for st in texcoords)
+            continue
         base = len(pts)
         f_verts = [corners[v_idx] for v_idx in (a, b, c, d)]
         for v in f_verts:
@@ -798,6 +807,7 @@ def _add_catenary_tube(
     *,
     segs: int = 12,
     sides: int = 6,
+    sisal: bool = False,
 ) -> UsdGeom.Mesh:
     """Smooth drooping catenary rope/liana tube mesh with cylindrical UVs (no collider)."""
     a = Gf.Vec3f(*p0)
@@ -805,11 +815,17 @@ def _add_catenary_tube(
     chord = b - a
     length = max(float(chord.GetLength()), 1e-4)
 
+    if sisal:
+        # About six samples per strand crest along the run.
+        segs = math.ceil(math.hypot(length, 4 * sag) / (0.36 * radius))
     centers: list[Gf.Vec3f] = []
     for s in range(segs + 1):
         t = s / segs
         drop = 4.0 * t * (1.0 - t) * sag
         centers.append(a + chord * t + Gf.Vec3f(0.0, 0.0, -drop))
+
+    if sisal:
+        return sisal_rope(stage, path, centers, radius, mat)
 
     pts: list[Gf.Vec3f] = []
     for s in range(segs + 1):
@@ -1298,10 +1314,10 @@ def _build_cabin(
 ) -> None:
     UsdGeom.Xform.Define(stage, "/World/Cabin")
 
-    # Single seamless satin plank floor (zero longitudinal band seams!)
+    # One level collision surface, with separate texture coordinates per board.
     _add_box_mesh(
         stage, "/World/Cabin/Floor", (-3.50, 0.0, 0.02), (4.20, 5.20, 0.04),
-        wood_floor_mat, uv_per_meter=0.42, world_uv=True,
+        wood_floor_mat, uv_per_meter=0.42, world_uv=True, board_seed=617,
     )
 
     # Raised planked porch (z_top = 0.08), rim joist, 3 stone piers, step riser & 2 porch posts
@@ -1834,10 +1850,10 @@ def _build_cabin(
 
     _add_rug_box(stage, "/World/Cabin/HearthRug", (-3.65, 0.0, 0.044), (1.30, 1.75, 0.008), rug_mat)
 
-    _add_box_mesh(stage, "/World/Cabin/WindowPerch", (-1.78, 1.40, 0.72), (0.42, 1.18, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True)
+    _add_box_mesh(stage, "/World/Cabin/WindowPerch", (-1.78, 1.40, 0.72), (0.42, 1.18, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True, board_seed=618)
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_S", (-1.72, 0.92, 0.56), (0.30, 0.06, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/PerchBracket_N", (-1.72, 1.88, 0.56), (0.30, 0.06, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
-    _add_box_mesh(stage, "/World/Cabin/SouthWindowPerch", (-3.50, -2.20, 0.72), (1.96, 0.36, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True)
+    _add_box_mesh(stage, "/World/Cabin/SouthWindowPerch", (-3.50, -2.20, 0.72), (1.96, 0.36, 0.05), wood_floor_mat, uv_per_meter=0.7, world_uv=True, board_seed=619)
     _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_W", (-4.18, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
     _add_box_mesh(stage, "/World/Cabin/SouthPerchBracket_E", (-2.82, -2.24, 0.56), (0.06, 0.28, 0.28), wood_trim_in_mat, uv_per_meter=0.7, world_uv=True)
 
@@ -1875,17 +1891,14 @@ def _build_cabin(
     UsdGeom.Xform.Define(stage, "/World/Cabin/ClimbingRope")
     _add_catenary_tube(
         stage, "/World/Cabin/ClimbingRope/Span",
-        (-3.50, -1.40, 2.54), (-3.50, 1.40, 2.54), 0.52, 0.022, rope_mat, segs=16, sides=8,
+        (-3.50, -1.40, 2.54), (-3.50, 1.40, 2.54), 0.52, 0.022, rope_mat, sisal=True,
     )
     _add_catenary_tube(
         stage, "/World/Cabin/ClimbingRope/Drop",
-        (-2.95, 1.85, 2.54), (-2.95, 1.85, 1.25), 0.0, 0.020, rope_mat, segs=6, sides=8,
+        (-2.95, 1.85, 2.54), (-2.95, 1.85, 1.25), 0.0, 0.020, rope_mat, sisal=True,
     )
     for ki, kz in enumerate((1.42, 1.78, 2.14)):
-        knot = UsdGeom.Sphere.Define(stage, f"/World/Cabin/ClimbingRope/Knot_{ki}")
-        knot.CreateRadiusAttr(0.028)
-        UsdGeom.Xformable(knot.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(-2.95, 1.85, kz))
-        _bind_mat(knot.GetPrim(), rope_mat)
+        stopper(stage, f"/World/Cabin/ClimbingRope/Knot_{ki}", (-2.95, 1.85, kz), ki * 2.4, rope_mat)
 
     # Exterior storytelling: East eave gutter + downspout into Bucket_0, coir doormat & window planter
     UsdGeom.Xform.Define(stage, "/World/Cabin/EaveGutter")
@@ -2917,6 +2930,8 @@ def build_sanctuary_stage(out_path: Path) -> Path:
     )
     mat_rope = create_pbr_material(
         stage, "/World/Looks/SisalRopeMat",
+        albedo_path=baked["sisal_diff"], normal_path=baked["sisal_nor"],
+        rough_path=baked["sisal_rough"], ao_path=baked["sisal_ao"],
         base_color=(0.38, 0.28, 0.16), roughness=0.94,
     )
     mat_smoke = create_pbr_material(
@@ -3087,7 +3102,7 @@ def _build_discovery_props(
     bxf = UsdGeom.Xformable(bf.GetPrim())
     bxf.AddTranslateOp().Set(Gf.Vec3d(log_x, log_y, 0.015))
     bxf.AddRotateXOp().Set(0.0)
-    _add_uv_log_mesh(stage, "/World/Discovery/BirchFootlog/Log", 1.65, 0.075, birch_mat, sides=10)
+    _add_uv_log_mesh(stage, "/World/Discovery/BirchFootlog/Log", 2.24, 0.075, birch_mat, sides=10)
 
     # 3) Hinged-lid forage puzzle box on porch (-0.75, 0.45, 0.08)
     pbh = UsdGeom.Xform.Define(stage, "/World/Discovery/PuzzleBoxHinged")
@@ -3120,26 +3135,59 @@ def _build_discovery_props(
     pkx, pky, pkz = 2.05, 3.65, 2.35
     pb = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket")
     UsdGeom.Xformable(pb.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(pkx, pky, 0.0))
-    wheel = UsdGeom.Cylinder.Define(stage, "/World/Discovery/PulleyBasket/Wheel")
-    wheel.CreateHeightAttr(0.05)
-    wheel.CreateRadiusAttr(0.075)
-    wheel.CreateAxisAttr(UsdGeom.Tokens.x)
-    UsdGeom.Xformable(wheel.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, pkz))
-    _bind_mat(wheel.GetPrim(), walnut_mat)
+    _add_box_mesh(stage, "/World/Discovery/PulleyBasket/Beam", (0.0, -0.42, pkz + 0.08), (0.08, 0.98, 0.07), walnut_mat, collide=False)
+    _add_catenary_tube(
+        stage, "/World/Discovery/PulleyBasket/TreeBrace",
+        (0.0, -0.82, pkz + 0.08), (-0.68, -0.35, pkz - 0.06), 0.0, 0.028, walnut_mat, segs=6, sides=8,
+    )
+    for wname, wy, wr in (("Wheel", 0.0, 0.075), ("CounterweightWheel", -0.42, 0.06), ("GuideWheel", -0.85, 0.06)):
+        wheel = UsdGeom.Cylinder.Define(stage, f"/World/Discovery/PulleyBasket/{wname}")
+        wheel.CreateHeightAttr(0.05 if wname == "Wheel" else 0.045)
+        wheel.CreateRadiusAttr(wr)
+        wheel.CreateAxisAttr(UsdGeom.Tokens.x)
+        UsdGeom.Xformable(wheel.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, wy, pkz))
+        _bind_mat(wheel.GetPrim(), walnut_mat)
+    _add_catenary_tube(
+        stage, "/World/Discovery/PulleyBasket/RopeTop",
+        (0.0, 0.0, pkz + 0.04), (0.0, -0.85, pkz + 0.04), 0.0, 0.015, rope_mat, sisal=True,
+    )
     bask = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket/Basket")
     UsdGeom.Xformable(bask.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 1.45))
     _add_box_mesh(stage, "/World/Discovery/PulleyBasket/Basket/Tray", (0.0, 0.0, 0.0), (0.28, 0.28, 0.08), mat_ochre, collide=False)
+    for rname, rpos, rsize in (
+        ("RimN", (0.0, 0.128, 0.06), (0.28, 0.024, 0.04)),
+        ("RimS", (0.0, -0.128, 0.06), (0.28, 0.024, 0.04)),
+        ("RimE", (0.128, 0.0, 0.06), (0.024, 0.232, 0.04)),
+        ("RimW", (-0.128, 0.0, 0.06), (0.024, 0.232, 0.04)),
+    ):
+        _add_box_mesh(stage, f"/World/Discovery/PulleyBasket/Basket/{rname}", rpos, rsize, mat_cedar, collide=False)
+    for hi, (hx, hy) in enumerate(((-0.125, -0.125), (0.125, -0.125), (0.125, 0.125), (-0.125, 0.125))):
+        _add_catenary_tube(
+            stage, f"/World/Discovery/PulleyBasket/Basket/Harness_{hi}",
+            (hx, hy, 0.04), (0.0, 0.0, 0.24), 0.0, 0.008, rope_mat, sisal=True,
+        )
     bfruit = UsdGeom.Sphere.Define(stage, "/World/Discovery/PulleyBasket/Basket/Fruit")
     bfruit.CreateRadiusAttr(0.045)
     UsdGeom.Xformable(bfruit.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.075))
     _bind_mat(bfruit.GetPrim(), mat_crimson)
-    _add_catenary_tube(stage, "/World/Discovery/PulleyBasket/RopeDrop", (0.0, -0.85, pkz), (0.0, -0.85, 0.28), 0.0, 0.015, rope_mat, segs=4, sides=6)
+    br_xf = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket/BasketRope")
+    br_ops = UsdGeom.Xformable(br_xf.GetPrim())
+    br_ops.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, pkz))
+    br_ops.AddScaleOp().Set(Gf.Vec3f(1.0, 1.0, max(0.05, pkz - (1.45 + 0.24))))
+    _add_catenary_tube(stage, "/World/Discovery/PulleyBasket/BasketRope/Cord", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 0.0, 0.015, rope_mat, sisal=True)
+    _add_catenary_tube(stage, "/World/Discovery/PulleyBasket/RopeDrop", (0.0, -0.85, pkz), (0.0, -0.85, 0.28), 0.0, 0.015, rope_mat, sisal=True)
     tog = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket/PullToggle")
     UsdGeom.Xformable(tog.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, -0.85, 0.28))
     _add_box_mesh(stage, "/World/Discovery/PulleyBasket/PullToggle/Handle", (0.0, 0.0, 0.0), (0.14, 0.05, 0.05), mat_teal, collide=False)
+    cw_init_z = 2.05 - (1.45 - 0.18) * 0.85
     cw = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket/Counterweight")
-    UsdGeom.Xformable(cw.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, -0.42, 0.90))
+    UsdGeom.Xformable(cw.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, -0.42, cw_init_z))
     _add_box_mesh(stage, "/World/Discovery/PulleyBasket/Counterweight/Stone", (0.0, 0.0, 0.0), (0.12, 0.12, 0.12), stone_mat, collide=False)
+    cr_xf = UsdGeom.Xform.Define(stage, "/World/Discovery/PulleyBasket/CounterweightRope")
+    cr_ops = UsdGeom.Xformable(cr_xf.GetPrim())
+    cr_ops.AddTranslateOp().Set(Gf.Vec3d(0.0, -0.42, pkz))
+    cr_ops.AddScaleOp().Set(Gf.Vec3f(1.0, 1.0, max(0.05, pkz - (cw_init_z + 0.06))))
+    _add_catenary_tube(stage, "/World/Discovery/PulleyBasket/CounterweightRope/Cord", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 0.0, 0.014, rope_mat, sisal=True)
 
     # 6) Pushable cedar stepping blocks (StepBlock_0 in cabin below SouthWindowPerch, StepBlock_1 in yard) & RollLog_0
     for bi, (bx, by, bz) in enumerate((
@@ -3176,17 +3224,23 @@ def _build_discovery_props(
     UsdGeom.Xformable(cf.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(cfx, cfy, cfz))
     _add_box_mesh(stage, "/World/Discovery/CoopFeeder/PostL", (-0.48, 0.0, 0.34), (0.06, 0.06, 0.68), trim_mat, collide=False)
     _add_box_mesh(stage, "/World/Discovery/CoopFeeder/PostR", (0.48, 0.0, 0.34), (0.06, 0.06, 0.68), trim_mat, collide=False)
-    _add_box_mesh(stage, "/World/Discovery/CoopFeeder/Hopper", (0.0, 0.0, 0.68), (0.34, 0.22, 0.16), mat_cedar, collide=False)
+    _add_box_mesh(stage, "/World/Discovery/CoopFeeder/TopBeam", (0.0, 0.0, 0.64), (1.02, 0.08, 0.06), trim_mat, collide=False)
+    _add_box_mesh(stage, "/World/Discovery/CoopFeeder/Hopper", (0.0, 0.0, 0.75), (0.34, 0.22, 0.16), mat_cedar, collide=False)
     cbar = UsdGeom.Xform.Define(stage, "/World/Discovery/CoopFeeder/BalanceBar")
     cb_xf = UsdGeom.Xformable(cbar.GetPrim())
     cb_xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.56))
     cb_xf.AddRotateYOp().Set(0.0)
     _add_box_mesh(stage, "/World/Discovery/CoopFeeder/BalanceBar/Bar", (0.0, 0.0, 0.0), (1.02, 0.05, 0.04), mat_teal, collide=False)
     for ti, tx_off in enumerate((-0.45, 0.45)):
+        _add_catenary_tube(
+            stage, f"/World/Discovery/CoopFeeder/PullCord_{ti}",
+            (tx_off, 0.0, 0.56), (tx_off, 0.0, 0.28), 0.0, 0.012, rope_mat, sisal=True,
+        )
         _add_box_mesh(stage, f"/World/Discovery/CoopFeeder/Toggle_{ti}", (tx_off, 0.0, 0.24), (0.09, 0.09, 0.09), mat_ochre, collide=False)
+        _add_box_mesh(stage, f"/World/Discovery/CoopFeeder/RewardTray_{ti}", (tx_off * 0.7, 0.07, 0.62), (0.12, 0.13, 0.024), mat_cedar, collide=False)
         rf = UsdGeom.Sphere.Define(stage, f"/World/Discovery/CoopFeeder/RewardFruit_{ti}")
         rf.CreateRadiusAttr(0.042)
-        UsdGeom.Xformable(rf.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(tx_off * 0.7, 0.18, 0.58))
+        UsdGeom.Xformable(rf.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(tx_off * 0.7, 0.07, 0.674))
         _bind_mat(rf.GetPrim(), mat_crimson)
 
 

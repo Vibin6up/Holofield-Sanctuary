@@ -190,6 +190,17 @@ def _gpu_vram_used_mb() -> float:
     return _VRAM_SAMPLER.get()
 
 
+def _apply_character_materials(stage):
+    """Use the same reversible material stack in the viewer, rollouts and snapshots."""
+    from sanctuary.eye_material_overrides import apply_coat_material_overrides, apply_eye_material_overrides
+    from sanctuary.fur_material_overrides import apply_fur_material_overrides
+
+    fur = apply_fur_material_overrides(stage)
+    eyes = apply_eye_material_overrides(stage)
+    coat = apply_coat_material_overrides(stage)
+    return fur, eyes, coat
+
+
 def _configure_rtx_settings(settings) -> None:
     """Enable cutout opacity, crisp water reflections/refraction, DLSS Quality & distance fog."""
     settings.set_bool("/rtx/raytracing/fractionalCutoutOpacity", True)
@@ -477,11 +488,17 @@ class _EnvironmentRig:
         if sky_dirty:
             self._last_phase = float(weather.phase)
             self._last_weather = str(weather.weather)
+            # As the clear sun moves overhead, shift part of the direct light
+            # into sky fill to keep recessed eyes and muzzles out of deep shade.
+            # Ease in above the day boundary and preserve cloudy/low sun settings.
+            high_sun = min(1.0, max(0.0, (weather.sun_elev - 0.28) / 0.72))
+            fill = high_sun * high_sun * (3.0 - 2.0 * high_sun) if weather.weather == "clear" else 0.0
             if self.sun_prim.IsValid():
                 sl = UsdLux.DistantLight(self.sun_prim)
                 if weather.sun_elev > 0.28:
-                    sun_int = (weather.sun_elev * 3600.0) * (1.0 if weather.weather == "clear" else 0.28)
-                    sun_ang = 2.2 if weather.weather == "clear" else 10.0
+                    sun_int = weather.sun_elev * (3600.0 - 450.0 * fill)
+                    sun_int *= 1.0 if weather.weather == "clear" else 0.28
+                    sun_ang = 2.2 + 1.5 * fill if weather.weather == "clear" else 10.0
                 elif weather.sun_elev > -0.05:
                     sun_int = max(0.0, (weather.sun_elev + 0.05) / 0.33) * 2800.0
                     sun_ang = 4.2 if weather.weather == "clear" else 11.0
@@ -533,7 +550,7 @@ class _EnvironmentRig:
                     self._last_sky_regime = sky_regime
                 if sky_regime == "day":
                     if weather.weather == "clear":
-                        dl.GetIntensityAttr().Set(1650.0)
+                        dl.GetIntensityAttr().Set(float(1650.0 + 450.0 * fill))
                         dl.GetColorAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
                         self.settings.set_float("/rtx/fog/fogColorIntensity", 0.14)
                     else:
@@ -930,10 +947,7 @@ def run_s3(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1187,10 +1201,7 @@ def run_s4_tcp_server(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)
@@ -1351,6 +1362,9 @@ def run_s4_tcp_server(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=None,
+                        outdoor_temp_c=float(w.outdoor_temp_c),
+                        coat_wet=float(coat_wet[idx]),
+                        sun_elev=float(w.sun_elev),
                         leap=leap_c,
                         interact=interact_c,
                         climb_vert=climb_c,
@@ -1393,6 +1407,9 @@ def run_s4_tcp_server(
                         head_pitch=controllers[name].state.head_pitch,
                         vergence_rad=controllers[name].state.vergence_rad,
                         joint_deltas=deltas,
+                        outdoor_temp_c=float(w.outdoor_temp_c),
+                        coat_wet=float(coat_wet[idx]),
+                        sun_elev=float(w.sun_elev),
                         dt=dt,
                     )
                 expr_w = neuromod_to_expression(da=da, ne=ne, serotonin=sero, pain=pain, hunger=hunger)
@@ -1606,10 +1623,7 @@ def run_s5_portal(
     for _ in range(10):
         app.update()
     stage = usd_ctx.get_stage()
-    from sanctuary.fur_material_overrides import apply_fur_material_overrides
-    from sanctuary.eye_material_overrides import apply_eye_material_overrides
-    apply_fur_material_overrides(stage)
-    apply_eye_material_overrides(stage)
+    _apply_character_materials(stage)
 
     sensors = SanctuaryEnvSensors(usdc_path)
     env_rig = _EnvironmentRig(stage, sensors, settings)

@@ -144,10 +144,10 @@ class DiscoveryPhysicsEngine:
                 )
             )
 
-        # 3) Rocking BirchFootlog across brook at y=-1.65
+        # 3) Rocking BirchFootlog across brook at y=-1.65 (spans dry bank to dry bank)
         self.footlog_y: float = -1.65
         self.footlog_x: float = _stream_x(self.footlog_y)
-        self.footlog_half_len: float = 0.825
+        self.footlog_half_len: float = 1.12
         self.footlog_half_w: float = 0.095
         self.footlog_roll_deg: float = 0.0
         self.footlog_roll_vel: float = 0.0
@@ -195,6 +195,8 @@ class DiscoveryPhysicsEngine:
         self.pulley_reward_available: bool = True
         self._pulley_basket_t = None
         self._pulley_cw_t = None
+        self._pulley_basket_rope_s = None
+        self._pulley_cw_rope_s = None
         self._pulley_fruit_prim = stage.GetPrimAtPath("/World/Discovery/PulleyBasket/Basket/Fruit")
         bp = stage.GetPrimAtPath("/World/Discovery/PulleyBasket/Basket")
         if bp.IsValid():
@@ -204,6 +206,18 @@ class DiscoveryPhysicsEngine:
         if cp.IsValid():
             ops = UsdGeom.Xformable(cp).GetOrderedXformOps()
             self._pulley_cw_t = ops[0] if ops else None
+        brp = stage.GetPrimAtPath("/World/Discovery/PulleyBasket/BasketRope")
+        if brp.IsValid():
+            for op in UsdGeom.Xformable(brp).GetOrderedXformOps():
+                if op.GetOpType() == UsdGeom.XformOp.TypeScale:
+                    self._pulley_basket_rope_s = op
+                    break
+        crp = stage.GetPrimAtPath("/World/Discovery/PulleyBasket/CounterweightRope")
+        if crp.IsValid():
+            for op in UsdGeom.Xformable(crp).GetOrderedXformOps():
+                if op.GetOpType() == UsdGeom.XformOp.TypeScale:
+                    self._pulley_cw_rope_s = op
+                    break
 
         # 7) Pushable cedar stepping blocks & rollable birch log
         self.blocks: list[StepBlockState] = []
@@ -584,9 +598,17 @@ class DiscoveryPhysicsEngine:
             self.pulley_basket_z = min(1.45, self.pulley_basket_z + 0.32 * dt)
         if self._pulley_basket_t is not None:
             self._pulley_basket_t.Set(Gf.Vec3d(0.0, 0.0, self.pulley_basket_z))
+        if self._pulley_basket_rope_s is not None:
+            self._pulley_basket_rope_s.Set(
+                Gf.Vec3f(1.0, 1.0, max(0.05, self.pulley_anchor[2] - (self.pulley_basket_z + 0.24)))
+            )
+        cw_z = 2.05 - (self.pulley_basket_z - 0.18) * 0.85
         if self._pulley_cw_t is not None:
-            cw_z = 2.05 - (self.pulley_basket_z - 0.18) * 0.85
             self._pulley_cw_t.Set(Gf.Vec3d(0.0, -0.42, cw_z))
+        if self._pulley_cw_rope_s is not None:
+            self._pulley_cw_rope_s.Set(
+                Gf.Vec3f(1.0, 1.0, max(0.05, self.pulley_anchor[2] - (cw_z + 0.06)))
+            )
 
         # 7) Pushable cedar StepBlock_0..1 & RollLog_0
         for blk in self.blocks:
